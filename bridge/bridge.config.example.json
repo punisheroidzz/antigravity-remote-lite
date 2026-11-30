@@ -1,0 +1,21 @@
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "serverName": "Antigravity-Laptop",
+  "workspaceRoots": [
+    {
+      "id": "projects",
+      "label": "Projects",
+      "path": "%USERPROFILE%\\Documents"
+    }
+  ],
+  "watchAllowlist": [],
+  "allowedHosts": [],
+  "allowRemoteAuto": false,
+  "allowRemoteTurbo": false,
+  "turboTtlMs": 900000,
+  "maxActiveWorkers": 6,
+  "workerIdleEvictMs": 900000,
+  "enableTls": false,
+  "keepAwakeWhileActive": true
+}

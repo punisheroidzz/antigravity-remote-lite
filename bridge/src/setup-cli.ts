@@ -1,0 +1,509 @@
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import QRCode from 'qrcode';
+import { BRIDGE_VERSION, loadBridgeConfig } from './config.js';
+import { validateAccessPasswordStrength } from './e2ee.js';
+import { isAutomatedTestEnvironment } from './security.js';
+
+export interface SetupCardDeviceDto {
+  deviceId: string;
+  deviceName: string;
+  authScheme: string;
+  createdAt: number;
+  revokedAt: number | null;
+}
+
+export interface SetupCardDataResponse {
+  setupUri: string;
+  qrPngBase64?: string;
+  keyId: string;
+  serverName: string;
+  enrollmentOpen: boolean;
+  keepEnrollmentAlwaysOpen: boolean;
+  enrollmentWindowExpiresAt: number;
+  maxPairedDevices: number;
+  activeV2Count: number;
+  hasPassword: boolean;
+  lanReady: boolean;
+  tunnelReady: boolean;
+  locatorUri: string | null;
+  devices: SetupCardDeviceDto[];
+}
+
+export interface SetupCliFlags {
+  configPath?: string;
+  dataDir?: string;
+  once: boolean;
+}
+
+export interface SetupCliDeps {
+  fetchImpl?: typeof fetch;
+  stdin?: NodeJS.ReadStream;
+  stdout?: Pick<NodeJS.WriteStream, 'write'>;
+  isTty?: boolean;
+  clipboardWriter?: (text: string) => Promise<void>;
+  passwordReader?: (promptText: string) => Promise<string | null>;
+  qrRenderer?: (setupUri: string) => Promise<string>;
+}
+
+export function parseSetupCliArgs(argv: string[]): SetupCliFlags {
+  const flags: SetupCliFlags = { once: false };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--config' && argv[i + 1]) {
+      flags.configPath = argv[++i];
+    } else if (a === '--data-dir' && argv[i + 1]) {
+      flags.dataDir = argv[++i];
+    } else if (a === '--once') {
+      flags.once = true;
+    }
+  }
+  return flags;
+}
+
+export function resolveAdminJsonPath(options?: { configPath?: string; dataDir?: string }): string {
+  if (options?.dataDir) {
+    return path.join(path.resolve(options.dataDir), 'admin.json');
+  }
+  const config = loadBridgeConfig(options?.configPath);
+  const primary = path.join(config.dataDir, 'admin.json');
+  if (fs.existsSync(primary)) {
+    return primary;
+  }
+  const localAppData =
+    process.env.LOCALAPPDATA || path.join(process.env.USERPROFILE || os.homedir(), 'AppData', 'Local');
+  const legacyAlt = path.join(localAppData, 'AntigravityRemoteLite', 'admin.json');
+  if (fs.existsSync(legacyAlt)) {
+    return legacyAlt;
+  }
+  return primary;
+}
+
+/**
+ * Copies text to the Windows clipboard strictly via `clip.exe` stdin pipe.
+ * Security invariants (RT-AUTH-02 / RT-AUTH-05):
+ * - NEVER passes secret text via command-line arguments (avoids process-list exposure).
+ * - NEVER writes temporary files to disk.
+ * - Never invokes real `clip.exe` inside automated test environments unless explicitly injected.
+ */
+export async function copyTextToClipboard(
+  text: string,
+  options?: { allowInTest?: boolean; spawnImpl?: typeof spawn }
+): Promise<void> {
+  if (!text) {
+    throw new Error('Nothing to copy to clipboard.');
+  }
+  if (!options?.spawnImpl && !options?.allowInTest && isAutomatedTestEnvironment()) {
+    throw new Error('Clipboard access is disabled in automated test environments.');
+  }
+  if (!options?.spawnImpl && process.platform !== 'win32') {
+    throw new Error('Clipboard helper (clip.exe) is only available on Windows.');
+  }
+  const spawnFn = options?.spawnImpl ?? spawn;
+  await new Promise<void>((resolve, reject) => {
+    const child = spawnFn('clip.exe', [], {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      windowsHide: true,
+    });
+    child.once('error', (err) => reject(err));
+    child.once('close', (code) => {
+      if (code === 0) {
+        resolve();
+      } else {
+        reject(new Error(`clip.exe exited with code ${code ?? 'unknown'}.`));
+      }
+    });
+    if (!child.stdin) {
+      reject(new Error('clip.exe stdin pipe unavailable.'));
+      return;
+    }
+    child.stdin.end(text, 'utf8');
+  });
+}
+
+/**
+ * Interactive masked `*` password prompt on a TTY stream.
+ * Returns `null` if the operator cancels with Esc or Ctrl+C.
+ */
+export async function readMaskedPassword(
+  promptText: string,
+  io?: { stdin?: NodeJS.ReadStream; stdout?: Pick<NodeJS.WriteStream, 'write'> }
+): Promise<string | null> {
+  const stdin = io?.stdin ?? process.stdin;
+  const stdout = io?.stdout ?? process.stdout;
+  if (!stdin.isTTY) {
+    throw new Error('Interactive terminal (TTY) is required to enter a password.');
+  }
+  return new Promise<string | null>((resolve) => {
+    stdout.write(promptText);
+    const wasRaw = Boolean(stdin.isRaw);
+    if (typeof stdin.setRawMode === 'function') {
+      stdin.setRawMode(true);
+    }
+    stdin.resume();
+
+    const chars: string[] = [];
+
+    const cleanup = () => {
+      stdin.off('data', onData);
+      if (typeof stdin.setRawMode === 'function') {
+        try {
+          stdin.setRawMode(wasRaw);
+        } catch {}
+      }
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const str = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      for (const ch of str) {
+        const code = ch.charCodeAt(0);
+        if (ch === '\u0003' || ch === '\u001b') {
+          // Ctrl+C or Esc -> cancel password entry cleanly
+          cleanup();
+          stdout.write('\n');
+          resolve(null);
+          return;
+        }
+        if (ch === '\r' || ch === '\n') {
+          cleanup();
+          stdout.write('\n');
+          resolve(chars.join(''));
+          return;
+        }
+        if (code === 8 || code === 127) {
+          if (chars.length > 0) {
+            chars.pop();
+            stdout.write('\b \b');
+          }
+          continue;
+        }
+        if (code < 32) {
+          continue;
+        }
+        chars.push(ch);
+        stdout.write('*');
+      }
+    };
+
+    stdin.on('data', onData);
+  });
+}
+
+export function formatSetupScreen(
+  data: SetupCardDataResponse,
+  qrText: string,
+  options?: { notice?: string; interactive?: boolean; nowMs?: number }
+): string {
+  const now = options?.nowMs ?? Date.now();
+  const remainingMin =
+    data.enrollmentWindowExpiresAt > now
+      ? Math.max(1, Math.ceil((data.enrollmentWindowExpiresAt - now) / 60_000))
+      : 0;
+  const enrollmentStatus = data.keepEnrollmentAlwaysOpen
+    ? 'Always open'
+    : data.enrollmentOpen
+      ? remainingMin > 0
+        ? `Open (${remainingMin} min)`
+        : 'Open (first device)'
+      : 'Locked';
+
+  const lines: string[] = [
+    '',
+    '========================================================================',
+    `  Antigravity Remote Lite v${BRIDGE_VERSION} — PC Setup Wizard`,
+    '========================================================================',
+    `  Server name     : ${data.serverName}`,
+    '  Bridge service  : ● Running',
+    `  Direct LAN TLS  : ${data.lanReady ? '● Ready' : '○ Starting…'}`,
+    `  Remote relay    : ${data.tunnelReady ? '● Ready' : '○ Starting…'}`,
+    `  Access password : ${data.hasPassword ? '● Configured' : '○ Not set (optional)'}`,
+    `  Paired devices  : ${data.activeV2Count} / ${data.maxPairedDevices}`,
+    `  Enrollment      : ${enrollmentStatus} (keyId=${data.keyId})`,
+    '------------------------------------------------------------------------',
+    '  Scan this QR code in Antigravity Remote Lite on your Android phone:',
+    '',
+    qrText.trimEnd(),
+    '',
+    '  Security: pairing keys stay in memory only and are never saved to disk.',
+    '------------------------------------------------------------------------',
+  ];
+
+  if (options?.interactive) {
+    const actions = [
+      '[C] Copy pairing key',
+      '[P] Set password',
+      ...(data.locatorUri ? ['[L] Copy locator code'] : []),
+      '[R] Refresh QR',
+      '[Q] Exit',
+    ];
+    lines.push(`  ${actions.join('   ')}`);
+  } else {
+    lines.push('  Run `npm run setup` or `Start-Remote-Lite.cmd` in a terminal for hotkeys.');
+  }
+
+  if (options?.notice) {
+    lines.push('');
+    lines.push(`  ${options.notice}`);
+  }
+  lines.push('========================================================================');
+  lines.push('');
+  return lines.join('\n');
+}
+
+async function fetchSetupCard(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  secret: string,
+  refresh = false
+): Promise<SetupCardDataResponse> {
+  const qs = refresh ? '?refresh=1' : '';
+  const resp = await fetchImpl(`${baseUrl}/admin/setup-card/data${qs}`, {
+    method: 'GET',
+    headers: {
+      'X-Bridge-Admin': secret,
+    },
+  });
+  if (!resp.ok) {
+    throw new Error(`Bridge admin API returned HTTP ${resp.status}.`);
+  }
+  return (await resp.json()) as SetupCardDataResponse;
+}
+
+async function postSetPassword(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  secret: string,
+  password: string
+): Promise<{ ok: boolean; error?: string }> {
+  const resp = await fetchImpl(`${baseUrl}/admin/auth/set-password`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Admin': secret,
+    },
+    body: JSON.stringify({ password }),
+  });
+  const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  if (!resp.ok || !body.ok) {
+    return { ok: false, error: body.error || `HTTP ${resp.status}` };
+  }
+  return { ok: true };
+}
+
+async function defaultRenderQr(setupUri: string): Promise<string> {
+  return QRCode.toString(setupUri, {
+    type: 'terminal',
+    small: true,
+    errorCorrectionLevel: 'L',
+    margin: 1,
+  });
+}
+
+export async function runSetupCli(
+  argv: string[] = process.argv.slice(2),
+  deps?: SetupCliDeps
+): Promise<void> {
+  const flags = parseSetupCliArgs(argv);
+  const fetchImpl = deps?.fetchImpl ?? fetch;
+  const stdin = deps?.stdin ?? process.stdin;
+  const stdout = deps?.stdout ?? process.stdout;
+  const isTty = deps?.isTty ?? Boolean(stdin.isTTY);
+  const interactive = !flags.once && isTty;
+  const clipboardWriter = deps?.clipboardWriter ?? ((text: string) => copyTextToClipboard(text));
+  const passwordReader =
+    deps?.passwordReader ?? ((promptText: string) => readMaskedPassword(promptText, { stdin, stdout }));
+  const qrRenderer = deps?.qrRenderer ?? defaultRenderQr;
+
+  const adminFile = resolveAdminJsonPath({
+    configPath: flags.configPath,
+    dataDir: flags.dataDir,
+  });
+  if (!fs.existsSync(adminFile)) {
+    throw new Error(
+      'Running Bridge not found (admin.json missing). Launch Start-Remote-Lite.cmd or `npm start` first.'
+    );
+  }
+
+  let admin: { port?: unknown; secret?: unknown };
+  try {
+    admin = JSON.parse(fs.readFileSync(adminFile, 'utf8')) as { port?: unknown; secret?: unknown };
+  } catch (err) {
+    throw new Error(`Failed to read admin.json: ${(err as Error).message}`);
+  }
+  if (
+    typeof admin.port !== 'number' ||
+    !Number.isInteger(admin.port) ||
+    admin.port < 1 ||
+    admin.port > 65535 ||
+    typeof admin.secret !== 'string' ||
+    !admin.secret.trim()
+  ) {
+    throw new Error('Malformed admin.json: port must be an integer (1..65535) and secret must be non-empty.');
+  }
+
+  const baseUrl = `http://127.0.0.1:${admin.port}`;
+  const adminSecret = admin.secret;
+
+  let currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, false);
+  let currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+
+  const render = (notice?: string) => {
+    if (interactive) {
+      stdout.write('\u001b[2J\u001b[H');
+    }
+    stdout.write(formatSetupScreen(currentData, currentQr, { notice, interactive }));
+  };
+
+  render();
+
+  if (!interactive) {
+    return;
+  }
+
+  await new Promise<void>((resolve) => {
+    let busy = false;
+    let finished = false;
+    const wasRaw = Boolean(stdin.isRaw);
+
+    const setRaw = (enabled: boolean) => {
+      if (typeof stdin.setRawMode === 'function') {
+        try {
+          stdin.setRawMode(enabled);
+        } catch {}
+      }
+    };
+
+    const finish = (message?: string) => {
+      if (finished) return;
+      finished = true;
+      stdin.off('data', onData);
+      setRaw(wasRaw);
+      if (typeof stdin.pause === 'function') {
+        stdin.pause();
+      }
+      if (message) {
+        stdout.write(`\n${message}\n`);
+      }
+      resolve();
+    };
+
+    const handleKey = async (rawKey: string) => {
+      const key = rawKey.toLowerCase();
+      if (rawKey === '\u0003' || key === 'q') {
+        finish('Wizard closed. Antigravity Remote Lite Bridge keeps running in the background.');
+        return;
+      }
+
+      if (key === 'c') {
+        if (!currentData.setupUri) {
+          render('✗ Pairing key is not ready yet. Press [R] to refresh.');
+          return;
+        }
+        try {
+          await clipboardWriter(currentData.setupUri);
+          render('✓ Pairing key copied to clipboard (never saved to disk).');
+        } catch (err) {
+          render(`✗ Clipboard copy failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      if (key === 'l') {
+        if (!currentData.locatorUri) {
+          render('✗ Locator code is unavailable until remote relay & GitHub Gist sync are active. Press [R] to retry.');
+          return;
+        }
+        try {
+          await clipboardWriter(currentData.locatorUri);
+          render('✓ Locator code copied to clipboard (paste in Android -> Sign in with password).');
+        } catch (err) {
+          render(`✗ Clipboard copy failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      if (key === 'r') {
+        try {
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, true);
+          currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+          render('✓ QR refreshed and enrollment window extended to 15 minutes.');
+        } catch (err) {
+          render(`✗ Refresh failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      if (key === 'p') {
+        stdin.off('data', onData);
+        setRaw(false);
+        try {
+          stdout.write('\n--- Access Password Setup (min 10 chars, Esc/Ctrl+C to cancel) ---\n');
+          const first = await passwordReader('New access password: ');
+          if (first === null) {
+            render('Password setup cancelled.');
+            return;
+          }
+          const strength = validateAccessPasswordStrength(first);
+          if (!strength.ok) {
+            render(`✗ ${strength.messageEn}`);
+            return;
+          }
+          const confirm = await passwordReader('Confirm password   : ');
+          if (confirm === null) {
+            render('Password setup cancelled.');
+            return;
+          }
+          if (first !== confirm) {
+            render('✗ Passwords do not match. Try again with [P].');
+            return;
+          }
+          stdout.write('Securing password (PBKDF2 600,000 + Windows DPAPI)...\n');
+          const res = await postSetPassword(fetchImpl, baseUrl, adminSecret, first);
+          if (!res.ok) {
+            render(`✗ Failed to save password: ${res.error ?? 'Unknown error'}`);
+            return;
+          }
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, false);
+          currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+          const hint = currentData.locatorUri
+            ? ' Press [L] to copy your locator code for public APK password login.'
+            : '';
+          render(`✓ Access password saved (protected by Windows DPAPI).${hint}`);
+        } catch (err) {
+          render(`✗ Password setup failed: ${(err as Error).message}`);
+        } finally {
+          if (!finished) {
+            setRaw(true);
+            stdin.resume();
+            stdin.on('data', onData);
+          }
+        }
+      }
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      if (busy || finished) return;
+      const str = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      if (!str) return;
+      const firstChar = str[0];
+      busy = true;
+      void handleKey(firstChar).finally(() => {
+        busy = false;
+      });
+    };
+
+    setRaw(true);
+    stdin.resume();
+    stdin.on('data', onData);
+  });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  runSetupCli().catch((err) => {
+    console.error(`[setup] Error: ${(err as Error).message}`);
+    process.exit(1);
+  });
+}

@@ -1,0 +1,179 @@
+name: Build Android APK
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'bridge/**'
+      - 'Start-Remote-Lite.cmd'
+      - '.github/workflows/build-apk.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'android/**'
+      - 'bridge/**'
+      - 'Start-Remote-Lite.cmd'
+      - '.github/workflows/build-apk.yml'
+  workflow_dispatch:
+    inputs:
+      public_clean:
+        description: 'Build clean public APK without AG_DISCOVERY_BUNDLE'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  test-bridge:
+    name: Build & Test Windows Bridge
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: bridge/package-lock.json
+
+      - name: Install Bridge dependencies
+        working-directory: bridge
+        run: npm ci
+
+      - name: Typecheck & run Bridge unit/integration tests
+        working-directory: bridge
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          npm run typecheck
+          npm run test:unit
+
+      - name: Package ready-to-run Windows PC zip
+        shell: pwsh
+        run: |
+          $stageRoot = Join-Path $env:RUNNER_TEMP 'Antigravity-Remote-Lite-PC'
+          $stageBridge = Join-Path $stageRoot 'bridge'
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageBridge 'dist'), (Join-Path $stageBridge 'scripts') | Out-Null
+          Copy-Item -LiteralPath 'Start-Remote-Lite.cmd', 'README.md', 'LICENSE' -Destination $stageRoot
+          Copy-Item -LiteralPath 'bridge/package.json', 'bridge/package-lock.json', 'bridge/bridge.config.example.json' -Destination $stageBridge
+          Copy-Item -LiteralPath 'bridge/scripts/install-autostart.ps1' -Destination (Join-Path $stageBridge 'scripts')
+          Copy-Item -Path 'bridge/dist/src' -Destination (Join-Path $stageBridge 'dist') -Recurse
+          if (-not (Test-Path (Join-Path $stageBridge 'dist/src/index.js')) -or -not (Test-Path (Join-Path $stageBridge 'dist/src/setup-cli.js'))) {
+            Write-Error "Missing compiled Bridge entrypoints in staged zip"
+            exit 1
+          }
+          Push-Location $stageBridge
+          npm ci --omit=dev --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath 'package-lock.json' -Force -ErrorAction SilentlyContinue
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path 'dist-pc' | Out-Null
+          Compress-Archive -Path $stageRoot -DestinationPath 'dist-pc/antigravity-remote-lite-windows-pc.zip' -Force
+
+      - name: Upload Windows PC zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-remote-lite-windows-pc
+          path: dist-pc/antigravity-remote-lite-windows-pc.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  build-apk:
+    name: Build & Test Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Temurin JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Configure preinstalled Android SDK 35
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKMGR="$(ls -d "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n 1)"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "platform-tools" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Run Kotlin unit tests
+        env:
+          AG_DISCOVERY_BUNDLE: ${{ secrets.AG_DISCOVERY_BUNDLE }}
+          PUBLIC_CLEAN: ${{ inputs.public_clean }}
+        run: |
+          if [ "$PUBLIC_CLEAN" = "true" ]; then
+            export AG_DISCOVERY_BUNDLE=""
+          fi
+          gradle -p android testDebugUnitTest --stacktrace
+
+      - name: Decode release signing keystore (if configured)
+        id: signing
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEY_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            echo "$SIGNING_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.keystore" >> "$GITHUB_ENV"
+            echo "has_release_key=true" >> "$GITHUB_OUTPUT"
+            echo "Release signing keystore configured."
+          else
+            echo "has_release_key=false" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets not configured yet; building installable CI debug-signed APK."
+          fi
+
+      - name: Build release APK (signed)
+        if: steps.signing.outputs.has_release_key == 'true'
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          AG_DISCOVERY_BUNDLE: ${{ secrets.AG_DISCOVERY_BUNDLE }}
+          PUBLIC_CLEAN: ${{ inputs.public_clean }}
+        run: |
+          if [ "$PUBLIC_CLEAN" = "true" ]; then
+            export AG_DISCOVERY_BUNDLE=""
+          fi
+          gradle -p android assembleRelease --stacktrace
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/release/app-release.apk dist-apk/antigravity-remote-lite-release.apk
+
+      - name: Build debug APK (fallback when signing secrets unset)
+        if: steps.signing.outputs.has_release_key != 'true'
+        env:
+          AG_DISCOVERY_BUNDLE: ${{ secrets.AG_DISCOVERY_BUNDLE }}
+          PUBLIC_CLEAN: ${{ inputs.public_clean }}
+        run: |
+          if [ "$PUBLIC_CLEAN" = "true" ]; then
+            export AG_DISCOVERY_BUNDLE=""
+          fi
+          gradle -p android assembleDebug --stacktrace
+          mkdir -p dist-apk
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist-apk/antigravity-remote-lite-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-remote-lite-apk
+          path: dist-apk/*.apk
+          if-no-files-found: error
+          retention-days: 30

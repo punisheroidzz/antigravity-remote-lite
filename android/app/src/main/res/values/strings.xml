@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Antigravity Remote</string>
+    <string name="default_laptop_name">PC</string>
+
+    <!-- Notification Channels & Status -->
+    <string name="notif_channel_connection">PC connection</string>
+    <string name="notif_channel_alerts">Approvals &amp; swarm alerts</string>
+    <string name="notif_status_connected_tasks">Connected · active tasks: %1$d</string>
+    <string name="notif_status_connected_swarm">Connected · swarm: %1$d</string>
+    <string name="notif_status_approval_needed">Approval needed: %1$d</string>
+    <string name="notif_attention_needed">Your attention is needed in the app</string>
+    <string name="notif_perm_title">Approval required</string>
+    <string name="notif_perm_summary">%1$s is requesting permission to run an action. Open the app.</string>
+    <string name="notif_agent_default">Agent</string>
+    <string name="notif_swarm_approved_title">Swarm completed · APPROVED</string>
+    <string name="notif_swarm_approved_summary">Validator approved “%1$s”.</string>
+
+    <!-- Canonical Connection Status -->
+    <string name="status_connected">Connected</string>
+    <string name="status_connecting">Connecting…</string>
+    <string name="status_reconnecting">Reconnecting…</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_reconnecting_banner">Restoring connection to your PC…</string>
+    <string name="status_reconnect_now_short">Now</string>
+
+    <!-- Top Chrome & Tabs -->
+    <string name="cd_open_drawer">Menu and sessions</string>
+    <string name="cd_close_drawer">Close menu</string>
+    <string name="cd_active_session">Active session</string>
+    <string name="cd_close_session">Close session</string>
+    <string name="default_chat_title">New chat</string>
+    <string name="tab_chat">Chat</string>
+    <string name="tab_swarm">Swarm</string>
+    <string name="banner_offline_cached">Showing saved history — new messages will arrive once reconnected</string>
+    <string name="banner_other_window_perms">🔐 Approval requests in other sessions: %1$d</string>
+    <string name="banner_other_window_open">Open ▸</string>
+
+    <!-- Slide-Out 2-Tab Drawer -->
+    <string name="drawer_tab_chats">Chats</string>
+    <string name="drawer_tab_settings">Settings</string>
+    <string name="drawer_new_session">New session</string>
+    <string name="drawer_creating_session">Creating session…</string>
+    <string name="drawer_empty_sessions">No open sessions yet. Tap “+ New session” above.</string>
+    <string name="session_working">Working</string>
+
+    <!-- Drawer Settings Tab -->
+    <string name="settings_section_appearance_lang">Appearance &amp; Language</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_auto">Auto</string>
+    <string name="lang_russian">Русский</string>
+    <string name="lang_english">English</string>
+    <string name="settings_section_security">Security</string>
+    <string name="settings_biometric_unlock">Fingerprint unlock</string>
+    <string name="settings_biometric_sub_ready">Prompt after 1 min in background</string>
+    <string name="settings_biometric_sub_unavail">Set up screen lock in system settings</string>
+    <string name="settings_bg_keep_active">Keep active in background</string>
+    <string name="settings_bg_keep_active_sub">Prevents sleep from dropping connection &amp; alerts</string>
+    <string name="settings_badge_on">On</string>
+    <string name="settings_badge_enable">Enable</string>
+    <string name="settings_allow_notifications">Allow notifications</string>
+    <string name="settings_section_about">Application</string>
+    <string name="settings_check_apk_update">Check for APK update</string>
+    <string name="settings_unpair_device">Unpair device</string>
+    <string name="settings_footer_version_mit">Antigravity Remote Lite v%1$s · MIT</string>
+
+    <!-- Dialogs & Biometric Gate -->
+    <string name="dialog_workspace_title">Choose a folder for the session</string>
+    <string name="dialog_workspace_general">General chat</string>
+    <string name="dialog_workspace_general_sub">No workspace folder attached</string>
+    <string name="dialog_workspace_project_fallback">Project</string>
+    <string name="dialog_unpair_title">Unpair this device?</string>
+    <string name="dialog_unpair_body">Connection keys, local history cache, and cached photos on this phone will be erased. You will need to sign in again.</string>
+    <string name="dialog_unpair_confirm">Unpair</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_close">Close</string>
+    <string name="action_done">Done</string>
+    <string name="action_retry">Retry</string>
+    <string name="biometric_lock_title">Quick fingerprint unlock</string>
+    <string name="biometric_lock_body">“%1$s” is already connected in the background. Confirm your fingerprint or screen PIN to open your chats.</string>
+    <string name="biometric_unlock_btn">Unlock</string>
+    <string name="biometric_prompt_enable_title">Enable fingerprint lock</string>
+    <string name="biometric_prompt_subtitle">Confirm your fingerprint or device PIN</string>
+    <string name="biometric_error_unavailable">No fingerprint or screen PIN is configured on this phone</string>
+    <string name="biometric_error_canceled">Fingerprint check was canceled</string>
+    <string name="biometric_error_launch">Could not open system biometric prompt</string>
+
+    <!-- APK Installer -->
+    <string name="apk_error_missing">Update file not found</string>
+    <string name="apk_error_unknown_sources">Allow app installs from this source, then tap Check for APK update again</string>
+    <string name="apk_error_prepare">Could not prepare APK installation</string>
+    <string name="apk_error_launch">Could not launch Android package installer</string>
+
+    <!-- Streamlined 2-Mode Pairing / Sign-In Screen -->
+    <string name="pairing_mode_b_subtitle">Pair your phone with your PC in one step</string>
+    <string name="pairing_step_1">Run Start-Remote-Lite.cmd on your PC</string>
+    <string name="pairing_step_2">Scan the QR code or paste the key</string>
+    <string name="pairing_scan_qr_btn">Scan QR from PC</string>
+    <string name="pairing_paste_clipboard_btn">Paste key from clipboard</string>
+    <string name="pairing_have_password_btn">Sign in with password</string>
+    <string name="pairing_clipboard_empty">No pairing key (ag2:// or arl-loc://) found in clipboard</string>
+    <string name="pairing_locator_invalid">Invalid auto-discovery locator (expected arl-loc://…)</string>
+    <string name="pairing_locator_saved">Locator saved — enter your personal password</string>
+    <string name="pairing_mode_a_online">PC online</string>
+    <string name="pairing_mode_a_searching">Searching…</string>
+    <string name="pairing_mode_a_offline">Offline</string>
+    <string name="pairing_password_label">Personal password</string>
+    <string name="pairing_password_placeholder">Enter personal password…</string>
+    <string name="pairing_autofill_badge">Autofill</string>
+    <string name="pairing_show_password">Show password</string>
+    <string name="pairing_hide_password">Hide password</string>
+    <string name="pairing_biometrics_checkbox">Sign in with fingerprint next time</string>
+    <string name="pairing_sign_in_btn">Sign in</string>
+    <string name="pairing_scan_qr_instead">📷 Scan QR instead</string>
+    <string name="pairing_verifying_e2ee">Verifying PC signature &amp; E2EE sign-in…</string>
+    <string name="pairing_key_exchange">Encrypted key exchange…</string>
+    <string name="pairing_rate_limit_pause">Security cooldown (%1$s)</string>
+    <string name="pairing_retry_probe">Retry finding PC</string>
+    <string name="pairing_device_limit_title">Device limit reached (%1$d)</string>
+    <string name="pairing_device_limit_body">If you reinstalled the app, you can replace the oldest entry “%1$s” with this phone.</string>
+    <string name="pairing_device_default">Device</string>
+    <string name="pairing_device_replace_btn">Replace oldest</string>
+    <string name="pairing_scanner_loading">Downloading Google Play QR scanner module…</string>
+    <string name="pairing_scanner_unavailable">QR scanner module unavailable. Use “Paste key from clipboard”.</string>
+    <string name="pairing_scanner_empty">QR code is empty. Try again or paste the key from clipboard.</string>
+    <string name="pairing_scanner_error">Scanner unavailable (%1$s). Use “Paste key from clipboard”.</string>
+    <string name="pairing_bg_card_title">Keep active in background</string>
+    <string name="pairing_bg_card_body">Prevents sleep from dropping connection &amp; alerts while the screen is off.</string>
+    <string name="pairing_battery_exempt_on">Battery optimization disabled</string>
+    <string name="pairing_battery_exempt_off">Disable battery restrictions</string>
+
+    <!-- Chat Screen -->
+    <string name="chat_no_sessions_title">No open sessions</string>
+    <string name="chat_no_sessions_body">Open the menu on the left (☰) or start a new session with the agent right now.</string>
+    <string name="chat_creating_short">Creating…</string>
+    <string name="chat_session_ready">Session ready (%1$s)</string>
+    <string name="chat_empty_hint">Write a task, type / for agent commands, or attach up to %1$d screenshots.</string>
+    <string name="chat_slash_header">AGENT COMMANDS</string>
+    <string name="chat_working_ellipsis">Working…</string>
+    <string name="chat_stop_generation">Stop</string>
+    <string name="chat_cd_stop_generation">Stop generation</string>
+    <string name="chat_photos_count">Photos: %1$d/%2$d</string>
+    <string name="chat_compressing_photo">Compressing photo…</string>
+    <string name="chat_clear_photos">Clear</string>
+    <string name="chat_add_more_photo">More</string>
+    <string name="chat_cd_add_more_photo">Add another photo</string>
+    <string name="chat_cd_attach_photo">Attach photo</string>
+    <string name="chat_cd_model_effort">Model and thinking effort</string>
+    <string name="chat_cd_send">Send</string>
+    <string name="chat_cd_send_queued">Queue follow-up</string>
+    <string name="chat_input_offline">Waiting for connection…</string>
+    <string name="chat_input_running">Queue a follow-up or /command…</string>
+    <string name="chat_input_idle">Message or /command…</string>
+    <string name="chat_cd_photo_thumb">Photo thumbnail %1$d</string>
+    <string name="chat_cd_photo_remove">Remove photo %1$d</string>
+    <string name="chat_photo_delivered_pc">Photo delivered to PC window</string>
+    <string name="chat_photo_on_pc">Photo on PC</string>
+    <string name="chat_queued_badge">⏳ Queued · sends next</string>
+    <string name="chat_queued_badge_with_time">%1$s · ⏳ Queued · sends next</string>
+    <string name="chat_photo_sent_label">Sent photo</string>
+    <string name="chat_photo_open">🔍 Open</string>
+    <string name="chat_photo_kb">%1$s · %2$d KB</string>
+    <string name="chat_lightbox_meta">%1$s%2$s · %3$d KB · pinch or 1×/2×</string>
+    <string name="chat_cd_lightbox_photo">Fullscreen photo preview</string>
+    <string name="chat_lightbox_failed">Could not open image</string>
+    <string name="chat_thought_show_raw">Show full details</string>
+    <string name="chat_thought_hide_raw">Hide details</string>
+    <string name="chat_typing">typing…</string>
+    <string name="chat_tool_default">Tool</string>
+    <string name="chat_diff_show">Show changes (%1$s)</string>
+    <string name="chat_diff_hide">Hide changes (%1$s)</string>
+    <string name="chat_perm_title">Approval required</string>
+    <string name="chat_perm_bee_badge">🐝 Swarm bee: @%1$s</string>
+    <string name="chat_perm_default_action">Run command</string>
+    <string name="chat_perm_folder">Folder: %1$s</string>
+    <string name="chat_perm_chaining_warn">Warning: command contains shell chaining or redirection</string>
+    <string name="chat_perm_deny">Deny</string>
+    <string name="chat_perm_allow">Allow</string>
+    <string name="chat_code_fallback_lang">Code</string>
+    <string name="chat_code_copy">Copy</string>
+    <string name="chat_cd_copy_code">Copy code</string>
+    <string name="chat_sheet_model_title">Model &amp; Reasoning</string>
+    <string name="chat_sheet_model_empty">Current model: %1$s. The full list loads from your PC after connecting.</string>
+    <string name="chat_sheet_effort_header">THINKING EFFORT</string>
+    <string name="chat_cd_selected">Selected</string>
+    <string name="chat_sheet_policy_title">Access Policy</string>
+    <string name="policy_review_label">Request Review</string>
+    <string name="policy_review_short">Review</string>
+    <string name="policy_review_desc">Approve every file edit and every command.</string>
+    <string name="policy_default_label">Default</string>
+    <string name="policy_default_short">Default</string>
+    <string name="policy_default_desc">File edits apply immediately; running commands asks for approval.</string>
+    <string name="policy_auto_label">Auto</string>
+    <string name="policy_auto_short">Auto</string>
+    <string name="policy_auto_desc">File edits and safe commands run automatically; risky actions ask first.</string>
+    <string name="policy_turbo_label">Turbo</string>
+    <string name="policy_turbo_short">Turbo</string>
+    <string name="policy_turbo_desc">Continuous autonomous execution with no approval prompts until changed.</string>
+
+    <!-- Artifact Preview Modal -->
+    <string name="artifact_preview_fallback_title">Preview</string>
+    <string name="artifact_sub_html">Interactive preview · sandbox</string>
+    <string name="artifact_sub_image">Image · read-only</string>
+    <string name="artifact_sub_markdown">Document · read-only</string>
+    <string name="artifact_sub_loading">Loading from PC…</string>
+    <string name="artifact_sub_generic">File preview</string>
+    <string name="artifact_close_btn">✕ Close</string>
+    <string name="artifact_loading_body">Loading preview…</string>
+    <string name="artifact_error_title">Could not open preview</string>
+    <string name="artifact_crash_title">Sandboxed renderer restarted</string>
+    <string name="artifact_crash_body">The system stopped the HTML rendering process. The main app was not affected.</string>
+    <string name="artifact_crash_reload">Reload preview</string>
+    <string name="artifact_footer_sandbox">🔒 Sandboxed preview · no file access</string>
+    <string name="artifact_image_meta">%1$s · %2$d×%3$d · %4$d KB</string>
+    <string name="artifact_image_cd">Preview image</string>
+    <string name="artifact_image_decode_failed">Could not decode preview image</string>
+
+    <!-- ViewModel Snackbars & Errors -->
+    <string name="vm_err_no_bundle">Auto-discovery locator is not set yet. Scan QR or paste your key.</string>
+    <string name="vm_err_enter_password">Enter your personal password</string>
+    <string name="vm_err_login_failed">Could not sign in to your PC</string>
+    <string name="vm_err_offline_update">Disconnected from PC — wait for connection</string>
+    <string name="vm_update_checking">Checking for update…</string>
+    <string name="vm_update_check_failed">Could not check for updates</string>
+    <string name="vm_update_latest">You are on the latest version v%1$s</string>
+    <string name="vm_update_no_sha">Server did not provide an update checksum (SHA-256)</string>
+    <string name="vm_update_downloading">Downloading v%1$s…</string>
+    <string name="vm_update_download_failed">Could not download APK update</string>
+    <string name="vm_err_parse_setup">Could not parse setup key</string>
+    <string name="vm_err_parse_qr">Could not parse QR code</string>
+    <string name="vm_pairing_searching">Finding your PC…</string>
+    <string name="vm_pairing_connect_failed">Could not connect to PC</string>
+    <string name="vm_pairing_canceled">Sign-in canceled</string>
+    <string name="vm_err_offline_create">Disconnected from PC — wait for reconnection</string>
+    <string name="vm_err_create_window">Could not create a new session</string>
+    <string name="vm_err_max_photos">You can attach up to %1$d photos per message</string>
+    <string name="vm_warn_partial_photos">Added the first %1$d photos (limit is %2$d)</string>
+    <string name="vm_err_compress_photo">Could not compress image</string>
+    <string name="vm_err_invalid_artifact_link">Invalid preview link</string>
+    <string name="vm_err_unsupported_artifact">Unsupported preview file format</string>
+    <string name="vm_err_artifact_load">Could not load preview file</string>
+    <string name="vm_err_no_active_window">Create or select a session first</string>
+    <string name="vm_prompt_multi_screenshots">Check the attached screenshots (%1$d)</string>
+    <string name="vm_prompt_single_screenshot">Check the attached screenshot</string>
+    <string name="vm_err_upload_photo">Could not upload photo — photo kept, please try again</string>
+    <string name="vm_err_send_offline">Not connected to server — retry once reconnected</string>
+    <string name="vm_err_auto_blocked">Auto mode is locked on your PC (allowRemoteAuto=false)</string>
+    <string name="vm_err_turbo_blocked">Turbo mode is locked on your PC (allowRemoteTurbo=false)</string>
+    <string name="vm_err_policy_send">Could not send policy change</string>
+    <string name="vm_err_perm_offline">Not connected to server — retry once reconnected</string>
+    <string name="vm_turn_ended_error">Finished with error: %1$s</string>
+    <string name="vm_perm_default_title">Action request</string>
+    <string name="countdown_seconds">%1$ds</string>
+</resources>

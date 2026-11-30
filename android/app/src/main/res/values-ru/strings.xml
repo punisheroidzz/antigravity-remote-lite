@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Antigravity Remote</string>
+    <string name="default_laptop_name">Ноутбук</string>
+
+    <!-- Notification Channels & Status -->
+    <string name="notif_channel_connection">Связь с ноутбуком</string>
+    <string name="notif_channel_alerts">Запросы и статус роя</string>
+    <string name="notif_status_connected_tasks">На связи · задач: %1$d</string>
+    <string name="notif_status_connected_swarm">На связи · рой: %1$d</string>
+    <string name="notif_status_approval_needed">Ожидает подтверждения: %1$d</string>
+    <string name="notif_attention_needed">Требуется ваше внимание в приложении</string>
+    <string name="notif_perm_title">Требуется подтверждение</string>
+    <string name="notif_perm_summary">%1$s запрашивает выполнение действия. Откройте приложение.</string>
+    <string name="notif_agent_default">Агент</string>
+    <string name="notif_swarm_approved_title">Рой завершён · APPROVED</string>
+    <string name="notif_swarm_approved_summary">Валидатор одобрил задачу «%1$s».</string>
+
+    <!-- Canonical Connection Status -->
+    <string name="status_connected">На связи</string>
+    <string name="status_connecting">Подключение…</string>
+    <string name="status_reconnecting">Переподключение…</string>
+    <string name="status_disconnected">Нет связи</string>
+    <string name="status_reconnecting_banner">Восстанавливаем связь с ноутбуком…</string>
+    <string name="status_reconnect_now_short">Сейчас</string>
+
+    <!-- Top Chrome & Tabs -->
+    <string name="cd_open_drawer">Меню и сессии</string>
+    <string name="cd_close_drawer">Закрыть меню</string>
+    <string name="cd_active_session">Активная сессия</string>
+    <string name="cd_close_session">Закрыть сессию</string>
+    <string name="default_chat_title">Новый диалог</string>
+    <string name="tab_chat">Чат</string>
+    <string name="tab_swarm">Рой</string>
+    <string name="banner_offline_cached">Показана сохранённая история — новые сообщения придут после восстановления связи</string>
+    <string name="banner_other_window_perms">🔐 Запросы разрешения в других сессиях: %1$d</string>
+    <string name="banner_other_window_open">Перейти ▸</string>
+
+    <!-- Slide-Out 2-Tab Drawer -->
+    <string name="drawer_tab_chats">Чаты</string>
+    <string name="drawer_tab_settings">Настройки</string>
+    <string name="drawer_new_session">Новая сессия</string>
+    <string name="drawer_creating_session">Создаём сессию…</string>
+    <string name="drawer_empty_sessions">Нет открытых сессий. Нажмите «+ Новая сессия» выше.</string>
+    <string name="session_working">В работе</string>
+
+    <!-- Drawer Settings Tab -->
+    <string name="settings_section_appearance_lang">Внешний вид и язык</string>
+    <string name="theme_dark">Тёмная</string>
+    <string name="theme_light">Светлая</string>
+    <string name="theme_auto">Авто</string>
+    <string name="lang_russian">Русский</string>
+    <string name="lang_english">English</string>
+    <string name="settings_section_security">Безопасность</string>
+    <string name="settings_biometric_unlock">Вход по отпечатку пальца</string>
+    <string name="settings_biometric_sub_ready">Спрашивать после паузы 1 мин</string>
+    <string name="settings_biometric_sub_unavail">Настройте блокировку экрана в системе</string>
+    <string name="settings_bg_keep_active">Работа в фоне без сна</string>
+    <string name="settings_bg_keep_active_sub">Чтобы связь и уведомления не обрывались</string>
+    <string name="settings_badge_on">Вкл</string>
+    <string name="settings_badge_enable">Включить</string>
+    <string name="settings_allow_notifications">Разрешить уведомления</string>
+    <string name="settings_section_about">Приложение</string>
+    <string name="settings_check_apk_update">Проверить обновление APK</string>
+    <string name="settings_unpair_device">Отвязать устройство</string>
+    <string name="settings_footer_version_mit">Antigravity Remote Lite v%1$s · MIT</string>
+
+    <!-- Dialogs & Biometric Gate -->
+    <string name="dialog_workspace_title">Выберите папку для сессии</string>
+    <string name="dialog_workspace_general">Общий диалог</string>
+    <string name="dialog_workspace_general_sub">Без привязки к папке</string>
+    <string name="dialog_workspace_project_fallback">Проект</string>
+    <string name="dialog_unpair_title">Отвязать устройство?</string>
+    <string name="dialog_unpair_body">Ключи подключения, локальный кэш истории и сохранённые фото на телефоне будут удалены. Для повторного входа потребуется снова авторизоваться.</string>
+    <string name="dialog_unpair_confirm">Отвязать</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="action_close">Закрыть</string>
+    <string name="action_done">Готово</string>
+    <string name="action_retry">Повторить</string>
+    <string name="biometric_lock_title">Быстрая разблокировка отпечатком</string>
+    <string name="biometric_lock_body">Ноутбук «%1$s» уже на связи в фоне. Подтвердите отпечаток пальца или PIN-код, чтобы открыть чаты.</string>
+    <string name="biometric_unlock_btn">Разблокировать</string>
+    <string name="biometric_prompt_enable_title">Включить защиту отпечатком</string>
+    <string name="biometric_prompt_subtitle">Подтвердите отпечаток пальца или PIN-код экрана</string>
+    <string name="biometric_error_unavailable">На телефоне не настроен отпечаток пальца или PIN-код экрана</string>
+    <string name="biometric_error_canceled">Проверка отпечатка отменена</string>
+    <string name="biometric_error_launch">Не удалось открыть системную проверку отпечатка</string>
+
+    <!-- APK Installer -->
+    <string name="apk_error_missing">Файл обновления не найден</string>
+    <string name="apk_error_unknown_sources">Разрешите установку обновлений и нажмите «Проверить обновление APK» ещё раз</string>
+    <string name="apk_error_prepare">Не удалось подготовить установку APK</string>
+    <string name="apk_error_launch">Не удалось запустить установщик Android</string>
+
+    <!-- Streamlined 2-Mode Pairing / Sign-In Screen -->
+    <string name="pairing_mode_b_subtitle">Подключите телефон к ПК за один шаг</string>
+    <string name="pairing_step_1">Запустите Start-Remote-Lite.cmd на ПК</string>
+    <string name="pairing_step_2">Отсканируйте QR или вставьте ключ</string>
+    <string name="pairing_scan_qr_btn">Сканировать QR с экрана ПК</string>
+    <string name="pairing_paste_clipboard_btn">Вставить ключ из буфера</string>
+    <string name="pairing_have_password_btn">Войти по личному паролю</string>
+    <string name="pairing_clipboard_empty">В буфере нет ключа подключения (ag2:// или arl-loc://)</string>
+    <string name="pairing_locator_invalid">Некорректный код автопоиска (ожидается arl-loc://…)</string>
+    <string name="pairing_locator_saved">Код автопоиска сохранён — введите личный пароль</string>
+    <string name="pairing_mode_a_online">Ноутбук на связи</string>
+    <string name="pairing_mode_a_searching">Поиск…</string>
+    <string name="pairing_mode_a_offline">Не в сети</string>
+    <string name="pairing_password_label">Личный пароль</string>
+    <string name="pairing_password_placeholder">Введите личный пароль…</string>
+    <string name="pairing_autofill_badge">Автозаполнение</string>
+    <string name="pairing_show_password">Показать пароль</string>
+    <string name="pairing_hide_password">Скрыть пароль</string>
+    <string name="pairing_biometrics_checkbox">Входить по отпечатку пальца</string>
+    <string name="pairing_sign_in_btn">Войти</string>
+    <string name="pairing_scan_qr_instead">📷 Сканировать QR вместо пароля</string>
+    <string name="pairing_verifying_e2ee">Проверка подписи ноутбука и вход E2EE…</string>
+    <string name="pairing_key_exchange">Защищённый обмен ключами…</string>
+    <string name="pairing_rate_limit_pause">Пауза безопасности (%1$s)</string>
+    <string name="pairing_retry_probe">Повторить поиск ноутбука</string>
+    <string name="pairing_device_limit_title">Достигнут лимит устройств (%1$d)</string>
+    <string name="pairing_device_limit_body">Если вы переустанавливали приложение, можно заменить старую запись «%1$s» на этот телефон.</string>
+    <string name="pairing_device_default">Устройство</string>
+    <string name="pairing_device_replace_btn">Заменить старую запись</string>
+    <string name="pairing_scanner_loading">Загружаем модуль сканера Google Play…</string>
+    <string name="pairing_scanner_unavailable">Модуль QR-сканера недоступен. Нажмите «Вставить ключ из буфера».</string>
+    <string name="pairing_scanner_empty">QR-код пуст. Повторите попытку или вставьте ключ из буфера.</string>
+    <string name="pairing_scanner_error">Сканер недоступен (%1$s). Нажмите «Вставить ключ из буфера».</string>
+    <string name="pairing_bg_card_title">Работа в фоне без сна</string>
+    <string name="pairing_bg_card_body">Чтобы связь и уведомления не обрывались при выключенном экране.</string>
+    <string name="pairing_battery_exempt_on">Экономия заряда отключена</string>
+    <string name="pairing_battery_exempt_off">Отключить экономию заряда</string>
+
+    <!-- Chat Screen -->
+    <string name="chat_no_sessions_title">Нет открытых сессий</string>
+    <string name="chat_no_sessions_body">Откройте выдвижное меню слева (☰) или начните новую сессию с агентом прямо сейчас.</string>
+    <string name="chat_creating_short">Создаём…</string>
+    <string name="chat_session_ready">Сессия готова (%1$s)</string>
+    <string name="chat_empty_hint">Напишите задачу, введите / для команд агента или прикрепите до %1$d скриншотов.</string>
+    <string name="chat_slash_header">КОМАНДЫ АГЕНТА</string>
+    <string name="chat_working_ellipsis">В работе…</string>
+    <string name="chat_stop_generation">Остановить</string>
+    <string name="chat_cd_stop_generation">Остановить генерацию</string>
+    <string name="chat_photos_count">Фото: %1$d/%2$d</string>
+    <string name="chat_compressing_photo">Сжимаем фото…</string>
+    <string name="chat_clear_photos">Очистить</string>
+    <string name="chat_add_more_photo">Ещё</string>
+    <string name="chat_cd_add_more_photo">Добавить ещё фото</string>
+    <string name="chat_cd_attach_photo">Прикрепить фото</string>
+    <string name="chat_cd_model_effort">Модель и глубина размышлений</string>
+    <string name="chat_cd_send">Отправить</string>
+    <string name="chat_cd_send_queued">Дослать в очередь</string>
+    <string name="chat_input_offline">Ожидание соединения…</string>
+    <string name="chat_input_running">Дослать сообщение в очередь или /команда…</string>
+    <string name="chat_input_idle">Сообщение или /команда…</string>
+    <string name="chat_cd_photo_thumb">Миниатюра фото %1$d</string>
+    <string name="chat_cd_photo_remove">Убрать фото %1$d</string>
+    <string name="chat_photo_delivered_pc">Фото доставлено в окно ПК</string>
+    <string name="chat_photo_on_pc">Фото на ПК</string>
+    <string name="chat_queued_badge">⏳ В очереди · уйдёт сразу следом</string>
+    <string name="chat_queued_badge_with_time">%1$s · ⏳ В очереди · уйдёт сразу следом</string>
+    <string name="chat_photo_sent_label">Отправленное фото</string>
+    <string name="chat_photo_open">🔍 Открыть</string>
+    <string name="chat_photo_kb">%1$s · %2$d КБ</string>
+    <string name="chat_lightbox_meta">%1$s%2$s · %3$d КБ · щипок или 1×/2×</string>
+    <string name="chat_cd_lightbox_photo">Полноэкранный просмотр фото</string>
+    <string name="chat_lightbox_failed">Не удалось открыть изображение</string>
+    <string name="chat_thought_show_raw">Показать полностью</string>
+    <string name="chat_thought_hide_raw">Скрыть подробности</string>
+    <string name="chat_typing">печатает…</string>
+    <string name="chat_tool_default">Инструмент</string>
+    <string name="chat_diff_show">Показать изменения (%1$s)</string>
+    <string name="chat_diff_hide">Скрыть изменения (%1$s)</string>
+    <string name="chat_perm_title">Требуется разрешение</string>
+    <string name="chat_perm_bee_badge">🐝 Пчёлка роя: @%1$s</string>
+    <string name="chat_perm_default_action">Выполнение команды</string>
+    <string name="chat_perm_folder">Папка: %1$s</string>
+    <string name="chat_perm_chaining_warn">Внимание: команда содержит цепочку или перенаправление оболочки</string>
+    <string name="chat_perm_deny">Отклонить</string>
+    <string name="chat_perm_allow">Разрешить</string>
+    <string name="chat_code_fallback_lang">Код</string>
+    <string name="chat_code_copy">Копир.</string>
+    <string name="chat_cd_copy_code">Копировать код</string>
+    <string name="chat_sheet_model_title">Модель и размышление</string>
+    <string name="chat_sheet_model_empty">Текущая модель: %1$s. Полный список загружается с ноутбука после подключения.</string>
+    <string name="chat_sheet_effort_header">ГЛУБИНА РАЗМЫШЛЕНИЙ</string>
+    <string name="chat_cd_selected">Выбрано</string>
+    <string name="chat_sheet_policy_title">Режим доступа</string>
+    <string name="policy_review_label">Request Review</string>
+    <string name="policy_review_short">Проверка</string>
+    <string name="policy_review_desc">Подтверждать каждое изменение файлов и каждую команду.</string>
+    <string name="policy_default_label">Default</string>
+    <string name="policy_default_short">Стандарт</string>
+    <string name="policy_default_desc">Правки файлов применяются сразу, запуск команд требует разрешения.</string>
+    <string name="policy_auto_label">Auto</string>
+    <string name="policy_auto_short">Авто</string>
+    <string name="policy_auto_desc">Правки файлов и безопасные команды выполняются сами, опасные спрашивают разрешение.</string>
+    <string name="policy_turbo_label">Turbo</string>
+    <string name="policy_turbo_short">Turbo</string>
+    <string name="policy_turbo_desc">Постоянная автономная работа без запросов подтверждения (до ручного переключения).</string>
+
+    <!-- Artifact Preview Modal -->
+    <string name="artifact_preview_fallback_title">Предпросмотр</string>
+    <string name="artifact_sub_html">Интерактивное превью · песочница</string>
+    <string name="artifact_sub_image">Изображение · только чтение</string>
+    <string name="artifact_sub_markdown">Документ · только чтение</string>
+    <string name="artifact_sub_loading">Загрузка с ноутбука…</string>
+    <string name="artifact_sub_generic">Предпросмотр файла</string>
+    <string name="artifact_close_btn">✕ Закрыть</string>
+    <string name="artifact_loading_body">Загружаем предпросмотр…</string>
+    <string name="artifact_error_title">Не удалось открыть предпросмотр</string>
+    <string name="artifact_crash_title">Изолированный просмотр перезапущен</string>
+    <string name="artifact_crash_body">Процесс отрисовки HTML был остановлен системой. Основное приложение не затронуто.</string>
+    <string name="artifact_crash_reload">Перезагрузить превью</string>
+    <string name="artifact_footer_sandbox">🔒 Изолированный просмотр · без доступа к файлам</string>
+    <string name="artifact_image_meta">%1$s · %2$d×%3$d · %4$d КБ</string>
+    <string name="artifact_image_cd">Изображение предпросмотра</string>
+    <string name="artifact_image_decode_failed">Не удалось декодировать изображение предпросмотра</string>
+
+    <!-- ViewModel Snackbars & Errors -->
+    <string name="vm_err_no_bundle">Код автопоиска ещё не задан. Отсканируйте QR или вставьте ключ.</string>
+    <string name="vm_err_enter_password">Введите личный пароль</string>
+    <string name="vm_err_login_failed">Не удалось войти в ноутбук</string>
+    <string name="vm_err_offline_update">Нет связи с ноутбуком — дождитесь подключения</string>
+    <string name="vm_update_checking">Проверяем обновление…</string>
+    <string name="vm_update_check_failed">Не удалось проверить обновления</string>
+    <string name="vm_update_latest">Установлена актуальная версия v%1$s</string>
+    <string name="vm_update_no_sha">Сервер не передал контрольную сумму обновления (SHA-256)</string>
+    <string name="vm_update_downloading">Скачиваем v%1$s…</string>
+    <string name="vm_update_download_failed">Не удалось скачать обновление APK</string>
+    <string name="vm_err_parse_setup">Не удалось разобрать ключ настройки</string>
+    <string name="vm_err_parse_qr">Не удалось разобрать QR-код</string>
+    <string name="vm_pairing_searching">Ищем ноутбук…</string>
+    <string name="vm_pairing_connect_failed">Не удалось подключиться к ноутбуку</string>
+    <string name="vm_pairing_canceled">Вход отменён</string>
+    <string name="vm_err_offline_create">Нет связи с ноутбуком — дождитесь переподключения</string>
+    <string name="vm_err_create_window">Не удалось создать новую сессию</string>
+    <string name="vm_err_max_photos">Можно прикрепить не более %1$d фото к одному сообщению</string>
+    <string name="vm_warn_partial_photos">Добавлено первые %1$d фото (лимит — %2$d)</string>
+    <string name="vm_err_compress_photo">Не удалось сжать изображение</string>
+    <string name="vm_err_invalid_artifact_link">Некорректная ссылка предпросмотра</string>
+    <string name="vm_err_unsupported_artifact">Неподдерживаемый формат файла предпросмотра</string>
+    <string name="vm_err_artifact_load">Не удалось загрузить файл предпросмотра</string>
+    <string name="vm_err_no_active_window">Сначала создайте или выберите окно задачи</string>
+    <string name="vm_prompt_multi_screenshots">Посмотри прикреплённые скриншоты (%1$d)</string>
+    <string name="vm_prompt_single_screenshot">Посмотри прикреплённый скриншот</string>
+    <string name="vm_err_upload_photo">Не удалось загрузить фото — фото сохранено, повторите отправку</string>
+    <string name="vm_err_send_offline">Нет соединения с сервером — повторите после переподключения</string>
+    <string name="vm_err_auto_blocked">Режим Auto заблокирован на ноутбуке (allowRemoteAuto=false)</string>
+    <string name="vm_err_turbo_blocked">Режим Turbo заблокирован на ноутбуке (allowRemoteTurbo=false)</string>
+    <string name="vm_err_policy_send">Не удалось отправить смену режима доступа</string>
+    <string name="vm_err_perm_offline">Нет связи с сервером — повторите решение после переподключения</string>
+    <string name="vm_turn_ended_error">Завершено с ошибкой: %1$s</string>
+    <string name="vm_perm_default_title">Запрос действия</string>
+    <string name="countdown_seconds">%1$d сек</string>
+</resources>

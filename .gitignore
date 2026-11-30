@@ -1,0 +1,29 @@
+# Node / Bridge
+node_modules/
+bridge/dist/
+bridge/.env
+bridge/bridge.config.local.json
+*.log
+
+# Android / Gradle
+dist-apk/
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+
+# Local runtime state / databases / secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+devices.json
+attachments/
+.DS_Store
+Thumbs.db

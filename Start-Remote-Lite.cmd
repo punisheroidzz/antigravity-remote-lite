@@ -1,0 +1,139 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+chcp 65001 >nul
+
+title Antigravity Remote Lite v1.0.2 — Setup Wizard
+
+set "REPO_DIR=%~dp0"
+set "BRIDGE_DIR=%REPO_DIR%bridge"
+set "DATA_DIR=%LOCALAPPDATA%\antigravity-remote-lite"
+set "ADMIN_JSON=%DATA_DIR%\admin.json"
+set "TASK_NAME=AntigravityRemoteLiteBridge"
+
+echo.
+echo ========================================================================
+echo   Antigravity Remote Lite v1.0.2 — Windows PC Launcher
+echo ========================================================================
+echo.
+
+:: 1. Verify Node.js >= 22.12.0
+where node >nul 2>&1
+if errorlevel 1 goto :node_missing
+
+node -e "const p=process.versions.node.split('.').map(Number); process.exit((p[0]>22||(p[0]===22&&p[1]>=12))?0:1);"
+if errorlevel 1 goto :node_too_old
+
+:: 2. Install bridge dependencies if missing
+if exist "%BRIDGE_DIR%\node_modules" goto :check_build
+echo [1/4] Installing Bridge dependencies...
+call npm --prefix "%BRIDGE_DIR%" ci
+if not errorlevel 1 goto :check_build
+echo [WARN] npm ci failed; retrying with npm install...
+call npm --prefix "%BRIDGE_DIR%" install
+if errorlevel 1 goto :install_failed
+
+:check_build
+:: 3. Build TypeScript if dist/src/setup-cli.js or dist/src/index.js is missing or stale (skipped in prebuilt release zip)
+if not exist "%BRIDGE_DIR%\dist\src\setup-cli.js" goto :do_build
+if not exist "%BRIDGE_DIR%\dist\src\index.js" goto :do_build
+node -e "const fs=require('fs'),p=require('path');const b=process.argv[1],src=p.join(b,'src'),ts=p.join(b,'node_modules','typescript');if(!fs.existsSync(src)||!fs.existsSync(ts))process.exit(0);const d=fs.statSync(p.join(b,'dist','src','setup-cli.js')).mtimeMs;const stale=fs.readdirSync(src).some(f=>f.endsWith('.ts')&&fs.statSync(p.join(src,f)).mtimeMs>d+2000);process.exit(stale?1:0);" "%BRIDGE_DIR%"
+if errorlevel 1 goto :do_build
+goto :check_config
+
+:do_build
+echo [2/4] Building Bridge...
+call npm --prefix "%BRIDGE_DIR%" run build
+if errorlevel 1 goto :build_failed
+
+:check_config
+:: 4. Ensure safe default bridge.config.local.json exists
+if exist "%BRIDGE_DIR%\bridge.config.local.json" goto :check_running
+echo [3/4] Creating default bridge\bridge.config.local.json...
+node -e "const fs=require('fs'),p=require('path');const b=process.argv[1];const cfg=JSON.parse(fs.readFileSync(p.join(b,'bridge.config.example.json'),'utf8'));if(process.env.COMPUTERNAME){cfg.serverName=process.env.COMPUTERNAME.slice(0,48);}cfg.host='127.0.0.1';cfg.allowRemoteAuto=false;cfg.allowRemoteTurbo=false;fs.writeFileSync(p.join(b,'bridge.config.local.json'),JSON.stringify(cfg,null,2)+'\n','utf8');" "%BRIDGE_DIR%"
+if errorlevel 1 goto :config_failed
+
+:check_running
+:: 5. Check whether the Bridge background daemon is already responsive
+call :probe_bridge
+if not errorlevel 1 (
+  echo [4/4] Bridge background service is already running.
+  goto :launch_wizard
+)
+
+echo [4/4] Starting Antigravity Remote Lite Bridge in the background...
+schtasks /Query /TN "%TASK_NAME%" >nul 2>&1
+if errorlevel 1 (
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\install-autostart.ps1"
+)
+
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Start-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction Stop; exit 0 } catch { exit 1 }" >nul 2>&1
+if errorlevel 1 (
+  echo [WARN] Scheduled Task start unavailable; launching Bridge background process directly...
+  node -e "const cp=require('child_process');cp.spawn(process.execPath,['dist/src/index.js','--tunnel'],{cwd:process.argv[1],detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
+)
+
+:: Wait up to 15 seconds for Bridge readiness
+set "WAIT_COUNT=0"
+:wait_loop
+call :probe_bridge
+if not errorlevel 1 goto :launch_wizard
+set /a WAIT_COUNT+=1
+if %WAIT_COUNT% GEQ 15 goto :wait_timeout
+node -e "setTimeout(()=>{},1000)"
+goto :wait_loop
+
+:launch_wizard
+node "%BRIDGE_DIR%\dist\src\setup-cli.js" %*
+set "WIZARD_EXIT=%ERRORLEVEL%"
+if not "%WIZARD_EXIT%"=="0" (
+  echo.
+  echo [ERROR] Setup wizard exited with code %WIZARD_EXIT%.
+  pause
+)
+exit /b %WIZARD_EXIT%
+
+:probe_bridge
+if not exist "%ADMIN_JSON%" exit /b 1
+node -e "const fs=require('fs');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);process.exit(r.ok?0:1);}catch{process.exit(1);}})();" "%ADMIN_JSON%" >nul 2>&1
+exit /b %ERRORLEVEL%
+
+:node_missing
+echo [ERROR] Node.js is not installed or not in PATH.
+echo         Please install Node.js 22.12+ LTS ^(or 24+^) from: https://nodejs.org/
+echo.
+echo [ОШИБКА] Node.js не найден. Установите Node.js 22.12+ с сайта: https://nodejs.org/
+echo.
+pause
+exit /b 1
+
+:node_too_old
+for /f "delims=" %%v in ('node -v') do set "NODE_VER=%%v"
+echo [ERROR] Node.js %NODE_VER% is too old. Version 22.12.0 or newer is required.
+echo         Download from: https://nodejs.org/
+echo.
+echo [ОШИБКА] Версия Node.js %NODE_VER% устарела. Требуется Node.js 22.12.0 или новее.
+echo.
+pause
+exit /b 1
+
+:install_failed
+echo [ERROR] Failed to install Bridge dependencies.
+pause
+exit /b 1
+
+:build_failed
+echo [ERROR] Bridge build failed.
+pause
+exit /b 1
+
+:config_failed
+echo [ERROR] Failed to create bridge.config.local.json.
+pause
+exit /b 1
+
+:wait_timeout
+echo [ERROR] Bridge did not become ready within 15 seconds.
+echo         Check "%DATA_DIR%\bridge-daemon.log" for diagnostics.
+echo.
+pause
+exit /b 1
