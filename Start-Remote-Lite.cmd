@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.4 — Setup Wizard
+title Antigravity Remote Lite v1.0.4 窶・Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
@@ -14,7 +14,7 @@ set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.4 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.4 窶・Windows PC Launcher
 echo ========================================================================
 echo.
 
@@ -90,18 +90,20 @@ if errorlevel 1 (
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Start-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction Stop; exit 0 } catch { exit 1 }" >nul 2>&1
 if errorlevel 1 (
-  echo [WARN] Scheduled Task start unavailable; launching Bridge background process directly...
-  node -e "const cp=require('child_process');cp.spawn(process.execPath,['dist/src/index.js','--tunnel'],{cwd:process.argv[1],detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
+  call :spawn_bridge_fallback
 )
 
-:: Wait up to 15 seconds for Bridge readiness
+:: Wait up to 30 seconds (60 x 500ms) for Bridge readiness; if Scheduled Task lags after a recent stop, kick fallback at 3s
 set "WAIT_COUNT=0"
 :wait_loop
 call :probe_bridge
 if not errorlevel 1 goto :launch_wizard
 set /a WAIT_COUNT+=1
-if %WAIT_COUNT% GEQ 15 goto :wait_timeout
-node -e "setTimeout(()=>{},1000)"
+if "%WAIT_COUNT%"=="6" (
+  if not exist "%ADMIN_JSON%" call :spawn_bridge_fallback
+)
+if %WAIT_COUNT% GEQ 60 goto :wait_timeout
+node -e "setTimeout(()=>{},500)"
 goto :wait_loop
 
 :launch_wizard
@@ -119,6 +121,14 @@ if not exist "%ADMIN_JSON%" exit /b 1
 node -e "const fs=require('fs'),p=require('path');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const bDir=p.resolve(process.argv[2]);const pkgVer=JSON.parse(fs.readFileSync(p.join(bDir,'package.json'),'utf8')).version;if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);if(!r.ok)process.exit(1);const st=await r.json();const sameVer=st&&st.version===pkgVer;const sameDir=!st||!st.bridgeDir||p.resolve(String(st.bridgeDir)).toLowerCase()===bDir.toLowerCase();process.exit((sameVer&&sameDir)?0:2);}catch{process.exit(1);}})();" "%ADMIN_JSON%" "%BRIDGE_DIR%" >nul 2>&1
 exit /b %ERRORLEVEL%
 
+:spawn_bridge_fallback
+if exist "%DATA_DIR%\run-bridge-hidden.vbs" (
+  wscript.exe //B //NoLogo "%DATA_DIR%\run-bridge-hidden.vbs" >nul 2>&1
+) else (
+  node -e "const cp=require('child_process');cp.spawn(process.execPath,['dist/src/index.js','--tunnel'],{cwd:process.argv[1],detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
+)
+exit /b 0
+
 :stop_stale_bridge
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Stop-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction SilentlyContinue } catch {}; Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*run-bridge-daemon.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
 if exist "%ADMIN_JSON%" (
@@ -130,7 +140,7 @@ exit /b 0
 echo [ERROR] Node.js is not installed or not in PATH.
 echo         Please install Node.js 22.12+ LTS ^(or 24+^) from: https://nodejs.org/
 echo.
-echo [ОШИБКА] Node.js не найден. Установите Node.js 22.12+ с сайта: https://nodejs.org/
+echo [ﾐ榧ｨﾐ侑岱墟疹 Node.js ﾐｽﾐｵ ﾐｽﾐｰﾐｹﾐｴﾐｵﾐｽ. ﾐ｣ﾑ・ひｰﾐｽﾐｾﾐｲﾐｸﾑひｵ Node.js 22.12+ ﾑ・ﾑ・ｰﾐｹﾑひｰ: https://nodejs.org/
 echo.
 pause
 exit /b 1
@@ -140,7 +150,7 @@ for /f "delims=" %%v in ('node -v') do set "NODE_VER=%%v"
 echo [ERROR] Node.js %NODE_VER% is too old. Version 22.12.0 or newer is required.
 echo         Download from: https://nodejs.org/
 echo.
-echo [ОШИБКА] Версия Node.js %NODE_VER% устарела. Требуется Node.js 22.12.0 или новее.
+echo [ﾐ榧ｨﾐ侑岱墟疹 ﾐ漬ｵﾑﾑ・ｸﾑ・Node.js %NODE_VER% ﾑτ・ひｰﾑﾐｵﾐｻﾐｰ. ﾐ｢ﾑﾐｵﾐｱﾑσｵﾑび・・Node.js 22.12.0 ﾐｸﾐｻﾐｸ ﾐｽﾐｾﾐｲﾐｵﾐｵ.
 echo.
 pause
 exit /b 1
@@ -161,7 +171,7 @@ pause
 exit /b 1
 
 :wait_timeout
-echo [ERROR] Bridge did not become ready within 15 seconds.
+echo [ERROR] Bridge did not become ready within 30 seconds.
 echo         Check "%DATA_DIR%\bridge-daemon.log" for diagnostics.
 echo.
 pause

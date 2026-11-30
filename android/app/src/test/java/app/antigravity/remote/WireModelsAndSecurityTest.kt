@@ -3022,5 +3022,11 @@ class WireModelsAndSecurityTest {
             nowEnvelopeMs,
             app.antigravity.remote.viewmodel.resolveMessageActivityTimestampMs(0L, nowEnvelopeMs)
         )
+
+        // 6. Cloudflare dead-tunnel HTTP 403 (no X-ARL-Auth-Error: revoked) must NOT trigger permanent device revocation
+        assertFalse(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = true, code = 403, authErr = null))
+        assertFalse(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = true, code = 403, authErr = ""))
+        assertTrue(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = true, code = 403, authErr = "revoked"))
+        assertFalse(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = false, code = 403, authErr = "revoked"))
     }
 }

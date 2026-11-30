@@ -1009,7 +1009,7 @@ class BridgeClient(
                                 firstCandidateFailed.complete(Unit)
                             }
 
-                            if (cfg.isV2 && code == 403) {
+                            if (isTerminalWsDeviceRevoked(cfg.isV2, code, authErr)) {
                                 if (winnerClaimed.compareAndSet(false, true)) {
                                     cancelLosingSockets(null)
                                     shouldStayConnected = false
@@ -1141,7 +1141,7 @@ class BridgeClient(
         t: Throwable
     ) {
         if (cfg.isV2) {
-            if (code == 403) {
+            if (isTerminalWsDeviceRevoked(cfg.isV2, code, authErr)) {
                 shouldStayConnected = false
                 _connectionState.value = _connectionState.value.copy(
                     phase = ConnectionPhase.DISCONNECTED,
@@ -1815,10 +1815,10 @@ class BridgeClient(
     private fun mapEnrollmentHttpError(code: Int, body: String): IOException {
         val lower = body.lowercase()
         return when {
-            code == 403 && lower.contains("enrollment_locked") ->
+            code == 403 && (lower.contains("enrollment_locked") || lower.contains("enrollment_disabled")) ->
                 EnrollmentTerminalException("Подключение новых телефонов сейчас заблокировано. Откройте карточку на ноутбуке.")
-            code == 409 || lower.contains("max_devices") ->
-                EnrollmentTerminalException("Достигнут лимит устройств на ноутбуке. Отвяжите старое устройство в карточке.")
+            code == 409 || lower.contains("max_devices") || lower.contains("device_limit") ->
+                EnrollmentTerminalException("Достигнут лимит устройств на ноутбуке (3/3). Отвяжите старое устройство кнопкой [R] в окне моста.")
             code == 429 ->
                 EnrollmentTerminalException("Слишком много попыток входа. Повторите через минуту.")
             code == 401 ->
@@ -2967,3 +2967,6 @@ class BridgeClient(
         }
     }
 }
+
+internal fun isTerminalWsDeviceRevoked(isV2: Boolean, code: Int?, authErr: String?): Boolean =
+    isV2 && code == 403 && authErr == "revoked"
