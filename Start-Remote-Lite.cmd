@@ -2,17 +2,19 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.2 — Setup Wizard
+title Antigravity Remote Lite v1.0.3 — Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
+set "BUNDLED_BIN=%BRIDGE_DIR%\bin"
+if exist "%BUNDLED_BIN%\node.exe" set "PATH=%BUNDLED_BIN%;%PATH%"
 set "DATA_DIR=%LOCALAPPDATA%\antigravity-remote-lite"
 set "ADMIN_JSON=%DATA_DIR%\admin.json"
 set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.2 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.3 — Windows PC Launcher
 echo ========================================================================
 echo.
 
@@ -53,6 +55,19 @@ node -e "const fs=require('fs'),p=require('path');const b=process.argv[1];const 
 if errorlevel 1 goto :config_failed
 
 :check_running
+:: 4b. Ensure cloudflared Quick Tunnel helper is available (bundled in release zip, or auto-downloaded once on git clone)
+if exist "%BUNDLED_BIN%\cloudflared.exe" goto :cloudflared_ok
+where cloudflared >nul 2>&1
+if not errorlevel 1 goto :cloudflared_ok
+if exist "%DATA_DIR%\bin\cloudflared.exe" goto :cloudflared_ok
+if exist "%ProgramFiles%\cloudflared\cloudflared.exe" goto :cloudflared_ok
+if exist "%ProgramFiles(x86)%\cloudflared\cloudflared.exe" goto :cloudflared_ok
+if exist "%LOCALAPPDATA%\Microsoft\WinGet\Links\cloudflared.exe" goto :cloudflared_ok
+echo [3/4] Downloading Cloudflare Quick Tunnel helper ^(first run only^)...
+node -e "const fs=require('fs'),p=require('path');(async()=>{try{const t=p.join(process.argv[1],'bin','cloudflared.exe');fs.mkdirSync(p.dirname(t),{recursive:true});const a=process.arch==='ia32'?'cloudflared-windows-386.exe':'cloudflared-windows-amd64.exe';const r=await fetch('https://github.com/cloudflare/cloudflared/releases/latest/download/'+a,{redirect:'follow',signal:AbortSignal.timeout(90000)});if(!r.ok)process.exit(1);const buf=Buffer.from(await r.arrayBuffer());if(buf.length<5242880||buf[0]!==0x4d||buf[1]!==0x5a)process.exit(1);const tmp=t+'.part';fs.writeFileSync(tmp,buf);fs.renameSync(tmp,t);process.exit(0);}catch{process.exit(1);}})();" "%DATA_DIR%"
+if errorlevel 1 echo [INFO] Could not download cloudflared helper; continuing in Direct LAN Wi-Fi mode.
+
+:cloudflared_ok
 :: 5. Check whether the Bridge background daemon is already responsive
 call :probe_bridge
 if not errorlevel 1 (

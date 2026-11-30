@@ -489,6 +489,16 @@ internal fun sanitizeArtifactPreviewDto(
 }
 
 @Immutable
+data class HeldQueuedPromptUi(
+    val id: String,
+    val windowId: String,
+    val rawText: String,
+    val displayText: String,
+    val stagedAttachments: List<CompressedImage> = emptyList(),
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
+@Immutable
 data class MainUiState(
     val isInitialized: Boolean = false,
     val config: BridgeConnectionConfig? = null,
@@ -518,6 +528,8 @@ data class MainUiState(
     val loginRateLimitRemainingSec: Int = 0,
     val deviceLimitPrompt: DeviceLimitPromptUi? = null,
     val biometricLockEnabled: Boolean = false,
+    val holdQueuedMessagesEnabled: Boolean = true,
+    val heldQueuedByWindow: Map<String, List<HeldQueuedPromptUi>> = emptyMap(),
     val isAppLocked: Boolean = false,
     val isCheckingUpdate: Boolean = false,
     val updateStatusText: String? = null,
@@ -544,6 +556,9 @@ data class MainUiState(
 
     val activeMessages: List<ChatMessageDto>
         get() = activeWindow?.let { messagesByWindow[it.windowId] } ?: emptyList()
+
+    val activeHeldQueuedPrompts: List<HeldQueuedPromptUi>
+        get() = activeWindow?.let { heldQueuedByWindow[it.windowId] } ?: emptyList()
 
     val stagedAttachment: CompressedImage?
         get() = stagedAttachments.firstOrNull()
@@ -793,6 +808,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         observeThemeMode()
         observeLanguagePreference()
         observeBiometricLock()
+        observeHoldQueuedMessages()
         observeConnectionState()
         observeIncomingFrames()
         observeDiscoveredConfigUpdates()
@@ -813,6 +829,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(biometricLockEnabled = enabled) }
             }
         }
+    }
+
+    private fun observeHoldQueuedMessages() {
+        viewModelScope.launch {
+            vault.holdQueuedMessagesFlow.collect { enabled ->
+                _uiState.update { it.copy(holdQueuedMessagesEnabled = enabled) }
+            }
+        }
+    }
+
+    fun setHoldQueuedMessagesEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            vault.saveHoldQueuedMessagesEnabled(enabled)
+        }
+        _uiState.update { it.copy(holdQueuedMessagesEnabled = enabled) }
     }
 
     private fun observeDiscoveredConfigUpdates() {
@@ -1924,6 +1955,153 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        val isWindowRunningNow = state.windows
+            .firstOrNull { it.windowId == win.windowId }
+            ?.runState == "running"
+
+        // Antigravity IDE style hold-above-input queue when agent is actively working and toggle is ON
+        if (isWindowRunningNow && state.holdQueuedMessagesEnabled) {
+            val heldItem = HeldQueuedPromptUi(
+                id = "held_${System.currentTimeMillis()}_${localOptimisticSeq.incrementAndGet()}",
+                windowId = win.windowId,
+                rawText = cleanText,
+                displayText = SecuritySanitizer.sanitizeMultiline(promptText, MAX_CHAT_MSG_LEN),
+                stagedAttachments = stagedList
+            )
+            _uiState.update { cur ->
+                val curQueue = cur.heldQueuedByWindow[win.windowId].orEmpty()
+                if (curQueue.size >= 10) {
+                    return@update cur
+                }
+                cur.copy(
+                    heldQueuedByWindow = cur.heldQueuedByWindow + (win.windowId to (curQueue + heldItem)),
+                    stagedAttachments = cur.stagedAttachments.drop(stagedList.size)
+                )
+            }
+            maybeAutoFlushHeldQueue(win.windowId)
+            return
+        }
+
+        dispatchPromptInternal(
+            windowId = win.windowId,
+            promptText = promptText,
+            stagedList = stagedList,
+            consumeComposerAttachments = true,
+            sendImmediate = false,
+            onFailureRestore = onRestoreDraft
+        )
+    }
+
+    fun sendHeldPromptNow(heldId: String) {
+        var popped: HeldQueuedPromptUi? = null
+        _uiState.update { cur ->
+            val nextMap = LinkedHashMap<String, List<HeldQueuedPromptUi>>()
+            for ((wId, list) in cur.heldQueuedByWindow) {
+                val match = list.firstOrNull { it.id == heldId }
+                if (match != null && popped == null) {
+                    popped = match
+                    val rest = list.filterNot { it.id == heldId }
+                    if (rest.isNotEmpty()) nextMap[wId] = rest
+                } else if (list.isNotEmpty()) {
+                    nextMap[wId] = list
+                }
+            }
+            cur.copy(heldQueuedByWindow = nextMap)
+        }
+        val item = popped ?: return
+        dispatchPromptInternal(
+            windowId = item.windowId,
+            promptText = item.displayText,
+            stagedList = item.stagedAttachments,
+            consumeComposerAttachments = false,
+            sendImmediate = true,
+            onFailureRestore = {
+                _uiState.update { cur ->
+                    val existing = cur.heldQueuedByWindow[item.windowId].orEmpty()
+                    cur.copy(heldQueuedByWindow = cur.heldQueuedByWindow + (item.windowId to (listOf(item) + existing)))
+                }
+            }
+        )
+    }
+
+    fun removeHeldPrompt(heldId: String) {
+        _uiState.update { cur ->
+            val nextMap = LinkedHashMap<String, List<HeldQueuedPromptUi>>()
+            for ((wId, list) in cur.heldQueuedByWindow) {
+                val rest = list.filterNot { it.id == heldId }
+                if (rest.isNotEmpty()) nextMap[wId] = rest
+            }
+            cur.copy(heldQueuedByWindow = nextMap)
+        }
+    }
+
+    fun editHeldPrompt(heldId: String): String? {
+        var popped: HeldQueuedPromptUi? = null
+        _uiState.update { cur ->
+            val nextMap = LinkedHashMap<String, List<HeldQueuedPromptUi>>()
+            for ((wId, list) in cur.heldQueuedByWindow) {
+                val match = list.firstOrNull { it.id == heldId }
+                if (match != null && popped == null) {
+                    popped = match
+                    val rest = list.filterNot { it.id == heldId }
+                    if (rest.isNotEmpty()) nextMap[wId] = rest
+                } else if (list.isNotEmpty()) {
+                    nextMap[wId] = list
+                }
+            }
+            val restoredStaged = if (popped != null && popped!!.stagedAttachments.isNotEmpty()) {
+                (cur.stagedAttachments + popped!!.stagedAttachments).take(MAX_STAGED_ATTACHMENTS)
+            } else {
+                cur.stagedAttachments
+            }
+            cur.copy(
+                heldQueuedByWindow = nextMap,
+                stagedAttachments = restoredStaged
+            )
+        }
+        return popped?.rawText
+    }
+
+    private fun maybeAutoFlushHeldQueue(windowId: String) {
+        var nextToSend: HeldQueuedPromptUi? = null
+        _uiState.update { cur ->
+            val win = cur.windows.firstOrNull { it.windowId == windowId } ?: return@update cur
+            if (win.runState == "running" || cur.isSendingPrompt) return@update cur
+            val list = cur.heldQueuedByWindow[windowId].orEmpty()
+            if (list.isEmpty()) return@update cur
+            nextToSend = list.first()
+            val rest = list.drop(1)
+            val nextMap = if (rest.isEmpty()) {
+                cur.heldQueuedByWindow - windowId
+            } else {
+                cur.heldQueuedByWindow + (windowId to rest)
+            }
+            cur.copy(heldQueuedByWindow = nextMap)
+        }
+        val item = nextToSend ?: return
+        dispatchPromptInternal(
+            windowId = item.windowId,
+            promptText = item.displayText,
+            stagedList = item.stagedAttachments,
+            consumeComposerAttachments = false,
+            sendImmediate = false,
+            onFailureRestore = {
+                _uiState.update { cur ->
+                    val existing = cur.heldQueuedByWindow[item.windowId].orEmpty()
+                    cur.copy(heldQueuedByWindow = cur.heldQueuedByWindow + (item.windowId to (listOf(item) + existing)))
+                }
+            }
+        )
+    }
+
+    private fun dispatchPromptInternal(
+        windowId: String,
+        promptText: String,
+        stagedList: List<CompressedImage>,
+        consumeComposerAttachments: Boolean,
+        sendImmediate: Boolean,
+        onFailureRestore: () -> Unit
+    ) {
         viewModelScope.launch {
             _uiState.update { it.copy(isSendingPrompt = true) }
 
@@ -1937,7 +2115,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 if (uploadRes.isFailure) {
                     _uiState.update { it.copy(isSendingPrompt = false) }
-                    onRestoreDraft()
+                    onFailureRestore()
                     _snackbarMessages.tryEmit(
                         uploadRes.exceptionOrNull()?.message ?: str(R.string.vm_err_upload_photo)
                     )
@@ -1950,18 +2128,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
 
-            val isFollowUp = _uiState.value.windows
-                .firstOrNull { it.windowId == win.windowId }
+            val isFollowUp = !sendImmediate && _uiState.value.windows
+                .firstOrNull { it.windowId == windowId }
                 ?.runState == "running"
 
             val sent = bridgeClient.sendPrompt(
-                windowId = win.windowId,
+                windowId = windowId,
                 text = promptText,
-                attachmentIds = attachmentIds
+                attachmentIds = attachmentIds,
+                sendImmediate = sendImmediate
             )
             if (!sent) {
                 _uiState.update { it.copy(isSendingPrompt = false) }
-                onRestoreDraft()
+                onFailureRestore()
                 _snackbarMessages.tryEmit(str(R.string.vm_err_send_offline))
                 return@launch
             }
@@ -1979,20 +2158,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 updatedAt = sentAtMs
             )
             _uiState.update { cur ->
-                val list = (cur.messagesByWindow[win.windowId].orEmpty() + optimistic)
+                val list = (cur.messagesByWindow[windowId].orEmpty() + optimistic)
                     .takeLast(MAX_MESSAGES_PER_WINDOW)
                 val updatedWins = bumpWindowAndSort(
                     windows = cur.windows,
-                    windowId = win.windowId,
+                    windowId = windowId,
                     updatedAtMs = sentAtMs,
                     runState = "running"
                 )
-                val nextActivity = maxOf(cur.lastActivityAtMs[win.windowId] ?: 0L, sentAtMs)
+                val nextActivity = maxOf(cur.lastActivityAtMs[windowId] ?: 0L, sentAtMs)
                 cur.copy(
                     windows = updatedWins,
-                    messagesByWindow = cur.messagesByWindow + (win.windowId to list),
-                    lastActivityAtMs = cur.lastActivityAtMs + (win.windowId to nextActivity),
-                    stagedAttachments = cur.stagedAttachments.drop(stagedList.size),
+                    messagesByWindow = cur.messagesByWindow + (windowId to list),
+                    lastActivityAtMs = cur.lastActivityAtMs + (windowId to nextActivity),
+                    stagedAttachments = if (consumeComposerAttachments) {
+                        cur.stagedAttachments.drop(stagedList.size)
+                    } else {
+                        cur.stagedAttachments
+                    },
                     isSendingPrompt = false
                 )
             }
@@ -2284,6 +2467,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             viewModelScope.launch(Dispatchers.IO) { vault.saveConfig(cfg) }
                         }
                         emittedPackets.forEach { _pollenEvents.tryEmit(it) }
+                        cleanWindows.forEach { w ->
+                            if (w.runState != "running") {
+                                maybeAutoFlushHeldQueue(w.windowId)
+                            }
+                        }
                         refreshWorkspaces()
                         syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()
@@ -2330,6 +2518,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 activeWindowId = state.activeWindowId ?: effectiveWin.windowId
                             )
                         }
+                        if (cleanWin.runState != "running") {
+                            maybeAutoFlushHeldQueue(cleanWin.windowId)
+                        }
                         syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()
                     }
@@ -2366,6 +2557,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             state.copy(
                                 windows = remaining,
                                 activeWindowId = nextActive,
+                                heldQueuedByWindow = state.heldQueuedByWindow - closed.windowId,
                                 activeTab = nextTab,
                                 swarmsByWindow = nextSwarms,
                                 swarm = nextSwarm,
@@ -2504,6 +2696,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 messagesByWindow = state.messagesByWindow + (end.windowId to finalized),
                                 isSendingPrompt = false
                             )
+                        }
+                        if (end.stopReason != "cancelled" && end.error.isNullOrBlank()) {
+                            maybeAutoFlushHeldQueue(end.windowId)
                         }
                         syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()

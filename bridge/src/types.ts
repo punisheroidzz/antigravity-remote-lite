@@ -174,7 +174,7 @@ export interface WorkspaceRootDto {
 
 export type ClientFrame =
   | { type: 'client.resume'; lastSeq: number }
-  | { type: 'chat.prompt'; windowId: string; text: string; attachmentIds?: string[] }
+  | { type: 'chat.prompt'; windowId: string; text: string; attachmentIds?: string[]; sendImmediate?: boolean }
   | { type: 'chat.cancel'; windowId: string }
   | { type: 'chat.set_config'; windowId: string; configId: 'model' | 'thought_level'; value: string }
   | { type: 'chat.set_policy'; windowId: string; policy: PolicyPreset }

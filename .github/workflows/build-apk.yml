@@ -55,12 +55,13 @@ jobs:
           npm run typecheck
           npm run test:unit
 
-      - name: Package ready-to-run Windows PC zip
+      - name: Package standalone Windows PC zip (with portable node.exe + cloudflared.exe)
         shell: pwsh
         run: |
           $stageRoot = Join-Path $env:RUNNER_TEMP 'Antigravity-Remote-Lite-PC'
           $stageBridge = Join-Path $stageRoot 'bridge'
-          New-Item -ItemType Directory -Force -Path (Join-Path $stageBridge 'dist'), (Join-Path $stageBridge 'scripts') | Out-Null
+          $stageBin = Join-Path $stageBridge 'bin'
+          New-Item -ItemType Directory -Force -Path (Join-Path $stageBridge 'dist'), (Join-Path $stageBridge 'scripts'), $stageBin | Out-Null
           Copy-Item -LiteralPath 'Start-Remote-Lite.cmd', 'README.md', 'LICENSE' -Destination $stageRoot
           Copy-Item -LiteralPath 'bridge/package.json', 'bridge/package-lock.json', 'bridge/bridge.config.example.json' -Destination $stageBridge
           Copy-Item -LiteralPath 'bridge/scripts/install-autostart.ps1' -Destination (Join-Path $stageBridge 'scripts')
@@ -74,6 +75,26 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item -LiteralPath 'package-lock.json' -Force -ErrorAction SilentlyContinue
           Pop-Location
+
+          # Bundle portable Node.js 24 x64 runtime (MIT) so users need zero external Node install
+          $nodeSrc = (Get-Command node -ErrorAction Stop).Source
+          Copy-Item -LiteralPath $nodeSrc -Destination (Join-Path $stageBin 'node.exe') -Force
+
+          # Bundle portable Cloudflare Quick Tunnel binary (Apache-2.0) so Remote relay works out of the box
+          $cfPath = Join-Path $stageBin 'cloudflared.exe'
+          Invoke-WebRequest -Uri 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe' -OutFile $cfPath -TimeoutSec 120
+          $cfBytes = [IO.File]::ReadAllBytes($cfPath)
+          if ($cfBytes.Length -lt 5242880 -or $cfBytes[0] -ne 0x4D -or $cfBytes[1] -ne 0x5A) {
+            Write-Error "Bundled cloudflared.exe failed PE validation"
+            exit 1
+          }
+
+          @"
+          Third-Party Bundled Runtime Binaries (bridge/bin):
+          - node.exe (Node.js): MIT License — https://github.com/nodejs/node/blob/main/LICENSE
+          - cloudflared.exe (Cloudflare Tunnel client): Apache License 2.0 — https://github.com/cloudflare/cloudflared/blob/master/LICENSE
+          "@ | Set-Content -LiteralPath (Join-Path $stageBin 'THIRD_PARTY_NOTICES.txt') -Encoding UTF8
+
           New-Item -ItemType Directory -Force -Path 'dist-pc' | Out-Null
           Compress-Archive -Path $stageRoot -DestinationPath 'dist-pc/antigravity-remote-lite-windows-pc.zip' -Force
 

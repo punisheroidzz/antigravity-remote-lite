@@ -402,6 +402,7 @@ interface ActiveWindowRuntime {
   lastSentEffectiveText: string | null;
   lastSentUserAtMs: number;
   pendingFollowUps: QueuedFollowUpEntry[];
+  steerInterruptPending?: boolean;
 }
 
 export interface AcpManagerEvents {
@@ -651,7 +652,13 @@ export interface AcpManagerInterface extends EventEmitter {
   getPendingPermissions(): PermissionRequestDto[];
   hasRunningTurns(): boolean;
   createWindow(cwd: string, title?: string, customCwdDisplay?: string, options?: CreateWindowOptions): Promise<WindowSummaryDto>;
-  sendPrompt(windowId: string, text: string, attachmentIds: string[], deviceId: string): Promise<void>;
+  sendPrompt(
+    windowId: string,
+    text: string,
+    attachmentIds: string[],
+    deviceId: string,
+    sendImmediate?: boolean
+  ): Promise<void>;
   purgePendingFollowUpsForDevice?(deviceId?: string): number;
   cancelTurn(windowId: string): Promise<void>;
   setConfig(windowId: string, configId: 'model' | 'thought_level', value: string): Promise<WindowSummaryDto>;
@@ -1755,7 +1762,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     windowId: string,
     text: string,
     attachmentIds: string[],
-    deviceId: string
+    deviceId: string,
+    sendImmediate = false
   ): Promise<void> {
     const rt = this.windows.get(windowId);
     if (!rt || rt.row.closed) {
@@ -1807,8 +1815,49 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
     // Feature 2: Never corrupt active streaming buffers when a follow-up arrives mid-turn!
     // Enqueue FIFO (bounded to MAX_QUEUED_FOLLOWUPS_PER_WINDOW), persist & broadcast `queued: true`,
-    // and auto-drain cleanly once the active turn completes.
+    // and auto-drain cleanly once the active turn completes — UNLESS `sendImmediate` ("Send now") is requested!
     if (rt.runState === 'running' || rt.startingTurn) {
+      if (sendImmediate && !rt.startingTurn && rt.syncMode === 'live_desktop' && this.desktopLs?.isConnected()) {
+        // Antigravity IDE "Send Now": inject high-priority user message straight into the live running Desktop cascade
+        const lsMedia: Array<{ mimeType: string; inlineData: string }> = [];
+        for (const attId of safeAttachmentIds) {
+          const loaded = this.attachments.readBase64(attId, deviceId);
+          if (loaded) lsMedia.push({ mimeType: loaded.mimeType, inlineData: loaded.data });
+        }
+        const cascadeConfig = this.desktopLs.buildCascadeConfigForTurn(
+          rt.row.policy,
+          rt.row.model,
+          rt.row.thoughtLevel
+        );
+        const immediateMsg: ChatMessageDto = {
+          messageId,
+          role: 'user',
+          text: redactedUserText,
+          isStreaming: false,
+          hasImage: safeAttachmentIds.length > 0,
+          ...(safeAttachmentIds.length > 0 ? { attachmentIds: safeAttachmentIds } : {}),
+          queued: false,
+          createdAt: nowTs,
+          updatedAt: nowTs,
+        };
+        rt.lastSentUserText = redactedUserText.trim();
+        rt.lastSentEffectiveText = this.redactor.redactString(effectiveText).trim();
+        rt.lastSentUserAtMs = nowTs;
+        rt.lastActivityAt = nowTs;
+        rt.row.updatedAt = nowTs;
+        this.storage.saveMessage(windowId, immediateMsg);
+        this.storage.upsertWindow(rt.row);
+        this.emit('chatMessage', windowId, immediateMsg);
+        this.emit('windowUpdated', this.buildWindowSummary(rt));
+        await this.desktopLs.sendUserCascadeMessage({
+          cascadeId: rt.row.acpSessionId,
+          text: effectiveText,
+          media: lsMedia.length > 0 ? lsMedia : undefined,
+          cascadeConfig,
+        });
+        return;
+      }
+
       if (rt.pendingFollowUps.length >= MAX_QUEUED_FOLLOWUPS_PER_WINDOW) {
         throw new Error(
           `Очередь сообщений переполнена (максимум ${MAX_QUEUED_FOLLOWUPS_PER_WINDOW}).`
@@ -1827,7 +1876,17 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       };
       this.storage.saveMessage(windowId, queuedMsg);
       this.emit('chatMessage', windowId, queuedMsg);
-      rt.pendingFollowUps.push(entry);
+      if (sendImmediate) {
+        rt.pendingFollowUps.unshift(entry);
+        rt.steerInterruptPending = true;
+        rt.cancelGeneration += 1;
+        const worker = this.workers.get(rt.pool);
+        if (worker && worker.isAlive()) {
+          worker.notify('session/cancel', { sessionId: rt.row.acpSessionId });
+        }
+      } else {
+        rt.pendingFollowUps.push(entry);
+      }
       rt.lastActivityAt = nowTs;
       rt.row.updatedAt = nowTs;
       this.storage.upsertWindow(rt.row);
@@ -2190,8 +2249,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       rt.pendingFollowUps.length = 0;
       return;
     }
+    const wasSteerInterrupt = Boolean(rt.steerInterruptPending);
+    rt.steerInterruptPending = false;
     if (rt.pendingFollowUps.length === 0) return;
-    if (stopReason === 'cancelled' || error !== null) {
+    if ((stopReason === 'cancelled' && !wasSteerInterrupt) || error !== null) {
       this.clearPendingFollowUps(rt, !this.shuttingDown);
       return;
     }
@@ -2361,6 +2422,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     const rt = this.windows.get(windowId);
     if (!rt || rt.row.closed) throw new Error(`Unknown window: ${windowId}`);
     // RT-P1-04: Synchronously bump cancelGeneration BEFORE any await so in-flight turn setup aborts cleanly
+    rt.steerInterruptPending = false;
     rt.cancelGeneration += 1;
     this.clearPendingFollowUps(rt, true);
     if (rt.syncMode === 'live_desktop' && this.desktopLs?.isConnected()) {

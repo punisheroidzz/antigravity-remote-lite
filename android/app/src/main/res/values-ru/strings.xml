@@ -252,4 +252,13 @@
     <string name="vm_turn_ended_error">Завершено с ошибкой: %1$s</string>
     <string name="vm_perm_default_title">Запрос действия</string>
     <string name="countdown_seconds">%1$d сек</string>
+    <string name="chat_jump_to_bottom">↓ К ответу</string>
+    <string name="chat_queued_header">В очереди (%1$d) · ждёт конца ответа</string>
+    <string name="chat_queued_edit">✎ Изменить</string>
+    <string name="chat_queued_auto_hint">Отправится само, когда агент закончит</string>
+    <string name="chat_queued_send_now">Отправить сейчас ↑</string>
+    <string name="chat_input_add_more_queued">Написать ещё в очередь…</string>
+    <string name="settings_section_chat">Чат и отправка</string>
+    <string name="settings_hold_queued_title">Ожидание в окошке (как в Antigravity)</string>
+    <string name="settings_hold_queued_sub">Когда агент занят, держать сообщение над полем ввода с кнопкой «Отправить сейчас» и автоотправкой после ответа</string>
 </resources>

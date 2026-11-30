@@ -1450,11 +1450,21 @@ class BridgeClient(
         return ws.send(rawJson)
     }
 
-    fun sendPrompt(windowId: String, text: String, attachmentIds: List<String> = emptyList()): Boolean =
+    fun sendPrompt(
+        windowId: String,
+        text: String,
+        attachmentIds: List<String> = emptyList(),
+        sendImmediate: Boolean = false
+    ): Boolean =
         sendJson(
             WireJson.encodeToString(
                 ChatPromptFrame.serializer(),
-                ChatPromptFrame(windowId = windowId, text = text, attachmentIds = attachmentIds)
+                ChatPromptFrame(
+                    windowId = windowId,
+                    text = text,
+                    attachmentIds = attachmentIds,
+                    sendImmediate = sendImmediate
+                )
             )
         )
 

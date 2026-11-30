@@ -2752,7 +2752,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       isTty: false,
       qrRenderer: async () => '██ MOCK QR ██',
     });
-    assert.ok(onceOutput.includes('v1.0.2'));
+    assert.ok(onceOutput.includes('v1.0.3'));
     assert.ok(onceOutput.includes('DemoPC'));
     assert.ok(onceOutput.includes('██ MOCK QR ██'));
     assert.equal(onceOutput.includes(sampleSetupUri), false, 'Never print plaintext ag2:// URI to stdout');

@@ -642,12 +642,16 @@ private fun AntigravityRemoteApp(
                                     capabilities = uiState.capabilities,
                                     availableSlashCommands = uiState.availableSlashCommands,
                                     stagedAttachments = uiState.stagedAttachments,
+                                    heldQueuedPrompts = uiState.activeHeldQueuedPrompts,
                                     isCompressingImage = uiState.isCompressingImage,
                                     isSendingPrompt = uiState.isSendingPrompt,
                                     isCreatingWindow = uiState.isCreatingWindow,
                                     isOffline = uiState.connection.phase != ConnectionPhase.ONLINE,
                                     lastActivityAtMs = activeLastActivityMs,
                                     onSendPrompt = { text, restoreDraft -> viewModel.sendPrompt(text, restoreDraft) },
+                                    onSendHeldPromptNow = { viewModel.sendHeldPromptNow(it) },
+                                    onEditHeldPrompt = { viewModel.editHeldPrompt(it) },
+                                    onRemoveHeldPrompt = { viewModel.removeHeldPrompt(it) },
                                     onCancelTurn = { viewModel.cancelActiveTurn() },
                                     onPickImage = launchMultiPhotoPicker,
                                     onRemoveStagedAttachment = { viewModel.removeStagedAttachment(it) },
@@ -729,6 +733,7 @@ private fun AntigravityRemoteApp(
                         },
                         onSelectTheme = { viewModel.setThemeMode(it) },
                         onSelectLanguage = { viewModel.setLanguagePreference(it) },
+                        onToggleHoldQueuedMessages = { viewModel.setHoldQueuedMessagesEnabled(it) },
                         onToggleBiometricLock = { enabled ->
                             if (enabled && canUseBiometrics) {
                                 launchBiometricPrompt(
@@ -1122,6 +1127,7 @@ private fun EditorialSlideOutDrawerContent(
     onSelectWindow: (String) -> Unit,
     onSelectTheme: (String) -> Unit,
     onSelectLanguage: (LanguagePreference) -> Unit,
+    onToggleHoldQueuedMessages: (Boolean) -> Unit,
     onToggleBiometricLock: (Boolean) -> Unit,
     onCheckForUpdate: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -1639,6 +1645,56 @@ private fun EditorialSlideOutDrawerContent(
                                         }
                                     }
                                 }
+                            }
+                        }
+                    }
+
+                    // Card 2: Chat & Sending (Чат и отправка — Ожидание в окошке как в Antigravity)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = editorial.bg,
+                        border = BorderStroke(1.dp, editorial.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_section_chat),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.4.sp
+                                ),
+                                color = editorial.textFaint
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.settings_hold_queued_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = editorial.text
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.settings_hold_queued_sub),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = editorial.textMuted
+                                    )
+                                }
+                                Switch(
+                                    checked = uiState.holdQueuedMessagesEnabled,
+                                    onCheckedChange = onToggleHoldQueuedMessages,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = editorial.accentFg,
+                                        checkedTrackColor = editorial.accent
+                                    )
+                                )
                             }
                         }
                     }

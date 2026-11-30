@@ -2289,7 +2289,13 @@ export class BridgeServer {
               .slice(0, MAX_PROMPT_ATTACHMENTS)
           : [];
         try {
-          await this.acpManager.sendPrompt(frame.windowId, text, attachmentIds, client.deviceId);
+          await this.acpManager.sendPrompt(
+            frame.windowId,
+            text,
+            attachmentIds,
+            client.deviceId,
+            Boolean(frame.sendImmediate)
+          );
         } catch (err) {
           this.sendClientError(
             client,

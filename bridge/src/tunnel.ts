@@ -2,8 +2,11 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { pathToFileURL } from 'node:url';
-import { detectAllPrivateLanIpv4s, loadBridgeConfig } from './config.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { detectAllPrivateLanIpv4s, getDefaultDataDir, loadBridgeConfig } from './config.js';
+import { isAutomatedTestEnvironment } from './security.js';
+
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const TRYCLOUDFLARE_URL_REGEX = /https:\/\/([a-z0-9-]+\.trycloudflare\.com)\b/i;
 export const TUNNEL_PROBE_HEADER = 'x-arl-tunnel-probe';
@@ -125,11 +128,18 @@ function killProcessTree(child: ChildProcess | null): void {
   }
 }
 
+export function getManagedCloudflaredPath(): string {
+  return path.join(getDefaultDataDir(), 'bin', 'cloudflared.exe');
+}
+
 export function resolveCloudflaredBinary(): string {
   if (process.env.CLOUDFLARED_PATH && fs.existsSync(process.env.CLOUDFLARED_PATH)) {
     return process.env.CLOUDFLARED_PATH;
   }
   const candidates = [
+    path.resolve(MODULE_DIR, '..', '..', 'bin', 'cloudflared.exe'),
+    path.resolve(MODULE_DIR, '..', 'bin', 'cloudflared.exe'),
+    getManagedCloudflaredPath(),
     path.join(process.env.ProgramFiles || 'C:\\Program Files', 'cloudflared', 'cloudflared.exe'),
     path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'cloudflared', 'cloudflared.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
@@ -138,6 +148,66 @@ export function resolveCloudflaredBinary(): string {
     if (c && fs.existsSync(c)) return c;
   }
   return 'cloudflared';
+}
+
+function isCommandInWindowsPath(cmd: string): boolean {
+  try {
+    execFileSync('where.exe', [cmd], { stdio: 'ignore', windowsHide: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let cloudflaredBootstrapPromise: Promise<string> | null = null;
+
+/**
+ * Ensures `cloudflared.exe` is available on Windows. If not installed on the user's PC,
+ * automatically downloads the official standalone Cloudflare release binary into
+ * `%LOCALAPPDATA%\antigravity-remote-lite\bin\cloudflared.exe` (verified PE header & size).
+ */
+export async function ensureCloudflaredBinary(fetchImpl: typeof fetch = fetch): Promise<string> {
+  const resolved = resolveCloudflaredBinary();
+  if (resolved !== 'cloudflared' || process.platform !== 'win32' || isAutomatedTestEnvironment()) {
+    return resolved;
+  }
+  if (isCommandInWindowsPath('cloudflared')) {
+    return 'cloudflared';
+  }
+  if (cloudflaredBootstrapPromise) {
+    return cloudflaredBootstrapPromise;
+  }
+
+  cloudflaredBootstrapPromise = (async () => {
+    try {
+      const targetPath = getManagedCloudflaredPath();
+      if (fs.existsSync(targetPath)) return targetPath;
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      const assetName =
+        process.arch === 'ia32' ? 'cloudflared-windows-386.exe' : 'cloudflared-windows-amd64.exe';
+      const downloadUrl = `https://github.com/cloudflare/cloudflared/releases/latest/download/${assetName}`;
+      const resp = await fetchImpl(downloadUrl, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} downloading ${assetName}`);
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      // Sanity check: Windows PE MZ signature ("MZ") and > 5 MiB binary size
+      if (buf.length < 5 * 1024 * 1024 || buf[0] !== 0x4d || buf[1] !== 0x5a) {
+        throw new Error('Downloaded cloudflared binary failed PE validation.');
+      }
+      const tmpPart = `${targetPath}.${process.pid}.part`;
+      fs.writeFileSync(tmpPart, buf);
+      fs.renameSync(tmpPart, targetPath);
+      return targetPath;
+    } finally {
+      cloudflaredBootstrapPromise = null;
+    }
+  })();
+
+  return cloudflaredBootstrapPromise;
 }
 
 /**
@@ -149,7 +219,7 @@ export async function startCloudflareQuickTunnel(
   localTargetUrl: string,
   options?: { timeoutMs?: number; noTlsVerify?: boolean; probeToken?: string }
 ): Promise<StartedTunnel> {
-  const bin = resolveCloudflaredBinary();
+  const bin = await ensureCloudflaredBinary();
   // Force --protocol http2 (TCP/TLS 443) so UDP QUIC throttling never blocks registration
   const args = ['tunnel', '--url', localTargetUrl, '--no-autoupdate', '--protocol', 'http2'];
   if (options?.noTlsVerify) {

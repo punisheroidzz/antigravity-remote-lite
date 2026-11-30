@@ -47,6 +47,7 @@ export interface SetupCliDeps {
   clipboardWriter?: (text: string) => Promise<void>;
   passwordReader?: (promptText: string) => Promise<string | null>;
   qrRenderer?: (setupUri: string) => Promise<string>;
+  pollIntervalMs?: number;
 }
 
 export function parseSetupCliArgs(argv: string[]): SetupCliFlags {
@@ -366,7 +367,14 @@ export async function runSetupCli(
   await new Promise<void>((resolve) => {
     let busy = false;
     let finished = false;
+    let pollInFlight = false;
     const wasRaw = Boolean(stdin.isRaw);
+    const pollIntervalMs =
+      deps?.pollIntervalMs !== undefined
+        ? deps.pollIntervalMs
+        : deps?.fetchImpl
+          ? 0
+          : 2_500;
 
     const setRaw = (enabled: boolean) => {
       if (typeof stdin.setRawMode === 'function') {
@@ -376,9 +384,53 @@ export async function runSetupCli(
       }
     };
 
+    let pollTimer: NodeJS.Timeout | null = null;
+    if (pollIntervalMs > 0) {
+      pollTimer = setInterval(() => {
+        if (busy || finished || pollInFlight) return;
+        pollInFlight = true;
+        void (async () => {
+          try {
+            const next = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, false);
+            if (busy || finished) return;
+            const changed =
+              next.lanReady !== currentData.lanReady ||
+              next.tunnelReady !== currentData.tunnelReady ||
+              next.activeV2Count !== currentData.activeV2Count ||
+              next.hasPassword !== currentData.hasPassword ||
+              next.enrollmentOpen !== currentData.enrollmentOpen ||
+              next.setupUri !== currentData.setupUri;
+            if (changed) {
+              const becameReady = !currentData.tunnelReady && next.tunnelReady;
+              const pairedDelta = next.activeV2Count > currentData.activeV2Count;
+              currentData = next;
+              currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+              if (!busy && !finished) {
+                const autoNotice = pairedDelta
+                  ? '✓ Phone paired! Connection active.'
+                  : becameReady
+                    ? '✓ Remote relay ready — QR code updated automatically.'
+                    : undefined;
+                render(autoNotice);
+              }
+            }
+          } catch {
+            // Transient poll errors ignored silently while wizard stays open
+          } finally {
+            pollInFlight = false;
+          }
+        })();
+      }, pollIntervalMs);
+      pollTimer.unref?.();
+    }
+
     const finish = (message?: string) => {
       if (finished) return;
       finished = true;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
       stdin.off('data', onData);
       setRaw(wasRaw);
       if (typeof stdin.pause === 'function') {

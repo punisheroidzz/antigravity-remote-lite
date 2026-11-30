@@ -578,7 +578,8 @@ data class ChatPromptFrame(
     val type: String = "chat.prompt",
     val windowId: String,
     val text: String,
-    val attachmentIds: List<String> = emptyList()
+    val attachmentIds: List<String> = emptyList(),
+    val sendImmediate: Boolean = false
 )
 
 @Serializable

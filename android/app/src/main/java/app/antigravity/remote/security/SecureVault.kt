@@ -35,6 +35,7 @@ class SecureVault(private val context: Context) {
     private val themeModeKey = stringPreferencesKey("ui_theme_mode_v1")
     private val languageKey = stringPreferencesKey("ui_language_v1")
     private val biometricLockKey = booleanPreferencesKey("biometric_lock_enabled_v1")
+    private val holdQueuedMessagesKey = booleanPreferencesKey("hold_queued_messages_v1")
     private val aead: Aead by lazy { initAead() }
 
     private fun initAead(): Aead {
@@ -157,6 +158,16 @@ class SecureVault(private val context: Context) {
     suspend fun saveBiometricLockEnabled(enabled: Boolean) {
         appContext.vaultDataStore.edit { prefs ->
             prefs[biometricLockKey] = enabled
+        }
+    }
+
+    val holdQueuedMessagesFlow: Flow<Boolean> = appContext.vaultDataStore.data.map { prefs ->
+        prefs[holdQueuedMessagesKey] ?: true
+    }
+
+    suspend fun saveHoldQueuedMessagesEnabled(enabled: Boolean) {
+        appContext.vaultDataStore.edit { prefs ->
+            prefs[holdQueuedMessagesKey] = enabled
         }
     }
 

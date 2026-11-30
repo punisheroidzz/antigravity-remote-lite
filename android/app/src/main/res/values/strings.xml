@@ -252,4 +252,13 @@
     <string name="vm_turn_ended_error">Finished with error: %1$s</string>
     <string name="vm_perm_default_title">Action request</string>
     <string name="countdown_seconds">%1$ds</string>
+    <string name="chat_jump_to_bottom">↓ Latest</string>
+    <string name="chat_queued_header">Queued (%1$d) · waiting for reply</string>
+    <string name="chat_queued_edit">✎ Edit</string>
+    <string name="chat_queued_auto_hint">Sends automatically when agent finishes</string>
+    <string name="chat_queued_send_now">Send now ↑</string>
+    <string name="chat_input_add_more_queued">Add another message to queue…</string>
+    <string name="settings_section_chat">Chat &amp; sending</string>
+    <string name="settings_hold_queued_title">Hold messages in box (Antigravity style)</string>
+    <string name="settings_hold_queued_sub">When agent is busy, keep message above input with Send Now or auto-send after reply</string>
 </resources>

@@ -5,6 +5,9 @@
 $ErrorActionPreference = 'Stop'
 $TaskName = 'AntigravityRemoteLiteBridge'
 $BridgeDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$BundledBin = Join-Path $BridgeDir 'bin'
+$BundledNode = Join-Path $BundledBin 'node.exe'
+$NodeExe = if (Test-Path -LiteralPath $BundledNode) { $BundledNode } else { 'node' }
 $DataDir = if ($env:LOCALAPPDATA) {
   Join-Path $env:LOCALAPPDATA 'antigravity-remote-lite'
 } else {
@@ -69,9 +72,12 @@ if (Test-Path `$adminPath) {
   } catch {}
 }
 Set-Location '$($BridgeDir.Replace("'", "''"))'
+if (Test-Path '$($BundledBin.Replace("'", "''"))') {
+  `$env:PATH = '$($BundledBin.Replace("'", "''"));' + `$env:PATH
+}
 while (`$true) {
   `"[`$(Get-Date -Format o)] Starting Antigravity Remote Lite Bridge (--tunnel)...`" | Out-File -FilePath '$($LogFile.Replace("'", "''"))' -Append -Encoding utf8
-  & node dist/src/index.js --tunnel 2>&1 | ForEach-Object {
+  & '$($NodeExe.Replace("'", "''"))' dist/src/index.js --tunnel 2>&1 | ForEach-Object {
     `$line = [string]`$_
     `$line = `$line -replace 'https?://[a-z0-9-]+\.trycloudflare\.com\S*', '<redacted-tunnel-url>'
     `$line = `$line -replace 'https?://(?:api\.github\.com/gists|gist\.githubusercontent\.com|gist\.github\.com)/\S+', '<redacted-gist-url>'
@@ -100,4 +106,16 @@ $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
 
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Description 'Starts Antigravity Remote Lite Bridge + Cloudflare Quick Tunnel silently at user logon' -Force | Out-Null
-Write-Host "[autostart] Installed silent logon task '$TaskName' -> $RunnerVbs (v1.0.2)"
+
+# Optional best-effort Windows Defender Firewall rule for Direct LAN Wi-Fi when elevated (no-op if non-admin)
+try {
+  $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+  if ($isAdmin) {
+    $resolvedNode = if (Test-Path -LiteralPath $BundledNode) { $BundledNode } else { (Get-Command node -ErrorAction Stop).Source }
+    $fwName = 'Antigravity Remote Lite Bridge (Private LAN)'
+    Remove-NetFirewallRule -DisplayName $fwName -ErrorAction SilentlyContinue
+    New-NetFirewallRule -DisplayName $fwName -Direction Inbound -Action Allow -Program $resolvedNode -Profile Private -ErrorAction SilentlyContinue | Out-Null
+  }
+} catch {}
+
+Write-Host "[autostart] Installed silent logon task '$TaskName' -> $RunnerVbs (v1.0.3)"

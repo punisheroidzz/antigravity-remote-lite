@@ -4,7 +4,7 @@ import path from 'node:path';
 import { expandLocalEnvVars } from './path-jail.js';
 import type { BridgeConfig } from './types.js';
 
-export const BRIDGE_VERSION = '1.0.2';
+export const BRIDGE_VERSION = '1.0.3';
 
 export function getDefaultScratchDir(): string {
   const userProfile = process.env.USERPROFILE || os.homedir();
@@ -55,16 +55,20 @@ export function resolveAgyBinary(configuredPath?: string): string {
 }
 
 const VIRTUAL_NIC_PATTERN =
-  /\b(?:wsl|hyper-v|vethernet|docker|virtualbox|vmware|vboxnet|tailscale|zerotier|wireguard|amnezia|tun|tap|nordlynx|loopback|default switch)\b/i;
+  /\b(?:wsl|hyper-v|vethernet|docker|virtualbox|vmware|vboxnet|tailscale|zerotier|wireguard|amnezia|radmin|hamachi|clash|nekoray|sing-box|wintun|outline|openvpn|proxifier|tun|tap|nordlynx|loopback|default switch|bluetooth|teredo|isatap)\b/i;
+
+const PHYSICAL_LAN_NAME_PATTERN = /\b(?:wi-?fi|wlan|беспроводн|ethernet)\b/i;
 
 export function detectAllPrivateLanIpv4s(): string[] {
   const ifaces = os.networkInterfaces();
+  const primaryPhysical: string[] = [];
   const preferred: string[] = [];
   const fallback: string[] = [];
 
   for (const [name, entries] of Object.entries(ifaces)) {
     if (!entries) continue;
     const isVirtual = VIRTUAL_NIC_PATTERN.test(name);
+    const isNamedPhysical = !isVirtual && PHYSICAL_LAN_NAME_PATTERN.test(name);
     for (const info of entries) {
       if (info.family !== 'IPv4' || info.internal) continue;
       if (
@@ -74,6 +78,8 @@ export function detectAllPrivateLanIpv4s(): string[] {
       ) {
         if (isVirtual) {
           fallback.push(info.address);
+        } else if (isNamedPhysical) {
+          primaryPhysical.push(info.address);
         } else {
           preferred.push(info.address);
         }
@@ -81,10 +87,11 @@ export function detectAllPrivateLanIpv4s(): string[] {
     }
   }
 
-  // Prefer physical Wi-Fi/Ethernet RFC1918 NICs (192.168.* first, then 10.*, then 172.*) over WSL/Hyper-V virtual NICs
+  // Prefer named physical Wi-Fi/Ethernet NICs first, then other non-virtual RFC1918 NICs, then virtual NICs
+  primaryPhysical.sort((a, b) => rankLanIpv4(a) - rankLanIpv4(b));
   preferred.sort((a, b) => rankLanIpv4(a) - rankLanIpv4(b));
   fallback.sort((a, b) => rankLanIpv4(a) - rankLanIpv4(b));
-  return [...new Set([...preferred, ...fallback])];
+  return [...new Set([...primaryPhysical, ...preferred, ...fallback])];
 }
 
 function rankLanIpv4(ip: string): number {

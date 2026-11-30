@@ -78,6 +78,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -132,6 +133,7 @@ import app.antigravity.remote.network.CompressedImage
 import app.antigravity.remote.network.ImageCompressor
 import app.antigravity.remote.security.SecuritySanitizer
 import app.antigravity.remote.ui.theme.LocalEditorialPalette
+import app.antigravity.remote.viewmodel.HeldQueuedPromptUi
 import app.antigravity.remote.viewmodel.MAX_STAGED_ATTACHMENTS
 import app.antigravity.remote.viewmodel.canSendPromptNow
 import kotlinx.coroutines.Dispatchers
@@ -301,12 +303,16 @@ fun ChatScreen(
     capabilities: CapabilitiesDto,
     availableSlashCommands: List<SlashCommandDto>,
     stagedAttachments: List<CompressedImage>,
+    heldQueuedPrompts: List<HeldQueuedPromptUi> = emptyList(),
     isCompressingImage: Boolean,
     isSendingPrompt: Boolean,
     isCreatingWindow: Boolean = false,
     isOffline: Boolean,
     lastActivityAtMs: Long,
     onSendPrompt: (text: String, onRestoreDraft: () -> Unit) -> Unit,
+    onSendHeldPromptNow: (String) -> Unit = {},
+    onEditHeldPrompt: (String) -> String? = { null },
+    onRemoveHeldPrompt: (String) -> Unit = {},
     onCancelTurn: () -> Unit,
     onPickImage: () -> Unit,
     onRemoveStagedAttachment: (Int) -> Unit,
@@ -327,6 +333,9 @@ fun ChatScreen(
     var lightboxPhoto by remember { mutableStateOf<ChatPhotoPayload?>(null) }
     val photoUiCache = remember { ChatPhotoUiCache() }
     val listState = rememberLazyListState()
+    val scrollScope = rememberCoroutineScope()
+    var isPinnedToBottom by remember(window?.windowId) { mutableStateOf(true) }
+    var userSentScrollTick by remember { mutableLongStateOf(0L) }
 
     val isRunning = window?.runState == "running"
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -349,9 +358,33 @@ fun ChatScreen(
             null -> ""
         }
     }
-    LaunchedEffect(totalItems, lastContentSig, window?.windowId) {
+
+    // Track manual user scroll: unpin immediately when user drags up away from bottom;
+    // re-pin automatically when scrolled back to the bottom edge.
+    LaunchedEffect(listState, window?.windowId) {
+        snapshotFlow {
+            listState.isScrollInProgress to listState.canScrollForward
+        }.collect { (scrolling, canForward) ->
+            if (!canForward) {
+                isPinnedToBottom = true
+            } else if (scrolling) {
+                isPinnedToBottom = false
+            }
+        }
+    }
+
+    // Scroll to bottom edge on session switch or explicit user send
+    LaunchedEffect(window?.windowId, userSentScrollTick) {
+        isPinnedToBottom = true
         if (totalItems > 0) {
-            listState.animateScrollToItem(totalItems - 1)
+            listState.scrollToItem(totalItems - 1, scrollOffset = 1_000_000)
+        }
+    }
+
+    // During streaming thoughts/answers, ONLY follow bottom edge if pinned and user is NOT touching the list!
+    LaunchedEffect(totalItems, lastContentSig) {
+        if (totalItems > 0 && isPinnedToBottom && !listState.isScrollInProgress && listState.canScrollForward) {
+            listState.scrollToItem(totalItems - 1, scrollOffset = 1_000_000)
         }
     }
 
@@ -470,93 +503,128 @@ fun ChatScreen(
             .imePadding()
     ) {
         // Editorial Chat Feed (Borderless Assistant Answers + Warm User Bubbles + Single-Line Thoughts)
-        LazyColumn(
-            state = listState,
+        Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(editorial.bg),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            if (displayItems.isEmpty() && pendingPermissions.isEmpty()) {
-                item(key = "empty_hint") {
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = editorial.surface,
-                        border = BorderStroke(1.dp, editorial.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(editorial.bg),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (displayItems.isEmpty() && pendingPermissions.isEmpty()) {
+                    item(key = "empty_hint") {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = editorial.surface,
+                            border = BorderStroke(1.dp, editorial.border),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text("✦", color = editorial.accent, fontSize = 15.sp)
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("✦", color = editorial.accent, fontSize = 15.sp)
+                                    Text(
+                                        text = stringResource(R.string.chat_session_ready, currentPolicyShortLabel),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = editorial.text
+                                    )
+                                }
                                 Text(
-                                    text = stringResource(R.string.chat_session_ready, currentPolicyShortLabel),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = editorial.text
+                                    text = stringResource(R.string.chat_empty_hint, MAX_STAGED_ATTACHMENTS),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = editorial.textMuted
                                 )
                             }
-                            Text(
-                                text = stringResource(R.string.chat_empty_hint, MAX_STAGED_ATTACHMENTS),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = editorial.textMuted
-                            )
                         }
                     }
                 }
-            }
 
-            items(items = displayItems, key = { it.stableKey }) { item ->
-                when (item) {
-                    is ChatDisplayItem.ThoughtClusterItem -> {
-                        EditorialThoughtClusterRow(
-                            cluster = item,
-                            nowMs = nowMs
-                        )
-                    }
-
-                    is ChatDisplayItem.MessageItem -> {
-                        val msg = item.message
-                        when (msg.role) {
-                            "user" -> EditorialUserMessageBubble(
-                                message = msg,
-                                nowMs = nowMs,
-                                photoUiCache = photoUiCache,
-                                onLoadAttachmentBytes = onLoadChatPhotoBytes,
-                                onOpenPhoto = { payload -> lightboxPhoto = payload }
-                            )
-
-                            "tool" -> EditorialToolExecutionRow(
-                                message = msg,
+                items(items = displayItems, key = { it.stableKey }) { item ->
+                    when (item) {
+                        is ChatDisplayItem.ThoughtClusterItem -> {
+                            EditorialThoughtClusterRow(
+                                cluster = item,
                                 nowMs = nowMs
                             )
+                        }
 
-                            "system" -> SystemMessagePill(msg)
+                        is ChatDisplayItem.MessageItem -> {
+                            val msg = item.message
+                            when (msg.role) {
+                                "user" -> EditorialUserMessageBubble(
+                                    message = msg,
+                                    nowMs = nowMs,
+                                    photoUiCache = photoUiCache,
+                                    onLoadAttachmentBytes = onLoadChatPhotoBytes,
+                                    onOpenPhoto = { payload -> lightboxPhoto = payload }
+                                )
 
-                            else -> EditorialAssistantMessage(
-                                message = msg,
-                                nowMs = nowMs,
-                                onOpenArtifactPreview = onOpenArtifactPreview
-                            )
+                                "tool" -> EditorialToolExecutionRow(
+                                    message = msg,
+                                    nowMs = nowMs
+                                )
+
+                                "system" -> SystemMessagePill(msg)
+
+                                else -> EditorialAssistantMessage(
+                                    message = msg,
+                                    nowMs = nowMs,
+                                    onOpenArtifactPreview = onOpenArtifactPreview
+                                )
+                            }
                         }
                     }
                 }
+
+                items(items = pendingPermissions, key = { "perm_${it.permId}" }) { perm ->
+                    PermissionApprovalCard(
+                        permission = perm,
+                        policyLabel = currentPolicyShortLabel,
+                        nowMs = nowMs,
+                        isInFlight = perm.permId in inFlightPermissionIds,
+                        onRespond = { optionId -> onRespondPermission(perm.permId, optionId) }
+                    )
+                }
             }
 
-            items(items = pendingPermissions, key = { "perm_${it.permId}" }) { perm ->
-                PermissionApprovalCard(
-                    permission = perm,
-                    policyLabel = currentPolicyShortLabel,
-                    nowMs = nowMs,
-                    isInFlight = perm.permId in inFlightPermissionIds,
-                    onRespond = { optionId -> onRespondPermission(perm.permId, optionId) }
-                )
+            if (!isPinnedToBottom && totalItems > 0) {
+                Surface(
+                    onClick = {
+                        isPinnedToBottom = true
+                        scrollScope.launch {
+                            if (totalItems > 0) {
+                                listState.animateScrollToItem(totalItems - 1, scrollOffset = 1_000_000)
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    color = editorial.surface2,
+                    border = BorderStroke(1.dp, editorial.borderStrong),
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 14.dp, bottom = 10.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.chat_jump_to_bottom),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = editorial.text,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
 
@@ -637,6 +705,150 @@ fun ChatScreen(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                         modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Antigravity IDE Style Held Queued Messages Box (Send Now / Auto-Send on Turn End / Edit / Remove)
+            AnimatedVisibility(visible = heldQueuedPrompts.isNotEmpty()) {
+                val topHeld = heldQueuedPrompts.firstOrNull()
+                if (topHeld != null) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = editorial.surface,
+                        border = BorderStroke(1.2.dp, editorial.accent.copy(alpha = 0.52f)),
+                        shadowElevation = 4.dp,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(7.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(editorial.accent)
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.chat_queued_header, heldQueuedPrompts.size),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = editorial.accent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        onClick = {
+                                            val edited = onEditHeldPrompt(topHeld.id)
+                                            if (!edited.isNullOrBlank()) {
+                                                val merged = if (draftValue.text.isBlank()) {
+                                                    edited
+                                                } else {
+                                                    "${draftValue.text.trimEnd()}\n$edited"
+                                                }
+                                                draftValue = TextFieldValue(
+                                                    text = merged,
+                                                    selection = TextRange(merged.length)
+                                                )
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = editorial.surface2,
+                                        border = BorderStroke(1.dp, editorial.border)
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.chat_queued_edit),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                            color = editorial.textMuted,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                    Surface(
+                                        onClick = { onRemoveHeldPrompt(topHeld.id) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = editorial.surface2,
+                                        border = BorderStroke(1.dp, editorial.border)
+                                    ) {
+                                        Text(
+                                            text = "✕",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                            color = editorial.textMuted,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                shape = RoundedCornerShape(11.dp),
+                                color = editorial.bg,
+                                border = BorderStroke(1.dp, editorial.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = topHeld.displayText,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp),
+                                    color = editorial.text,
+                                    maxLines = 4,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.chat_queued_auto_hint),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                                    color = editorial.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Surface(
+                                    onClick = {
+                                        userSentScrollTick += 1L
+                                        onSendHeldPromptNow(topHeld.id)
+                                    },
+                                    enabled = !isOffline && !isSendingPrompt,
+                                    shape = RoundedCornerShape(9.dp),
+                                    color = if (!isOffline && !isSendingPrompt) editorial.accent else editorial.surface2
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.chat_queued_send_now),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        ),
+                                        color = if (!isOffline && !isSendingPrompt) editorial.accentFg else editorial.textFaint,
+                                        modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
                                     )
                                 }
                             }
@@ -810,6 +1022,7 @@ fun ChatScreen(
                             Text(
                                 text = when {
                                     isOffline -> stringResource(R.string.chat_input_offline)
+                                    heldQueuedPrompts.isNotEmpty() -> stringResource(R.string.chat_input_add_more_queued)
                                     isRunning -> stringResource(R.string.chat_input_running)
                                     else -> stringResource(R.string.chat_input_idle)
                                 },
@@ -923,6 +1136,9 @@ fun ChatScreen(
                                 if (canSend) {
                                     val textToSend = draftValue.text
                                     draftValue = TextFieldValue("")
+                                    if (!isRunning) {
+                                        userSentScrollTick += 1L
+                                    }
                                     onSendPrompt(textToSend) {
                                         if (draftValue.text.isEmpty() && textToSend.isNotBlank()) {
                                             draftValue = TextFieldValue(
