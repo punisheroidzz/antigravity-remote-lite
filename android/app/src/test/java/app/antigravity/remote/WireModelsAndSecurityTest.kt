@@ -27,6 +27,7 @@ import app.antigravity.remote.data.SlashCommandsCatalog
 import app.antigravity.remote.data.SwarmDto
 import app.antigravity.remote.data.SwarmStateWireDto
 import app.antigravity.remote.data.ThoughtDisplayGrouper
+import app.antigravity.remote.data.WindowSelectFrame
 import app.antigravity.remote.data.WindowSummaryDto
 import app.antigravity.remote.data.WireJson
 import app.antigravity.remote.data.WorkspacesResponseDto
@@ -2951,6 +2952,75 @@ class WireModelsAndSecurityTest {
             BridgeClient.parsePublicGitHubReleaseApk(
                 ghJson.replace("sha256:$validSha", "")
             )
+        )
+    }
+
+    @Test
+    fun foregroundServiceCoordinatorAndHistoricalWindowSelectionGuards() {
+        val coord = app.antigravity.remote.service.ForegroundServiceCoordinator()
+
+        // 1. Cold start / unpaired stop calls must be pure NO_OP (never spawn ServiceRecord with ACTION_STOP)
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 2. Rapid startForegroundService() -> stop() race BEFORE onStartCommand() runs:
+        //    MUST defer stop until onStartCommand() satisfies startForeground() first!
+        assertTrue(coord.onRequestStart())
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START,
+            coord.onRequestStop()
+        )
+        // When onStartCommand(ACTION_START_OR_UPDATE) runs next, it promotes to foreground and immediately stops
+        assertTrue(coord.onServiceStartCommand(isExplicitStopAction = false))
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 3. Re-start before deferred stop ran cancels the deferred stop cleanly
+        assertTrue(coord.onRequestStart())
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START,
+            coord.onRequestStop()
+        )
+        assertTrue(coord.onRequestStart()) // QR pairing completed right after transient stop!
+        assertFalse(coord.onServiceStartCommand(isExplicitStopAction = false))
+        // Now running normally; subsequent stop() issues STOP_SERVICE_NOW
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.STOP_SERVICE_NOW,
+            coord.onRequestStop()
+        )
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 4. Failed startForegroundService() (API 31+ background restriction) resets pending state cleanly
+        assertTrue(coord.onRequestStart())
+        coord.onStartCallFailed()
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 5. WindowSelectFrame wire contract & historical message timestamp preservation
+        val selectJson = WireJson.encodeToString(
+            WindowSelectFrame.serializer(),
+            WindowSelectFrame(windowId = "desk_0aa11dadade7")
+        )
+        assertEquals("""{"type":"window.select","windowId":"desk_0aa11dadade7"}""", selectJson)
+
+        val april2026Ms = 1_776_888_027_000L
+        val nowEnvelopeMs = 1_796_066_000_000L
+        assertEquals(
+            april2026Ms,
+            app.antigravity.remote.viewmodel.resolveMessageActivityTimestampMs(april2026Ms, nowEnvelopeMs)
+        )
+        assertEquals(
+            nowEnvelopeMs,
+            app.antigravity.remote.viewmodel.resolveMessageActivityTimestampMs(0L, nowEnvelopeMs)
         )
     }
 }

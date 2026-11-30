@@ -68,11 +68,18 @@ node -e "const fs=require('fs'),p=require('path');(async()=>{try{const t=p.join(
 if errorlevel 1 echo [INFO] Could not download cloudflared helper; continuing in Direct LAN Wi-Fi mode.
 
 :cloudflared_ok
-:: 5. Check whether the Bridge background daemon is already responsive
+:: 5. Check whether the Bridge background daemon is already responsive AND running this exact Bridge version & directory
 call :probe_bridge
-if not errorlevel 1 (
+set "PROBE_CODE=%ERRORLEVEL%"
+if "%PROBE_CODE%"=="0" (
   echo [4/4] Bridge background service is already running.
   goto :launch_wizard
+)
+
+if "%PROBE_CODE%"=="2" (
+  echo [4/4] Updating running Bridge background service to match this folder...
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\install-autostart.ps1"
+  call :stop_stale_bridge
 )
 
 echo [4/4] Starting Antigravity Remote Lite Bridge in the background...
@@ -109,8 +116,15 @@ exit /b %WIZARD_EXIT%
 
 :probe_bridge
 if not exist "%ADMIN_JSON%" exit /b 1
-node -e "const fs=require('fs');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);process.exit(r.ok?0:1);}catch{process.exit(1);}})();" "%ADMIN_JSON%" >nul 2>&1
+node -e "const fs=require('fs'),p=require('path');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const bDir=p.resolve(process.argv[2]);const pkgVer=JSON.parse(fs.readFileSync(p.join(bDir,'package.json'),'utf8')).version;if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);if(!r.ok)process.exit(1);const st=await r.json();const sameVer=st&&st.version===pkgVer;const sameDir=!st||!st.bridgeDir||p.resolve(String(st.bridgeDir)).toLowerCase()===bDir.toLowerCase();process.exit((sameVer&&sameDir)?0:2);}catch{process.exit(1);}})();" "%ADMIN_JSON%" "%BRIDGE_DIR%" >nul 2>&1
 exit /b %ERRORLEVEL%
+
+:stop_stale_bridge
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Stop-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction SilentlyContinue } catch {}; Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -like '*run-bridge-daemon.ps1*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+if exist "%ADMIN_JSON%" (
+  node -e "const fs=require('fs');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const oldPid=Number(a.pid)||0;try{const c=new AbortController();const t=setTimeout(()=>c.abort(),1200);await fetch('http://127.0.0.1:'+a.port+'/admin/shutdown',{method:'POST',headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);}catch{}await new Promise(r=>setTimeout(r,800));if(oldPid>0){try{process.kill(oldPid);}catch{}}try{fs.unlinkSync(process.argv[1]);}catch{}}catch{}})();" "%ADMIN_JSON%" >nul 2>&1
+)
+exit /b 0
 
 :node_missing
 echo [ERROR] Node.js is not installed or not in PATH.

@@ -57,7 +57,7 @@ export { BUILTIN_SLASH_COMMANDS, discoverSlashCommands };
 
 const PERMISSION_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes safety cap
 const WORKER_UUID_PREFIX_REGEX = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.*)$/i;
-const DESKTOP_LIST_SYNC_INTERVAL_MS = 3_000;
+const DESKTOP_LIST_SYNC_INTERVAL_MS = 15_000;
 const DESKTOP_TRANSCRIPT_TAIL_INTERVAL_MS = 1_500;
 export const NEW_MOBILE_WINDOW_PRUNE_GRACE_MS = 15_000;
 export const MAX_QUEUED_FOLLOWUPS_PER_WINDOW = 10;
@@ -66,6 +66,11 @@ const MAX_THOUGHT_SUMMARY_CHARS = 120;
 const MAX_THOUGHT_BULLET_CHARS = 110;
 const GENERAL_CHAT_PROJECT_ID = 'outside-of-project';
 const GENERAL_CHAT_CWD_DISPLAY = 'Общий диалог';
+const GENERAL_LIST_FETCH_LIMIT = 500;
+const PER_PROJECT_LIST_FETCH_LIMIT = 500;
+const MAX_SYNCED_DESKTOP_WINDOWS = 1_000;
+const MAX_EAGER_LS_STREAMS = 24;
+const MAX_CONCURRENT_IDLE_LS_STREAMS = 28;
 const MAX_TRANSCRIPT_LINE_BYTES = 2 * 1024 * 1024; // 2 MiB line safety cap for transcript_full.jsonl
 
 function stripRawTagsAndUrisForBullet(input: string): string {
@@ -685,6 +690,7 @@ export interface AcpManagerInterface extends EventEmitter {
   setConfig(windowId: string, configId: 'model' | 'thought_level', value: string): Promise<WindowSummaryDto>;
   setPolicy(windowId: string, policy: PolicyPreset): Promise<WindowSummaryDto>;
   respondPermission(permId: string, optionId: string, actor: string): Promise<boolean>;
+  activateWindow?(windowId: string): void;
   closeWindow(windowId: string): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -699,6 +705,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   private readonly acpSessionToWindowId = new Map<string, string>();
   private readonly knownDesktopProjects = new Map<string, DesktopProjectRuntime>();
   private readonly projectKeyToId = new Map<string, string>();
+  private readonly focusedWindowIds: string[] = [];
   private readonly lastSwarmSummaryByWindow = new Map<string, string>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly pendingLsInteractionKeys = new Map<string, string>();
@@ -721,6 +728,14 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     redactor: Redactor
   ) => AcpRpcProcess;
   private lsSummaryStream: ActiveStreamHandle | null = null;
+  private readonly jetboxActiveSummaries = new Map<string, DesktopConversationSummary>();
+  private jetboxSummaryWaitListeners = new Set<() => void>();
+  private jetboxIngestDefaults: {
+    initial?: boolean;
+    uiModels?: NamedOptionDto[];
+    defaultPolicy?: PolicyPreset;
+    desktopPreset?: string | null;
+  } | null = null;
   private lsReconnectingPromise: Promise<void> | null = null;
   private lsRetryTimer: NodeJS.Timeout | null = null;
   private idleSweepTimer: NodeJS.Timeout | null = null;
@@ -1245,6 +1260,63 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   getWindow(windowId: string): WindowSummaryDto | null {
     const rt = this.windows.get(windowId);
     return rt ? this.buildWindowSummary(rt) : null;
+  }
+
+  /**
+   * Marks [windowId] as actively viewed on mobile, lazily attaching its Desktop LS state stream
+   * (or local transcript reader) on demand while keeping concurrent idle HTTP streams bounded.
+   */
+  activateWindow(windowId: string): void {
+    if (this.shuttingDown || !windowId) return;
+    const rt = this.windows.get(windowId);
+    if (!rt || rt.row.closed) return;
+
+    const existingIdx = this.focusedWindowIds.indexOf(windowId);
+    if (existingIdx >= 0) {
+      this.focusedWindowIds.splice(existingIdx, 1);
+    }
+    this.focusedWindowIds.unshift(windowId);
+    if (this.focusedWindowIds.length > 12) {
+      this.focusedWindowIds.length = 12;
+    }
+
+    if (this.desktopLs?.isConnected()) {
+      this.ensureLsStateStream(rt);
+      this.enforceIdleLsStreamCap(windowId);
+    } else if (rt.isDesktopSynced) {
+      this.tailSingleDesktopTranscript(rt, true);
+    }
+  }
+
+  private enforceIdleLsStreamCap(protectedWindowId?: string): void {
+    const idleStreamRts: ActiveWindowRuntime[] = [];
+    for (const rt of this.windows.values()) {
+      if (!rt.lsStateStream) continue;
+      if (!rt.isDesktopSynced || rt.runState === 'running') continue;
+      idleStreamRts.push(rt);
+    }
+    if (idleStreamRts.length <= MAX_CONCURRENT_IDLE_LS_STREAMS) return;
+
+    const focusedSet = new Set(this.focusedWindowIds);
+    const evictable = idleStreamRts
+      .filter((rt) => rt.row.windowId !== protectedWindowId)
+      .sort((a, b) => {
+        const aFocused = focusedSet.has(a.row.windowId) ? 1 : 0;
+        const bFocused = focusedSet.has(b.row.windowId) ? 1 : 0;
+        if (aFocused !== bFocused) return aFocused - bFocused;
+        return a.row.updatedAt - b.row.updatedAt;
+      });
+
+    let excess = idleStreamRts.length - MAX_CONCURRENT_IDLE_LS_STREAMS;
+    for (const victim of evictable) {
+      if (excess <= 0) break;
+      if (victim.lsStateStream) {
+        victim.lsStateStream.close();
+        victim.lsStateStream = null;
+        victim.lsSubscribedCascadeId = null;
+        excess -= 1;
+      }
+    }
   }
 
   /**
@@ -2839,6 +2911,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     rt.lsFinalizedThoughtStepIndices.clear();
     this.windows.delete(windowId);
     this.lastSwarmSummaryByWindow.delete(windowId);
+    this.jetboxActiveSummaries.delete(rt.row.acpSessionId);
     if (this.acpSessionToWindowId.get(rt.row.acpSessionId) === windowId) {
       this.acpSessionToWindowId.delete(rt.row.acpSessionId);
       this.swarmWatcher.unregisterOwnedSession(rt.row.acpSessionId);
@@ -2971,27 +3044,67 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       }
     }
 
-    // Fetch initial general-column + Antigravity Project conversation summaries via Connect RPC
+    // Refresh Antigravity Projects first (<30ms) so JetboxSubscribeToSummaries maps project chats immediately
     const defaultPolicy = deriveInitialWindowPolicy(permSettings?.globalPreset, this.capabilities);
-    const { generalList, projectSummaries, combined } = await this.fetchAuthoritativeDesktopSummaries();
-    if (combined.length > 0) {
-      this.ingestDesktopLsSummaries(combined, {
-        initial: options?.initial,
+    await this.refreshDesktopProjects().catch(() => []);
+
+    if (options?.initial) {
+      // On initial startup, JetboxSubscribeToSummaries streams all 500+ summaries in ~20ms on Antigravity 2.36+
+      this.jetboxIngestDefaults = {
+        initial: true,
         uiModels,
         defaultPolicy,
         desktopPreset: permSettings?.globalPreset,
-      });
-      await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
-        emitClose: !options?.initial,
-      });
+      };
+      try {
+        this.startDesktopLsSummaryStream();
+        await this.waitForInitialJetboxBurst(50);
+      } finally {
+        this.jetboxIngestDefaults = null;
+      }
     }
 
-    // Subscribe to real-time sidebar summary pushes
-    this.startDesktopLsSummaryStream();
+    if (options?.initial && this.jetboxActiveSummaries.size > 0) {
+      const jetboxGeneral: DesktopConversationSummary[] = [];
+      const jetboxProject: DesktopConversationSummary[] = [];
+      for (const s of this.jetboxActiveSummaries.values()) {
+        if (!s.projectId || s.projectId === GENERAL_CHAT_PROJECT_ID) {
+          jetboxGeneral.push(s);
+        } else if (this.knownDesktopProjects.has(s.projectId)) {
+          jetboxProject.push(s);
+        }
+      }
+      await this.pruneNonGeneralOrArchivedWindows(jetboxGeneral, jetboxProject, {
+        emitClose: false,
+        generalAuthoritative: true,
+        authoritativeProjectKeys: new Set(this.projectKeyToId.keys()),
+      });
+    } else {
+      // Fallback when JetboxSubscribeToSummaries does not push an initial snapshot (or on reconnect): query ListConversations
+      const { generalList, projectSummaries, combined, generalSucceeded, succeededProjectKeys } =
+        await this.fetchAuthoritativeDesktopSummaries();
+      if (combined.length > 0) {
+        this.ingestDesktopLsSummaries(combined, {
+          initial: options?.initial,
+          uiModels,
+          defaultPolicy,
+          desktopPreset: permSettings?.globalPreset,
+        });
+        await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
+          emitClose: !options?.initial,
+          generalAuthoritative: generalSucceeded,
+          authoritativeProjectKeys: succeededProjectKeys,
+        });
+      }
+      this.startDesktopLsSummaryStream();
+    }
 
-    // Attach StreamAgentStateUpdates for open windows (desktop closed -> opened transition, #15 §5)
-    for (const rt of this.windows.values()) {
-      if (rt.lsStateStream) continue;
+    // Attach StreamAgentStateUpdates for active/mobile/recent windows (desktop closed -> opened transition, #15 §5)
+    // while keeping concurrent HTTP streams bounded when hundreds of historical chats exist.
+    const focusedSet = new Set(this.focusedWindowIds);
+    const orderedWindows = [...this.windows.values()].sort((a, b) => b.row.updatedAt - a.row.updatedAt);
+    let eagerAttached = 0;
+    for (const rt of orderedWindows) {
       if (rt.runState === 'running' && rt.attachedWorker) {
         // Never interrupt an in-flight isolated ACP turn; will attach once idle
         continue;
@@ -3003,8 +3116,21 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         rt.attachedWorker = null;
         await this.desktopLs.loadTrajectory(rt.row.acpSessionId).catch(() => false);
       }
-      this.ensureLsStateStream(rt);
+      const mustAttach =
+        !rt.isDesktopSynced ||
+        rt.runState === 'running' ||
+        focusedSet.has(rt.row.windowId);
+      if (!mustAttach && eagerAttached >= MAX_EAGER_LS_STREAMS) {
+        continue;
+      }
+      if (rt.isDesktopSynced && rt.runState !== 'running') {
+        eagerAttached += 1;
+      }
+      if (!rt.lsStateStream) {
+        this.ensureLsStateStream(rt);
+      }
     }
+    this.enforceIdleLsStreamCap();
 
     return true;
   }
@@ -3014,10 +3140,40 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     try {
       this.lsSummaryStream = this.desktopLs.subscribeSummaries(
         (summaries) => {
-          this.ingestDesktopLsSummaries(summaries, { initial: false });
+          const enriched: DesktopConversationSummary[] = [];
+          for (const s of summaries) {
+            const proj =
+              s.projectId && s.projectId !== GENERAL_CHAT_PROJECT_ID
+                ? this.knownDesktopProjects.get(s.projectId)
+                : undefined;
+            const item: DesktopConversationSummary =
+              proj && s.workspaceUris.length === 0 && proj.folderUris.length > 0
+                ? { ...s, workspaceUris: proj.folderUris }
+                : s;
+            enriched.push(item);
+            if (!item.cascadeId) continue;
+            const isAllowedProj =
+              !item.projectId ||
+              item.projectId === GENERAL_CHAT_PROJECT_ID ||
+              this.knownDesktopProjects.has(item.projectId);
+            if (item.archived || item.parentConversationId || !isAllowedProj) {
+              this.jetboxActiveSummaries.delete(item.cascadeId);
+            } else {
+              this.jetboxActiveSummaries.set(item.cascadeId, item);
+            }
+          }
+          const defaults = this.jetboxIngestDefaults;
+          this.ingestDesktopLsSummaries(
+            enriched,
+            defaults ? { ...defaults } : { initial: false }
+          );
+          for (const notify of [...this.jetboxSummaryWaitListeners]) {
+            notify();
+          }
         },
         () => {
           this.lsSummaryStream = null;
+          this.jetboxActiveSummaries.clear();
           void this.handleDesktopLsDisconnect();
         }
       );
@@ -3026,42 +3182,86 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
   }
 
+  private waitForInitialJetboxBurst(maxInitialWaitMs = 100): Promise<void> {
+    if (!this.lsSummaryStream || this.shuttingDown) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let quietTimer: NodeJS.Timeout | null = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(maxTimer);
+        if (quietTimer) clearTimeout(quietTimer);
+        this.jetboxSummaryWaitListeners.delete(onFrame);
+        resolve();
+      };
+      const onFrame = () => {
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(finish, 25);
+        quietTimer.unref();
+      };
+      this.jetboxSummaryWaitListeners.add(onFrame);
+      const maxTimer = setTimeout(finish, maxInitialWaitMs);
+      maxTimer.unref();
+    });
+  }
+
   private async fetchAuthoritativeDesktopSummaries(): Promise<{
     generalList: DesktopConversationSummary[];
     projectSummaries: DesktopConversationSummary[];
     combined: DesktopConversationSummary[];
+    generalSucceeded: boolean;
+    succeededProjectKeys: Set<string>;
   }> {
     if (!this.desktopLs || !this.desktopLs.isConnected() || this.shuttingDown) {
-      return { generalList: [], projectSummaries: [], combined: [] };
+      return {
+        generalList: [],
+        projectSummaries: [],
+        combined: [],
+        generalSucceeded: false,
+        succeededProjectKeys: new Set(),
+      };
     }
     const projects = await this.refreshDesktopProjects().catch(() => []);
+    let generalSucceeded = false;
     const generalRaw = await this.desktopLs
-      .listConversations(30, { projectId: GENERAL_CHAT_PROJECT_ID })
-      .catch(() => []);
+      .listConversations(GENERAL_LIST_FETCH_LIMIT, { projectId: GENERAL_CHAT_PROJECT_ID })
+      .then((list) => {
+        generalSucceeded = true;
+        return list;
+      })
+      .catch(() => [] as DesktopConversationSummary[]);
     const generalList = generalRaw.map((s) => ({
       ...s,
       projectId: s.projectId || GENERAL_CHAT_PROJECT_ID,
     }));
 
     const projectSummaries: DesktopConversationSummary[] = [];
+    const succeededProjectKeys = new Set<string>();
     if (projects.length > 0) {
-      const perProjLists = await Promise.all(
-        projects.map((proj) =>
-          this.desktopLs!
-            .listConversations(25, { projectId: proj.projectId })
-            .then((list) =>
-              list.map((s) => ({
-                ...s,
-                projectId: s.projectId || proj.projectId,
-                workspaceUris:
-                  s.workspaceUris.length > 0 ? s.workspaceUris : proj.folderUris,
-              }))
-            )
-            .catch(() => [] as DesktopConversationSummary[])
-        )
-      );
-      for (const list of perProjLists) {
-        projectSummaries.push(...list);
+      const batchSize = 2;
+      for (let i = 0; i < projects.length; i += batchSize) {
+        if (this.shuttingDown || !this.desktopLs?.isConnected()) break;
+        const slice = projects.slice(i, i + batchSize);
+        const perProjLists = await Promise.all(
+          slice.map((proj) =>
+            this.desktopLs!
+              .listConversations(PER_PROJECT_LIST_FETCH_LIMIT, { projectId: proj.projectId })
+              .then((list) => {
+                succeededProjectKeys.add(proj.projectKey);
+                return list.map((s) => ({
+                  ...s,
+                  projectId: s.projectId || proj.projectId,
+                  workspaceUris:
+                    s.workspaceUris.length > 0 ? s.workspaceUris : proj.folderUris,
+                }));
+              })
+              .catch(() => [] as DesktopConversationSummary[])
+          )
+        );
+        for (const list of perProjLists) {
+          projectSummaries.push(...list);
+        }
       }
     }
 
@@ -3069,6 +3269,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       generalList,
       projectSummaries,
       combined: [...generalList, ...projectSummaries],
+      generalSucceeded,
+      succeededProjectKeys,
     };
   }
 
@@ -3083,6 +3285,21 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
   ): void {
     if (this.shuttingDown || summaries.length === 0) return;
+    this.storage.runInTransaction(() => {
+      this.ingestDesktopLsSummariesInTx(summaries, options);
+    });
+  }
+
+  private ingestDesktopLsSummariesInTx(
+    summaries: DesktopConversationSummary[],
+    options?: {
+      initial?: boolean;
+      uiModels?: NamedOptionDto[];
+      defaultPolicy?: PolicyPreset;
+      desktopPreset?: string | null;
+      authoritativeGeneralList?: boolean;
+    }
+  ): void {
 
     // Immediately prune any open window that Desktop explicitly marked as archived
     // or moved into an unknown unregistered internal CLI stub project
@@ -3101,8 +3318,14 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       }
     }
 
-    const dynamicCap = Math.min(120, 30 + this.knownDesktopProjects.size * 20);
-    const limit = Math.max(this.config.syncDesktopWindowsLimit ?? 12, dynamicCap);
+    const dynamicCap = Math.min(
+      MAX_SYNCED_DESKTOP_WINDOWS,
+      300 + this.knownDesktopProjects.size * 100
+    );
+    const limit = Math.min(
+      MAX_SYNCED_DESKTOP_WINDOWS,
+      Math.max(this.config.syncDesktopWindowsLimit ?? 500, dynamicCap)
+    );
     const sorted = [...summaries]
       .filter(
         (s) =>
@@ -3117,6 +3340,9 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       .slice(0, limit);
 
     const fallbackCwd = this.getDefaultFallbackCwd();
+    const focusedSet = new Set(this.focusedWindowIds);
+    const isIncrementalPush = !options?.initial && sorted.length <= 8;
+    let eagerStreamRank = 0;
 
     for (const item of sorted) {
       const cascadeId = item.cascadeId;
@@ -3134,6 +3360,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       if (existingMappedId) {
         const existingRt = this.windows.get(existingMappedId);
         if (existingRt) {
+          const shouldAttachExisting =
+            item.runState === 'running' ||
+            existingRt.runState === 'running' ||
+            !existingRt.isDesktopSynced ||
+            focusedSet.has(existingMappedId) ||
+            isIncrementalPush ||
+            eagerStreamRank < MAX_EAGER_LS_STREAMS;
+          if (existingRt.isDesktopSynced && item.runState !== 'running') {
+            eagerStreamRank += 1;
+          }
           let changed = false;
           const incomingTitle = item.title?.trim() || '';
           const incomingIsPlaceholder = isDefaultConversationTitle(incomingTitle);
@@ -3190,6 +3426,9 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
               existingRt.workspaceMatched = true;
               changed = true;
             }
+          }
+          if (shouldAttachExisting && !existingRt.lsStateStream && !existingRt.attachedWorker) {
+            this.ensureLsStateStream(existingRt);
           }
           if (changed) {
             this.storage.upsertWindow(existingRt.row);
@@ -3277,15 +3516,32 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         hasWorkspaceFolder || !isGeneralUnmatchedCwdDisplay(cwdDisplay),
         initialSyncMode
       );
+      if (item.runState === 'running') {
+        rt.runState = 'running';
+        rt.lsSeenRunning = true;
+      }
       this.windows.set(windowId, rt);
       this.acpSessionToWindowId.set(cascadeId, windowId);
       this.swarmWatcher.registerOwnedSession(cascadeId);
-      this.ensureLsStateStream(rt);
+
+      const shouldAttachNew =
+        item.runState === 'running' ||
+        focusedSet.has(windowId) ||
+        isIncrementalPush ||
+        eagerStreamRank < MAX_EAGER_LS_STREAMS;
+      if (item.runState !== 'running') {
+        eagerStreamRank += 1;
+      }
+      if (shouldAttachNew) {
+        this.ensureLsStateStream(rt);
+      }
 
       if (!options?.initial) {
         this.emit('windowUpdated', this.buildWindowSummary(rt));
       }
     }
+
+    this.enforceIdleLsStreamCap();
   }
 
   private ensureLsStateStream(rt: ActiveWindowRuntime): void {
@@ -3405,6 +3661,15 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     snapshot: DesktopAgentStateSnapshot
   ): void {
     if (this.shuttingDown || rt.row.closed || this.windows.get(rt.row.windowId) !== rt) return;
+    this.storage.runInTransaction(() => {
+      this.handleLsAgentStateSnapshotInTx(rt, snapshot);
+    });
+  }
+
+  private handleLsAgentStateSnapshotInTx(
+    rt: ActiveWindowRuntime,
+    snapshot: DesktopAgentStateSnapshot
+  ): void {
     const windowId = rt.row.windowId;
     // Feature 7: Track real activity changes strictly (NEVER bump lastActivityAt on no-op snapshots!)
     let realActivityChanged = false;
@@ -3441,11 +3706,15 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       rt.lsCreatedUnstarted = false;
     }
 
+    const isIdleHistoricalHydration =
+      snapshot.status !== 'running' && !rt.lsSeenRunning && rt.row.updatedAt > 0;
+    const fallbackStepTs = isIdleHistoricalHydration ? rt.row.updatedAt : Date.now();
+
     for (const step of snapshot.steps) {
       const stepIdx = step.stepIndex;
       let stepCreatedAt = rt.lsStepCreatedAt.get(stepIdx);
       if (stepCreatedAt === undefined) {
-        stepCreatedAt = step.createdAtMs && step.createdAtMs > 0 ? step.createdAtMs : Date.now();
+        stepCreatedAt = step.createdAtMs && step.createdAtMs > 0 ? step.createdAtMs : fallbackStepTs;
         rt.lsStepCreatedAt.set(stepIdx, stepCreatedAt);
       } else if (step.createdAtMs && step.createdAtMs > 0 && step.createdAtMs < stepCreatedAt) {
         // Refine earlier server timestamp if LS populates metadata on a subsequent frame
@@ -3455,7 +3724,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       const stepUpdatedAt =
         step.updatedAtMs && step.updatedAtMs > 0
           ? Math.max(stepCreatedAt, step.updatedAtMs)
-          : Date.now();
+          : Math.max(stepCreatedAt, fallbackStepTs);
       const isFinalStep =
         step.status === 'CORTEX_STEP_STATUS_DONE' || step.status === 'CORTEX_STEP_STATUS_ERROR';
 
@@ -3874,6 +4143,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           this.lsSummaryStream.close();
           this.lsSummaryStream = null;
         }
+        this.jetboxActiveSummaries.clear();
         for (const rt of this.windows.values()) {
           if (rt.lsStateStream) {
             rt.lsStateStream.close();
@@ -3959,7 +4229,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   private startDesktopSyncLoops(): void {
     if (!this.desktopListTimer) {
       this.desktopListTimer = setInterval(() => {
-        void this.reconcileDesktopSync().catch(() => {});
+        void this.reconcileDesktopSync({ fromBackgroundTimer: true }).catch(() => {});
       }, DESKTOP_LIST_SYNC_INTERVAL_MS);
       this.desktopListTimer.unref();
     }
@@ -3971,18 +4241,29 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
   }
 
-  public async reconcileDesktopSync(): Promise<void> {
+  public async reconcileDesktopSync(options?: { fromBackgroundTimer?: boolean }): Promise<void> {
     if (this.shuttingDown) return;
     if (this.desktopLs) {
       if (this.desktopLs.isConnected()) {
         if (!this.lsSummaryStream) {
           this.startDesktopLsSummaryStream();
         }
+        // When JetboxSubscribeToSummaries is actively streaming live updates, avoid hammering
+        // LanguageServerService/ListConversations on background timer ticks; only refresh lightweight projects list.
+        if (options?.fromBackgroundTimer && this.lsSummaryStream && this.jetboxActiveSummaries.size > 0) {
+          await this.refreshDesktopProjects().catch(() => []);
+          return;
+        }
         if (this.syncingDesktop) return;
         this.syncingDesktop = true;
         try {
-          const { generalList, projectSummaries, combined } =
-            await this.fetchAuthoritativeDesktopSummaries();
+          const {
+            generalList,
+            projectSummaries,
+            combined,
+            generalSucceeded,
+            succeededProjectKeys,
+          } = await this.fetchAuthoritativeDesktopSummaries();
           if (this.shuttingDown) return;
           if (combined.length > 0) {
             const [uiModels, permSettings] = await Promise.all([
@@ -4001,6 +4282,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             });
             await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
               emitClose: true,
+              generalAuthoritative: generalSucceeded,
+              authoritativeProjectKeys: succeededProjectKeys,
             });
           }
         } finally {
@@ -4023,10 +4306,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   private async pruneNonGeneralOrArchivedWindows(
     generalList: DesktopConversationSummary[],
     projectSummaries: DesktopConversationSummary[] = [],
-    options?: { emitClose?: boolean }
+    options?: {
+      emitClose?: boolean;
+      generalAuthoritative?: boolean;
+      authoritativeProjectKeys?: Set<string>;
+    }
   ): Promise<void> {
     if (this.shuttingDown || (generalList.length === 0 && projectSummaries.length === 0)) return;
     const emitClose = options?.emitClose !== false;
+    const generalAuthoritative = options?.generalAuthoritative !== false;
+    const authoritativeProjectKeys = options?.authoritativeProjectKeys;
     const now = Date.now();
     const liveAuthoritativeIds = new Set<string>();
     for (const s of generalList) liveAuthoritativeIds.add(s.cascadeId);
@@ -4034,15 +4323,22 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
     const oldestGeneralUpdatedAt =
       generalList.length > 0 ? Math.min(...generalList.map((s) => s.updatedAtMs)) : Infinity;
-    const fetchedCompleteGeneralSet = generalList.length > 0 && generalList.length < 30;
+    const fetchedCompleteGeneralSet =
+      generalAuthoritative && generalList.length > 0 && generalList.length < GENERAL_LIST_FETCH_LIMIT;
 
     for (const [windowId, rt] of [...this.windows.entries()]) {
       if (liveAuthoritativeIds.has(rt.row.acpSessionId)) continue;
       if (rt.runState === 'running') continue;
 
       if (rt.isDesktopSynced) {
-        // Any desk_* window absent from active general-column + known-projects top sets (archived, deleted, or old CLI stub)
         if (now - rt.row.createdAt < 5_000) continue;
+        // Never prune windows from a project whose ListConversations call failed transiently
+        if (rt.row.projectKey && authoritativeProjectKeys && !authoritativeProjectKeys.has(rt.row.projectKey)) {
+          continue;
+        }
+        if (!rt.row.projectKey && !generalAuthoritative) {
+          continue;
+        }
         this.pruneWindowLocally(windowId, emitClose);
         continue;
       }
@@ -4116,6 +4412,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
     this.windows.delete(windowId);
     this.lastSwarmSummaryByWindow.delete(windowId);
+    this.jetboxActiveSummaries.delete(rt.row.acpSessionId);
     if (this.acpSessionToWindowId.get(rt.row.acpSessionId) === windowId) {
       this.acpSessionToWindowId.delete(rt.row.acpSessionId);
       this.swarmWatcher.unregisterOwnedSession(rt.row.acpSessionId);
@@ -4168,7 +4465,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         return;
       }
 
-      const limit = this.config.syncDesktopWindowsLimit ?? 12;
+      const limit = Math.max(this.config.syncDesktopWindowsLimit ?? 200, 1);
       const sorted = [...entries]
         .filter((e): e is RawSessionListEntry & { sessionId: string } => typeof e.sessionId === 'string' && e.sessionId.length > 0)
         .sort((a, b) => parseIsoOrEpochMs(b.updatedAt) - parseIsoOrEpochMs(a.updatedAt))
@@ -4283,10 +4580,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
   public tailAllDesktopTranscripts(emitLiveEvents: boolean): void {
     if (this.shuttingDown) return;
-    for (const rt of this.windows.values()) {
+    const focusedSet = new Set(this.focusedWindowIds);
+    const ordered = [...this.windows.values()].sort((a, b) => b.row.updatedAt - a.row.updatedAt);
+    let tailedIdleCount = 0;
+    for (const rt of ordered) {
       if (!rt.isDesktopSynced) continue;
       // Skip disk transcript tailing while live StreamAgentStateUpdates is streaming for this window
       if (rt.lsStateStream) continue;
+      const isPriority = rt.runState === 'running' || focusedSet.has(rt.row.windowId);
+      if (!isPriority && tailedIdleCount >= MAX_EAGER_LS_STREAMS) continue;
+      if (!isPriority) tailedIdleCount += 1;
       this.tailSingleDesktopTranscript(rt, emitLiveEvents);
     }
   }

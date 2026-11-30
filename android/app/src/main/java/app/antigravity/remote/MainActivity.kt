@@ -41,6 +41,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1425,26 +1427,34 @@ private fun EditorialSlideOutDrawerContent(
                         }
                     }
 
-                    // Full-height scrollable session cards
+                    // Full-height virtualized session list (handles hundreds of Antigravity chats smoothly)
                     val displayedWindows = uiState.filteredDrawerWindows
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxWidth()
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        if (displayedWindows.isEmpty()) {
+                    if (displayedWindows.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                        ) {
                             Text(
                                 text = stringResource(R.string.drawer_empty_sessions),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = editorial.textMuted,
                                 modifier = Modifier.padding(top = 6.dp)
                             )
-                        } else {
-                            val workingWord = stringResource(R.string.session_working)
-                            val defaultChatTitle = stringResource(R.string.default_chat_title)
-                            displayedWindows.forEach { win ->
+                        }
+                    } else {
+                        val workingWord = stringResource(R.string.session_working)
+                        val defaultChatTitle = stringResource(R.string.default_chat_title)
+                        LazyColumn(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(
+                                items = displayedWindows,
+                                key = { it.windowId }
+                            ) { win ->
                                 val selected = win.windowId == uiState.activeWindow?.windowId
                                 val pulse = uiState.sessionPulseFor(win.windowId, drawerNowMs)
                                 val winPermCount = uiState.pendingPermissions.count { it.windowId == win.windowId }
@@ -1628,8 +1638,10 @@ private fun EditorialSlideOutDrawerContent(
                                     }
                                 }
                             }
+                            item {
+                                Spacer(modifier = Modifier.height(6.dp))
+                            }
                         }
-                        Spacer(modifier = Modifier.height(6.dp))
                     }
                 }
             }

@@ -189,6 +189,7 @@ export type ClientFrame =
   | { type: 'chat.set_policy'; windowId: string; policy: PolicyPreset }
   | { type: 'perm.respond'; permId: string; optionId: 'allow' | 'deny' }
   | { type: 'window.close'; windowId: string }
+  | { type: 'window.select'; windowId: string }
   | { type: 'hb' };
 
 export interface BridgeConfig {

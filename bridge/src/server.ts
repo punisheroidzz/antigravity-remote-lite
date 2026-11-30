@@ -2360,7 +2360,7 @@ export class BridgeServer {
       env = this.journal.makeControlEnvelope('hello', { ...payload, swarmsByWindow: {} });
     }
     if (Buffer.byteLength(JSON.stringify(env), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES) {
-      const slimWindows = payload.windows.map((w, idx) =>
+      let slimWindows = payload.windows.map((w, idx) =>
         idx === 0 ? w : { ...w, availableModels: [], availableThoughtLevels: [] }
       );
       env = this.journal.makeControlEnvelope('hello', {
@@ -2368,6 +2368,17 @@ export class BridgeServer {
         windows: slimWindows,
         swarmsByWindow: {},
       });
+      while (
+        slimWindows.length > 1 &&
+        Buffer.byteLength(JSON.stringify(env), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES
+      ) {
+        slimWindows = slimWindows.slice(0, Math.max(1, Math.floor(slimWindows.length * 0.85)));
+        env = this.journal.makeControlEnvelope('hello', {
+          ...payload,
+          windows: slimWindows,
+          swarmsByWindow: {},
+        });
+      }
     }
     return env;
   }
@@ -2382,43 +2393,61 @@ export class BridgeServer {
     }
   }
 
+  private sendWindowSnapshotToClient(
+    client: ConnectedClient,
+    windowId: string,
+    skipIfEmpty = false
+  ): void {
+    const persisted = this.storage.getRecentMessages(windowId, 80);
+    const inProgress = this.acpManager.getInProgressMessages(windowId);
+    const seenIds = new Set(persisted.map((m) => m.messageId));
+    const messages = [...persisted];
+    for (const activeMsg of inProgress) {
+      if (!seenIds.has(activeMsg.messageId)) {
+        messages.push(activeMsg);
+      }
+    }
+    if (skipIfEmpty && messages.length === 0) {
+      return;
+    }
+    let snapEnv = this.journal.makeControlEnvelope(
+      'chat.snapshot',
+      {
+        windowId,
+        messages,
+      },
+      windowId
+    );
+    while (
+      messages.length > 1 &&
+      Buffer.byteLength(JSON.stringify(snapEnv), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES
+    ) {
+      messages.splice(0, Math.max(1, Math.ceil(messages.length / 4)));
+      snapEnv = this.journal.makeControlEnvelope(
+        'chat.snapshot',
+        {
+          windowId,
+          messages,
+        },
+        windowId
+      );
+    }
+    this.sendEnvelope(client, snapEnv);
+  }
+
   private syncClientFresh(client: ConnectedClient): void {
     const headSeq = this.journal.getHeadSeq();
     this.sendHelloWithBoundSwarms(client);
 
-    for (const win of this.acpManager.listWindows()) {
-      const persisted = this.storage.getRecentMessages(win.windowId, 80);
-      const inProgress = this.acpManager.getInProgressMessages(win.windowId);
-      const seenIds = new Set(persisted.map((m) => m.messageId));
-      const messages = [...persisted];
-      for (const activeMsg of inProgress) {
-        if (!seenIds.has(activeMsg.messageId)) {
-          messages.push(activeMsg);
-        }
+    const allWindows = this.acpManager.listWindows();
+    if (allWindows[0]) {
+      this.acpManager.activateWindow?.(allWindows[0].windowId);
+    }
+    for (let idx = 0; idx < allWindows.length; idx++) {
+      const win = allWindows[idx];
+      if (idx < 40 || win.runState === 'running') {
+        this.sendWindowSnapshotToClient(client, win.windowId, false);
       }
-      let snapEnv = this.journal.makeControlEnvelope(
-        'chat.snapshot',
-        {
-          windowId: win.windowId,
-          messages,
-        },
-        win.windowId
-      );
-      while (
-        messages.length > 1 &&
-        Buffer.byteLength(JSON.stringify(snapEnv), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES
-      ) {
-        messages.splice(0, Math.max(1, Math.ceil(messages.length / 4)));
-        snapEnv = this.journal.makeControlEnvelope(
-          'chat.snapshot',
-          {
-            windowId: win.windowId,
-            messages,
-          },
-          win.windowId
-        );
-      }
-      this.sendEnvelope(client, snapEnv);
     }
 
     client.sentUpToSeq = headSeq;
@@ -2633,6 +2662,18 @@ export class BridgeServer {
             frame.windowId
           );
         }
+        return;
+      }
+
+      case 'window.select': {
+        if (typeof frame.windowId !== 'string' || !frame.windowId || frame.windowId.length > 64) {
+          return;
+        }
+        if (!this.acpManager.getWindow(frame.windowId)) {
+          return;
+        }
+        this.acpManager.activateWindow?.(frame.windowId);
+        this.sendWindowSnapshotToClient(client, frame.windowId, false);
         return;
       }
 
@@ -2868,10 +2909,20 @@ export class BridgeServer {
         this.sendJson(res, 200, {
           ok: true,
           version: BRIDGE_VERSION,
+          pid: process.pid,
+          bridgeDir: process.cwd(),
           hasPassword: this.identity.hasAccessPassword(),
           gistId: this.discoveryPublisher?.getGistId() ?? null,
           gistOwner: this.discoveryPublisher?.getGistOwner() ?? null,
           lockState: this.storage.getPasswordLoginLockState(),
+        });
+        return;
+      }
+
+      if (pathname === '/admin/shutdown' && method === 'POST') {
+        this.sendJson(res, 200, { ok: true });
+        setImmediate(() => {
+          process.emit('SIGTERM');
         });
         return;
       }

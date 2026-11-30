@@ -191,8 +191,8 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
     typeof raw.syncDesktopWindowsLimit === 'number' &&
     Number.isInteger(raw.syncDesktopWindowsLimit) &&
     raw.syncDesktopWindowsLimit >= 1
-      ? Math.min(raw.syncDesktopWindowsLimit, 24)
-      : 12;
+      ? Math.min(raw.syncDesktopWindowsLimit, 1_000)
+      : 500;
   const acpAppDataDir =
     typeof raw.acpAppDataDir === 'string' && raw.acpAppDataDir.trim()
       ? raw.acpAppDataDir.trim()

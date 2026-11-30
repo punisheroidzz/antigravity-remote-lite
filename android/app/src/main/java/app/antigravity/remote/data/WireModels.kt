@@ -626,6 +626,12 @@ data class WindowCloseFrame(
 )
 
 @Serializable
+data class WindowSelectFrame(
+    val type: String = "window.select",
+    val windowId: String
+)
+
+@Serializable
 data class HeartbeatFrame(
     val type: String = "hb"
 )

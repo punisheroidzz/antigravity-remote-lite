@@ -92,6 +92,7 @@ interface FakeLsState {
   onPermissionSettingsCall?: (callCount: number) => string | null;
   permCallCount: number;
   statusCodeOverride?: number;
+  enablePagination?: boolean;
 }
 
 async function startFakeDesktopLsServer(initialPreset = 'AGENT_PERMISSION_PRESET_DEFAULT'): Promise<{
@@ -262,6 +263,27 @@ async function startFakeDesktopLsServer(initialPreset = 'AGENT_PERMISSION_PRESET
           if (filterProjectId && meta.projectId !== filterProjectId) return false;
           return true;
         });
+        if (state.enablePagination) {
+          const requestedPageSize =
+            typeof bodyJson.pageSize === 'number' && bodyJson.pageSize > 0
+              ? Math.min(100, Math.floor(bodyJson.pageSize))
+              : 100;
+          const offsetRaw =
+            typeof bodyJson.pageToken === 'string' && bodyJson.pageToken.startsWith('offset:')
+              ? Number.parseInt(bodyJson.pageToken.slice('offset:'.length), 10)
+              : 0;
+          const startIdx = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? offsetRaw : 0;
+          const slice = filtered.slice(startIdx, startIdx + requestedPageSize);
+          const nextIdx = startIdx + slice.length;
+          const nextPageToken = nextIdx < filtered.length ? `offset:${nextIdx}` : '';
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify(
+              nextPageToken ? { conversations: slice, nextPageToken } : { conversations: slice }
+            )
+          );
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ conversations: filtered }));
         return;
@@ -4523,6 +4545,221 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       assert.equal(fakeLs.state.createConversationBodies[0].projectId, demoProjPid);
       assert.equal(fakeLs.state.createConversationBodies[0].title, undefined);
       assert.equal(mgr.listProjects()[0].chatCount, 2);
+    } finally {
+      await mgr.shutdown();
+      storage.close();
+      await fakeLs.close();
+      cleanupTempDir(tmp);
+    }
+  });
+
+  it('Paginates ListConversations across >200 project chats, caps eager LS streams, and hydrates historical chats on activateWindow without clobbering updatedAt', async () => {
+    const tmp = makeTempDir('arl-v104-paginate-');
+    const dataDir = path.join(tmp, 'data');
+    const daemonDir = path.join(tmp, 'daemon');
+    const wsDir = path.join(tmp, 'workspace');
+    const projFolder = path.join(tmp, 'large-project');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(projFolder, { recursive: true });
+    const settingsPath = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['.ssh', '.env', '.aws'] } }));
+
+    const fakeLs = await startFakeDesktopLsServer('AGENT_PERMISSION_PRESET_DEFAULT');
+    fakeLs.state.enablePagination = true;
+    const fakePid = 64001;
+    const expectedBinDir = path.join(tmp, 'Antigravity', 'resources', 'bin');
+    writeHubJson(daemonDir, fakePid, fakeLs.port, fakeLs.state.csrfToken);
+
+    const largeProjPid = '88888888-9999-4aaa-bbbb-cccccccccccc';
+    fakeLs.state.projects = [
+      {
+        id: largeProjPid,
+        name: 'large-project',
+        folderUris: [pathToFileURL(projFolder).href],
+      },
+    ];
+
+    const now = Date.now();
+    const baseHistoricalMs = now - 90 * 24 * 60 * 60 * 1000; // 90 days ago
+    // 205 conversations in `large-project` (3 pages of 100 + 100 + 5) + 8 general conversations = 213 total
+    for (let i = 0; i < 205; i++) {
+      const cid = `d2000000-1111-4222-8333-${String(i + 1).padStart(12, '0')}`;
+      const tsIso = new Date(baseHistoricalMs + (205 - i) * 60_000).toISOString();
+      fakeLs.state.conversations.push({
+        id: cid,
+        metadata: { projectId: largeProjPid, createTime: tsIso },
+        annotations: {},
+        state: {
+          summary: `Large Project Chat #${i + 1}`,
+          updateTime: tsIso,
+          runState: 'RUN_STATE_IDLE',
+        },
+      });
+    }
+    for (let j = 0; j < 8; j++) {
+      const cid = `d3000000-1111-4222-8333-${String(j + 1).padStart(12, '0')}`;
+      const tsIso = new Date(now - (j + 1) * 10_000).toISOString();
+      fakeLs.state.conversations.push({
+        id: cid,
+        metadata: { projectId: 'outside-of-project', createTime: tsIso },
+        annotations: {},
+        state: {
+          summary: `General Chat #${j + 1}`,
+          updateTime: tsIso,
+          runState: 'RUN_STATE_IDLE',
+        },
+      });
+    }
+
+    const storage = new BridgeStorage(dataDir, { skipAcl: true });
+    const redactor = new Redactor();
+    const lsClient = new DesktopLsClient({
+      redactor,
+      daemonDir,
+      expectedLsBinDir: expectedBinDir,
+      processLookup: async () => new Map([[fakePid, path.join(expectedBinDir, 'language_server.exe')]]),
+    });
+    const cfg = makeTestBridgeConfig(dataDir, wsDir, settingsPath);
+    const mgr = new AcpManager(
+      cfg,
+      storage,
+      redactor,
+      new AttachmentStore(dataDir),
+      new SwarmWatcher(redactor, null),
+      { desktopLsClient: lsClient }
+    );
+
+    const emittedMessages: Array<{ windowId: string; msg: ChatMessageDto }> = [];
+    mgr.on('chatMessage', (windowId: string, msg: ChatMessageDto) => {
+      emittedMessages.push({ windowId, msg });
+    });
+
+    try {
+      await mgr.runStartupChecks({ skipSandboxProbe: true });
+
+      const projects = mgr.listProjects();
+      assert.equal(projects.length, 1);
+      assert.equal(projects[0].chatCount, 205, 'Must paginate all 3 pages of project conversations');
+
+      const wins = mgr.listWindows();
+      assert.equal(wins.length, 213, 'Must sync all 205 project chats + 8 general chats');
+
+      // Verify multi-page pageTokens were sent for large-project
+      const projPageTokens = fakeLs.state.listConversationBodies
+        .filter((b) => b.projectId === largeProjPid)
+        .map((b) => b.pageToken ?? '');
+      assert.deepEqual(projPageTokens, ['', 'offset:100', 'offset:200']);
+
+      // Verify eager StreamAgentStateUpdates connections are bounded (24, not 213)
+      const countActiveStreams = () => {
+        let total = 0;
+        for (const set of fakeLs.state.stateStreams.values()) {
+          total += set.size;
+        }
+        return total;
+      };
+      await waitForCondition(() => countActiveStreams() === 24);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(countActiveStreams(), 24, 'Eager idle LS state streams must be bounded to 24');
+
+      // Oldest conversation (#205) is NOT eagerly attached yet
+      const oldestCid = `d2000000-1111-4222-8333-${String(205).padStart(12, '0')}`;
+      assert.equal(
+        (fakeLs.state.stateStreams.get(oldestCid)?.size ?? 0),
+        0,
+        'Deep historical chat must not open LS stream before selection'
+      );
+      const oldestWin = wins.find((w) => w.title === 'Large Project Chat #205')!;
+      assert.ok(oldestWin);
+      const originalHistoricalUpdatedAt = oldestWin.updatedAt;
+      assert.ok(originalHistoricalUpdatedAt < now - 80 * 24 * 60 * 60 * 1000);
+
+      // Selecting the historical chat attaches its LS stream on demand and hydrates steps without clobbering updatedAt
+      mgr.activateWindow(oldestWin.windowId);
+      await waitForCondition(() => (fakeLs.state.stateStreams.get(oldestCid)?.size ?? 0) === 1);
+
+      fakeLs.pushStateFrame(oldestCid, {
+        update: {
+          conversationId: oldestCid,
+          trajectoryId: oldestCid,
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          fullyIdle: true,
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [0, 1],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_USER_INPUT',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  userInput: { items: [{ text: 'Historical question from 90 days ago' }] },
+                },
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: { response: 'Historical answer from 90 days ago' },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      await waitForCondition(() =>
+        emittedMessages.some(
+          (e) => e.windowId === oldestWin.windowId && e.msg.role === 'agent'
+        )
+      );
+
+      const storedOldMsgs = storage.getRecentMessages(oldestWin.windowId, 10);
+      assert.equal(storedOldMsgs.length, 2);
+      assert.equal(storedOldMsgs[0].role, 'user');
+      assert.equal(storedOldMsgs[0].createdAt, originalHistoricalUpdatedAt);
+      assert.equal(storedOldMsgs[1].role, 'agent');
+      assert.equal(storedOldMsgs[1].updatedAt, originalHistoricalUpdatedAt);
+      assert.equal(
+        mgr.getWindow(oldestWin.windowId)?.updatedAt,
+        originalHistoricalUpdatedAt,
+        'Hydrating historical idle steps without metadata must NOT bump window updatedAt to Date.now()'
+      );
+
+      // Verify Antigravity 2.36+ JetboxSubscribeToSummaries `updates` + `trajectoryMetadata` map shape:
+      // ingests top-level project chat, binds projectKey, and excludes subagent child trajectory (`rootConversationId !== cid`)
+      const jetboxTopCid = 'e4000000-1111-4222-8333-000000000001';
+      const jetboxSubagentCid = 'e4000000-1111-4222-8333-000000000002';
+      fakeLs.pushSummaryFrame({
+        updates: {
+          [jetboxTopCid]: {
+            summary: 'Live Jetbox 2.36 Project Chat',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            createdTime: new Date(now - 2_000).toISOString(),
+            lastModifiedTime: new Date(now - 1_000).toISOString(),
+            annotations: { title: 'Live Jetbox 2.36 Project Chat' },
+            trajectoryMetadata: {
+              projectId: largeProjPid,
+              rootConversationId: jetboxTopCid,
+              workspaceUris: [pathToFileURL(projFolder).href],
+            },
+          },
+          [jetboxSubagentCid]: {
+            summary: 'Internal Subagent Child Trajectory',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            createdTime: new Date(now - 1_500).toISOString(),
+            lastModifiedTime: new Date(now - 500).toISOString(),
+            trajectoryMetadata: {
+              projectId: largeProjPid,
+              rootConversationId: jetboxTopCid,
+            },
+          },
+        },
+      });
+      await waitForCondition(() => mgr.listWindows().some((w) => w.title === 'Live Jetbox 2.36 Project Chat'));
+      assert.equal(mgr.listProjects()[0].chatCount, 206);
+      assert.equal(
+        mgr.listWindows().some((w) => w.title === 'Internal Subagent Child Trajectory'),
+        false,
+        'Child trajectory with rootConversationId !== cascadeId must be excluded'
+      );
     } finally {
       await mgr.shutdown();
       storage.close();

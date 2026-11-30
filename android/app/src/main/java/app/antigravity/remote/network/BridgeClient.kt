@@ -37,6 +37,7 @@ import app.antigravity.remote.data.PairResponseDto
 import app.antigravity.remote.data.PermRespondFrame
 import app.antigravity.remote.data.SetupUriV2Payload
 import app.antigravity.remote.data.WindowCloseFrame
+import app.antigravity.remote.data.WindowSelectFrame
 import app.antigravity.remote.data.WireJson
 import app.antigravity.remote.data.WorkspacesResponseDto
 import app.antigravity.remote.data.WsE2eeClientHelloFrame
@@ -1506,6 +1507,9 @@ class BridgeClient(
 
     fun sendCloseWindow(windowId: String): Boolean =
         sendJson(WireJson.encodeToString(WindowCloseFrame.serializer(), WindowCloseFrame(windowId = windowId)))
+
+    fun sendSelectWindow(windowId: String): Boolean =
+        sendJson(WireJson.encodeToString(WindowSelectFrame.serializer(), WindowSelectFrame(windowId = windowId)))
 
     // =========================================================================
     // v2 Zero-Timer Cryptographic Enrollment (Section D)
