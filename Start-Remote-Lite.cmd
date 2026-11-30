@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.3 — Setup Wizard
+title Antigravity Remote Lite v1.0.4 — Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
@@ -14,7 +14,7 @@ set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.3 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.4 — Windows PC Launcher
 echo ========================================================================
 echo.
 

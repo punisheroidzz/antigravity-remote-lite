@@ -193,6 +193,7 @@ fun ArtifactPreviewModal(
     appIsDarkTheme: Boolean,
     onRetry: (artifactId: String, fallbackTitle: String) -> Unit,
     onOpenNestedArtifact: (artifactId: String, fallbackTitle: String) -> Unit,
+    onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)? = null,
     onDismiss: () -> Unit
 ) {
     if (state is ArtifactPreviewSheetState.Closed) return
@@ -487,7 +488,8 @@ fun ArtifactPreviewModal(
                                     ) {
                                         MarkdownMessageBody(
                                             text = preview.textContent.orEmpty(),
-                                            onOpenArtifactPreview = onOpenNestedArtifact
+                                            onOpenArtifactPreview = onOpenNestedArtifact,
+                                            onLoadArtifactImageBytes = onLoadArtifactImageBytes
                                         )
                                         Spacer(modifier = Modifier.height(24.dp))
                                     }

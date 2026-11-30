@@ -10,9 +10,15 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -45,6 +51,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Image
@@ -71,6 +79,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -89,6 +98,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -318,6 +328,7 @@ fun ChatScreen(
     onRemoveStagedAttachment: (Int) -> Unit,
     onClearStagedAttachments: () -> Unit,
     onLoadChatPhotoBytes: suspend (String) -> ByteArray?,
+    onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)? = null,
     onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit,
     onSelectModel: (String) -> Unit,
     onSelectThoughtLevel: (String) -> Unit,
@@ -330,7 +341,7 @@ fun ChatScreen(
     val isRussian = isRussianLocale()
     var draftValue by remember { mutableStateOf(TextFieldValue("")) }
     var activeSheet by remember { mutableStateOf<ComposerSheetKind?>(null) }
-    var lightboxPhoto by remember { mutableStateOf<ChatPhotoPayload?>(null) }
+    var lightboxGallery by remember { mutableStateOf<LightboxGalleryState?>(null) }
     val photoUiCache = remember { ChatPhotoUiCache() }
     val listState = rememberLazyListState()
     val scrollScope = rememberCoroutineScope()
@@ -566,7 +577,12 @@ fun ChatScreen(
                                     nowMs = nowMs,
                                     photoUiCache = photoUiCache,
                                     onLoadAttachmentBytes = onLoadChatPhotoBytes,
-                                    onOpenPhoto = { payload -> lightboxPhoto = payload }
+                                    onOpenGallery = { ids, idx ->
+                                        lightboxGallery = LightboxGalleryState(
+                                            attachmentIds = ids,
+                                            initialIndex = idx
+                                        )
+                                    }
                                 )
 
                                 "tool" -> EditorialToolExecutionRow(
@@ -579,7 +595,8 @@ fun ChatScreen(
                                 else -> EditorialAssistantMessage(
                                     message = msg,
                                     nowMs = nowMs,
-                                    onOpenArtifactPreview = onOpenArtifactPreview
+                                    onOpenArtifactPreview = onOpenArtifactPreview,
+                                    onLoadArtifactImageBytes = onLoadArtifactImageBytes
                                 )
                             }
                         }
@@ -1213,12 +1230,14 @@ fun ChatScreen(
         }
     }
 
-    // Fullscreen Zoomable Photo Lightbox (1×/2× pinch-to-zoom)
-    val activeLightboxPhoto = lightboxPhoto
-    if (activeLightboxPhoto != null) {
+    // Fullscreen Swipeable & Zoomable Photo Lightbox (1×/2× pinch-to-zoom + HorizontalPager)
+    val activeGallery = lightboxGallery
+    if (activeGallery != null) {
         PhotoLightboxDialog(
-            payload = activeLightboxPhoto,
-            onDismiss = { lightboxPhoto = null }
+            gallery = activeGallery,
+            photoUiCache = photoUiCache,
+            onLoadAttachmentBytes = onLoadChatPhotoBytes,
+            onDismiss = { lightboxGallery = null }
         )
     }
 }
@@ -1435,13 +1454,19 @@ private class ChatPhotoUiCache(private val maxEntries: Int = 32) {
     }
 }
 
+@Immutable
+private data class LightboxGalleryState(
+    val attachmentIds: List<String>,
+    val initialIndex: Int
+)
+
 @Composable
 private fun EditorialUserMessageBubble(
     message: ChatMessageDto,
     nowMs: Long,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
-    onOpenPhoto: (ChatPhotoPayload) -> Unit
+    onOpenGallery: (attachmentIds: List<String>, index: Int) -> Unit
 ) {
     val editorial = LocalEditorialPalette.current
     val isRussian = isRussianLocale()
@@ -1466,7 +1491,7 @@ private fun EditorialUserMessageBubble(
                         attachmentIds = message.attachmentIds,
                         photoUiCache = photoUiCache,
                         onLoadAttachmentBytes = onLoadAttachmentBytes,
-                        onOpenPhoto = onOpenPhoto
+                        onOpenGallery = onOpenGallery
                     )
                 } else if (message.hasImage) {
                     Surface(
@@ -1543,7 +1568,7 @@ private fun MultiPhotoCollage(
     attachmentIds: List<String>,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
-    onOpenPhoto: (ChatPhotoPayload) -> Unit
+    onOpenGallery: (attachmentIds: List<String>, index: Int) -> Unit
 ) {
     val ids = attachmentIds.take(MAX_STAGED_ATTACHMENTS)
     when (ids.size) {
@@ -1554,7 +1579,7 @@ private fun MultiPhotoCollage(
                 showFooterMeta = true,
                 photoUiCache = photoUiCache,
                 onLoadAttachmentBytes = onLoadAttachmentBytes,
-                onOpenPhoto = onOpenPhoto,
+                onOpenPhoto = { onOpenGallery(ids, 0) },
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -1564,14 +1589,14 @@ private fun MultiPhotoCollage(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                ids.forEach { attId ->
+                ids.forEachIndexed { idx, attId ->
                     ChatPhotoThumbnailCard(
                         attachmentId = attId,
                         tileHeight = 118.dp,
                         showFooterMeta = false,
                         photoUiCache = photoUiCache,
                         onLoadAttachmentBytes = onLoadAttachmentBytes,
-                        onOpenPhoto = onOpenPhoto,
+                        onOpenPhoto = { onOpenGallery(ids, idx) },
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -1586,21 +1611,21 @@ private fun MultiPhotoCollage(
                     showFooterMeta = false,
                     photoUiCache = photoUiCache,
                     onLoadAttachmentBytes = onLoadAttachmentBytes,
-                    onOpenPhoto = onOpenPhoto,
+                    onOpenPhoto = { onOpenGallery(ids, 0) },
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    ids.drop(1).forEach { attId ->
+                    ids.drop(1).forEachIndexed { idx, attId ->
                         ChatPhotoThumbnailCard(
                             attachmentId = attId,
                             tileHeight = 92.dp,
                             showFooterMeta = false,
                             photoUiCache = photoUiCache,
                             onLoadAttachmentBytes = onLoadAttachmentBytes,
-                            onOpenPhoto = onOpenPhoto,
+                            onOpenPhoto = { onOpenGallery(ids, idx + 1) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -1610,19 +1635,20 @@ private fun MultiPhotoCollage(
 
         else -> {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                ids.chunked(2).forEach { pair ->
+                ids.chunked(2).forEachIndexed { rowIdx, pair ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        pair.forEach { attId ->
+                        pair.forEachIndexed { colIdx, attId ->
+                            val itemIdx = rowIdx * 2 + colIdx
                             ChatPhotoThumbnailCard(
                                 attachmentId = attId,
                                 tileHeight = 92.dp,
                                 showFooterMeta = false,
                                 photoUiCache = photoUiCache,
                                 onLoadAttachmentBytes = onLoadAttachmentBytes,
-                                onOpenPhoto = onOpenPhoto,
+                                onOpenPhoto = { onOpenGallery(ids, itemIdx) },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -1652,7 +1678,7 @@ private fun ChatPhotoThumbnailCard(
     showFooterMeta: Boolean,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
-    onOpenPhoto: (ChatPhotoPayload) -> Unit,
+    onOpenPhoto: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val editorial = LocalEditorialPalette.current
@@ -1696,7 +1722,7 @@ private fun ChatPhotoThumbnailCard(
     when (val state = loadState) {
         is PhotoLoadState.Loaded -> {
             Surface(
-                onClick = { onOpenPhoto(state.payload) },
+                onClick = onOpenPhoto,
                 shape = RoundedCornerShape(12.dp),
                 color = editorial.surface3,
                 border = BorderStroke(1.dp, editorial.borderStrong),
@@ -1805,34 +1831,342 @@ private fun ChatPhotoThumbnailCard(
 
 private sealed class LightboxDecodeState {
     data object Decoding : LightboxDecodeState()
-    data class Ready(val bitmap: ImageBitmap) : LightboxDecodeState()
+    data class Ready(val payload: ChatPhotoPayload, val bitmap: ImageBitmap) : LightboxDecodeState()
     data object Failed : LightboxDecodeState()
 }
 
 @Composable
 private fun PhotoLightboxDialog(
-    payload: ChatPhotoPayload,
+    gallery: LightboxGalleryState,
+    photoUiCache: ChatPhotoUiCache,
+    onLoadAttachmentBytes: suspend (String) -> ByteArray?,
     onDismiss: () -> Unit
 ) {
+    val ids = gallery.attachmentIds
+    if (ids.isEmpty()) return
+
     val editorial = LocalEditorialPalette.current
     val isRussian = isRussianLocale()
+    val coroutineScope = rememberCoroutineScope()
+    val safeInitial = gallery.initialIndex.coerceIn(0, ids.lastIndex)
+    val pagerState = rememberPagerState(
+        initialPage = safeInitial,
+        pageCount = { ids.size }
+    )
+
+    var activeScale by remember { mutableFloatStateOf(1f) }
+    var activeMetaSubtitle by remember { mutableStateOf("") }
+    var toggleZoomTrigger by remember { mutableIntStateOf(0) }
+    val isCurrentPageZoomed = activeScale > 1.04f
+
+    LaunchedEffect(pagerState.currentPage) {
+        activeScale = 1f
+    }
+
+    val zoomBadgeText = when {
+        activeScale <= 1.05f -> "1×"
+        abs(activeScale - 2f) <= 0.15f -> "2×"
+        else -> "${(activeScale * 10f).roundToInt() / 10f}×"
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+            dismissOnBackPress = true,
+            dismissOnClickOutside = true
+        )
+    ) {
+        Surface(
+            color = Color(0xF5121210),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (ids.size > 1) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color.White.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.chat_lightbox_counter,
+                                        pagerState.currentPage + 1,
+                                        ids.size
+                                    ),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f, fill = false)) {
+                            if (ids.size == 1) {
+                                Text(
+                                    text = stringResource(R.string.chat_photo_sent_label),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (activeMetaSubtitle.isNotEmpty()) {
+                                Text(
+                                    text = activeMetaSubtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            onClick = { toggleZoomTrigger++ },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.White.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
+                        ) {
+                            Text(
+                                text = zoomBadgeText,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(10.dp),
+                            color = editorial.accent
+                        ) {
+                            Text(
+                                text = stringResource(R.string.artifact_close_btn),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = editorial.accentFg,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.Black),
+                    contentAlignment = Alignment.Center
+                ) {
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = !isCurrentPageZoomed,
+                        beyondViewportPageCount = 1,
+                        key = { page -> "${page}_${ids[page]}" },
+                        modifier = Modifier.fillMaxSize()
+                    ) { page ->
+                        val attId = ids[page]
+                        val isActivePage = pagerState.currentPage == page
+                        LightboxPhotoPage(
+                            attachmentId = attId,
+                            isActivePage = isActivePage,
+                            isRussian = isRussian,
+                            toggleZoomTrigger = if (isActivePage) toggleZoomTrigger else 0,
+                            photoUiCache = photoUiCache,
+                            onLoadAttachmentBytes = onLoadAttachmentBytes,
+                            onActiveScaleChanged = { sc ->
+                                if (isActivePage) activeScale = sc
+                            },
+                            onActiveMetaChanged = { meta ->
+                                if (isActivePage) activeMetaSubtitle = meta
+                            }
+                        )
+                    }
+
+                    if (ids.size > 1 && !isCurrentPageZoomed) {
+                        if (pagerState.currentPage > 0) {
+                            Surface(
+                                onClick = {
+                                    val prev = (pagerState.currentPage - 1).coerceAtLeast(0)
+                                    coroutineScope.launch { pagerState.animateScrollToPage(prev) }
+                                },
+                                shape = CircleShape,
+                                color = Color(0xB3191917),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                                modifier = Modifier
+                                    .align(Alignment.CenterStart)
+                                    .padding(start = 10.dp)
+                                    .size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChevronLeft,
+                                        contentDescription = stringResource(R.string.chat_cd_prev_photo),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (pagerState.currentPage < ids.lastIndex) {
+                            Surface(
+                                onClick = {
+                                    val next = (pagerState.currentPage + 1).coerceAtMost(ids.lastIndex)
+                                    coroutineScope.launch { pagerState.animateScrollToPage(next) }
+                                },
+                                shape = CircleShape,
+                                color = Color(0xB3191917),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                                modifier = Modifier
+                                    .align(Alignment.CenterEnd)
+                                    .padding(end = 10.dp)
+                                    .size(38.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChevronRight,
+                                        contentDescription = stringResource(R.string.chat_cd_next_photo),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (ids.size > 1) {
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                        contentPadding = PaddingValues(horizontal = 4.dp)
+                    ) {
+                        itemsIndexed(items = ids, key = { idx, id -> "${idx}_$id" }) { idx, attId ->
+                            val selected = idx == pagerState.currentPage
+                            LightboxThumbStripTile(
+                                attachmentId = attId,
+                                selected = selected,
+                                photoUiCache = photoUiCache,
+                                onLoadAttachmentBytes = onLoadAttachmentBytes,
+                                onClick = {
+                                    coroutineScope.launch { pagerState.animateScrollToPage(idx) }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LightboxPhotoPage(
+    attachmentId: String,
+    isActivePage: Boolean,
+    isRussian: Boolean,
+    toggleZoomTrigger: Int,
+    photoUiCache: ChatPhotoUiCache,
+    onLoadAttachmentBytes: suspend (String) -> ByteArray?,
+    onActiveScaleChanged: (Float) -> Unit,
+    onActiveMetaChanged: (String) -> Unit
+) {
+    val editorial = LocalEditorialPalette.current
     val decodeState by produceState<LightboxDecodeState>(
         initialValue = LightboxDecodeState.Decoding,
-        key1 = payload
+        key1 = attachmentId
     ) {
+        val payload = photoUiCache.getPayload(attachmentId) ?: run {
+            val loaded = runCatching { onLoadAttachmentBytes(attachmentId) }.getOrNull()
+            if (loaded != null && loaded.isNotEmpty()) {
+                ChatPhotoPayload(attachmentId, loaded).also { photoUiCache.putPayload(it) }
+            } else {
+                null
+            }
+        }
+        if (payload == null) {
+            value = LightboxDecodeState.Failed
+            return@produceState
+        }
         val bmp = withContext(Dispatchers.Default) {
             ImageCompressor.decodeDisplayBitmap(payload.bytes, ImageCompressor.MAX_EDGE_PX)?.asImageBitmap()
         }
-        value = if (bmp != null) LightboxDecodeState.Ready(bmp) else LightboxDecodeState.Failed
+        value = if (bmp != null) LightboxDecodeState.Ready(payload, bmp) else LightboxDecodeState.Failed
     }
-    val fullBitmap = (decodeState as? LightboxDecodeState.Ready)?.bitmap
-    val latestBitmap by rememberUpdatedState(fullBitmap)
 
-    var scale by remember(payload) { mutableFloatStateOf(1f) }
-    var offset by remember(payload) { mutableStateOf(Offset.Zero) }
+    val readyState = decodeState as? LightboxDecodeState.Ready
+    val fullBitmap = readyState?.bitmap
+    val latestBitmap by rememberUpdatedState(fullBitmap)
+    val metaString = if (readyState != null) {
+        stringResource(
+            R.string.chat_lightbox_meta,
+            detectImageFormatLabel(readyState.payload.bytes, isRussian = isRussian),
+            " · ${readyState.bitmap.width}×${readyState.bitmap.height}",
+            readyState.payload.sizeKb
+        )
+    } else {
+        ""
+    }
+
+    var scale by remember(attachmentId) { mutableFloatStateOf(1f) }
+    var offset by remember(attachmentId) { mutableStateOf(Offset.Zero) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
-    var zoomAnimJob by remember(payload) { mutableStateOf<Job?>(null) }
+    var zoomAnimJob by remember(attachmentId) { mutableStateOf<Job?>(null) }
+    var lastHandledTrigger by remember(attachmentId) { mutableIntStateOf(toggleZoomTrigger) }
     val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(isActivePage) {
+        if (!isActivePage && scale != 1f) {
+            zoomAnimJob?.cancel()
+            scale = 1f
+            offset = Offset.Zero
+        }
+        if (isActivePage) {
+            onActiveScaleChanged(scale)
+        }
+    }
+
+    LaunchedEffect(isActivePage, metaString) {
+        if (isActivePage) {
+            onActiveMetaChanged(metaString)
+        }
+    }
+
+    LaunchedEffect(isActivePage, scale) {
+        if (isActivePage) {
+            onActiveScaleChanged(scale)
+        }
+    }
 
     fun animateZoomTo(targetScale: Float, targetOffset: Offset) {
         zoomAnimJob?.cancel()
@@ -1879,114 +2213,35 @@ private fun PhotoLightboxDialog(
         }
     }
 
-    val zoomBadgeText = when {
-        scale <= 1.05f -> "1×"
-        abs(scale - 2f) <= 0.15f -> "2×"
-        else -> "${(scale * 10f).roundToInt() / 10f}×"
+    LaunchedEffect(toggleZoomTrigger, isActivePage) {
+        if (isActivePage && toggleZoomTrigger != lastHandledTrigger) {
+            lastHandledTrigger = toggleZoomTrigger
+            if (toggleZoomTrigger > 0) {
+                toggleZoom(null)
+            }
+        }
     }
-    val dimSuffix = fullBitmap?.let { " · ${it.width}×${it.height}" }.orEmpty()
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-            dismissOnBackPress = true,
-            dismissOnClickOutside = true
-        )
-    ) {
-        Surface(
-            color = Color(0xF5121210),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp)
-                    ) {
-                        Text(
-                            text = stringResource(R.string.chat_photo_sent_label),
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = stringResource(
-                                R.string.chat_lightbox_meta,
-                                detectImageFormatLabel(payload.bytes, isRussian = isRussian),
-                                dimSuffix,
-                                payload.sizeKb
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color.White.copy(alpha = 0.72f),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            onClick = { toggleZoom(null) },
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.White.copy(alpha = 0.14f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f))
-                        ) {
-                            Text(
-                                text = zoomBadgeText,
-                                style = MaterialTheme.typography.labelMedium,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                            )
-                        }
-                        Surface(
-                            onClick = onDismiss,
-                            shape = RoundedCornerShape(10.dp),
-                            color = editorial.accent
-                        ) {
-                            Text(
-                                text = stringResource(R.string.artifact_close_btn),
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = editorial.accentFg,
-                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
-                            )
-                        }
-                    }
-                }
-
-                HorizontalDivider(color = Color.White.copy(alpha = 0.14f))
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black)
-                        .onSizeChanged { viewportSize = it }
-                        .pointerInput(payload) {
-                            detectTapGestures(onDoubleTap = { tapOffset -> toggleZoom(tapOffset) })
-                        }
-                        .pointerInput(payload) {
-                            detectTransformGestures { centroid, pan, zoom, _ ->
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .onSizeChanged { viewportSize = it }
+            .pointerInput(attachmentId) {
+                detectTapGestures(onDoubleTap = { tapOffset -> toggleZoom(tapOffset) })
+            }
+            .pointerInput(attachmentId) {
+                // Only intercept & consume multi-finger pinch OR single-finger pan when zoomed (> 1.04x),
+                // so 1-finger horizontal swipes at 1x flow seamlessly into HorizontalPager!
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressedCount = event.changes.count { it.pressed }
+                        if (pressedCount >= 2 || scale > 1.04f) {
+                            val zoom = event.calculateZoom()
+                            val pan = event.calculatePan()
+                            val centroid = event.calculateCentroid(useCurrent = false)
+                            if (zoom != 1f || pan != Offset.Zero) {
                                 zoomAnimJob?.cancel()
                                 val prevScale = scale
                                 val nextScale = (prevScale * zoom).coerceIn(1f, 4f)
@@ -1997,8 +2252,10 @@ private fun PhotoLightboxDialog(
                                     val centerX = viewportSize.width * 0.5f
                                     val centerY = viewportSize.height * 0.5f
                                     val zoomRatio = nextScale / prevScale
-                                    val rawX = (offset.x - (centroid.x - centerX)) * zoomRatio + (centroid.x - centerX) + pan.x
-                                    val rawY = (offset.y - (centroid.y - centerY)) * zoomRatio + (centroid.y - centerY) + pan.y
+                                    val cx = if (centroid == Offset.Unspecified) centerX else centroid.x
+                                    val cy = if (centroid == Offset.Unspecified) centerY else centroid.y
+                                    val rawX = (offset.x - (cx - centerX)) * zoomRatio + (cx - centerX) + pan.x
+                                    val rawY = (offset.y - (cy - centerY)) * zoomRatio + (cy - centerY) + pan.y
                                     val bmp = latestBitmap
                                     val (clampedX, clampedY) = computeBoundedZoomPan(
                                         viewportWidth = viewportSize.width.toFloat(),
@@ -2012,44 +2269,109 @@ private fun PhotoLightboxDialog(
                                     scale = nextScale
                                     offset = Offset(clampedX, clampedY)
                                 }
+                                event.changes.forEach { ch ->
+                                    if (ch.positionChanged()) ch.consume()
+                                }
                             }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    when (val st = decodeState) {
-                        is LightboxDecodeState.Ready -> {
-                            Image(
-                                bitmap = st.bitmap,
-                                contentDescription = stringResource(R.string.chat_cd_lightbox_photo),
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .graphicsLayer(
-                                        scaleX = scale,
-                                        scaleY = scale,
-                                        translationX = offset.x,
-                                        translationY = offset.y
-                                    )
-                            )
                         }
-
-                        is LightboxDecodeState.Decoding -> {
-                            CircularProgressIndicator(
-                                color = editorial.accent,
-                                modifier = Modifier.size(32.dp),
-                                strokeWidth = 2.5.dp
-                            )
-                        }
-
-                        is LightboxDecodeState.Failed -> {
-                            Text(
-                                text = stringResource(R.string.chat_lightbox_failed),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = Color.White.copy(alpha = 0.8f)
-                            )
-                        }
-                    }
+                    } while (event.changes.any { it.pressed })
                 }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        when (val st = decodeState) {
+            is LightboxDecodeState.Ready -> {
+                Image(
+                    bitmap = st.bitmap,
+                    contentDescription = stringResource(R.string.chat_cd_lightbox_photo),
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        )
+                )
+            }
+
+            is LightboxDecodeState.Decoding -> {
+                CircularProgressIndicator(
+                    color = editorial.accent,
+                    modifier = Modifier.size(32.dp),
+                    strokeWidth = 2.5.dp
+                )
+            }
+
+            is LightboxDecodeState.Failed -> {
+                Text(
+                    text = stringResource(R.string.chat_lightbox_failed),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.8f)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LightboxThumbStripTile(
+    attachmentId: String,
+    selected: Boolean,
+    photoUiCache: ChatPhotoUiCache,
+    onLoadAttachmentBytes: suspend (String) -> ByteArray?,
+    onClick: () -> Unit
+) {
+    val editorial = LocalEditorialPalette.current
+    val thumb by produceState<ImageBitmap?>(
+        initialValue = photoUiCache.getThumb(attachmentId),
+        key1 = attachmentId
+    ) {
+        photoUiCache.getThumb(attachmentId)?.let {
+            value = it
+            return@produceState
+        }
+        val payload = photoUiCache.getPayload(attachmentId) ?: run {
+            val loaded = runCatching { onLoadAttachmentBytes(attachmentId) }.getOrNull()
+            if (loaded != null && loaded.isNotEmpty()) {
+                ChatPhotoPayload(attachmentId, loaded).also { photoUiCache.putPayload(it) }
+            } else {
+                null
+            }
+        } ?: return@produceState
+        value = withContext(Dispatchers.Default) {
+            ImageCompressor.decodeThumbnailBitmap(payload.bytes, 256)?.asImageBitmap()
+        }?.also { photoUiCache.putThumb(attachmentId, it) }
+    }
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xFF1F1F1C),
+        border = BorderStroke(
+            width = if (selected) 2.dp else 1.dp,
+            color = if (selected) editorial.accent else Color.White.copy(alpha = 0.22f)
+        ),
+        modifier = Modifier.size(48.dp)
+    ) {
+        val bmp = thumb
+        if (bmp != null) {
+            Image(
+                bitmap = bmp,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                alpha = if (selected) 1f else 0.62f,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    tint = Color.White.copy(alpha = 0.55f),
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }
@@ -2224,7 +2546,8 @@ private fun EditorialThoughtClusterRow(
 private fun EditorialAssistantMessage(
     message: ChatMessageDto,
     nowMs: Long,
-    onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit
+    onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit,
+    onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)? = null
 ) {
     val editorial = LocalEditorialPalette.current
     val isRussian = isRussianLocale()
@@ -2288,7 +2611,8 @@ private fun EditorialAssistantMessage(
         if (sanitizedText.isNotBlank()) {
             MarkdownMessageBody(
                 text = sanitizedText,
-                onOpenArtifactPreview = onOpenArtifactPreview
+                onOpenArtifactPreview = onOpenArtifactPreview,
+                onLoadArtifactImageBytes = onLoadArtifactImageBytes
             )
         }
 
@@ -2729,10 +3053,77 @@ internal sealed class MarkdownBlock {
     data class Quote(val text: String) : MarkdownBlock()
     data object HorizontalRule : MarkdownBlock()
     data class Paragraph(val text: String) : MarkdownBlock()
+    data class ArtifactImage(val altText: String, val artifactId: String) : MarkdownBlock()
     data class CodeBlock(val lang: String, val code: String) : MarkdownBlock()
 }
 
 private const val MAX_INLINE_MD_DEPTH = 4
+private const val MD_IMAGE_SCHEME_ANCHOR = "](arl-artifact://"
+
+private fun isLowerHex32Id(s: String): Boolean {
+    if (s.length != 32) return false
+    for (ch in s) {
+        if (ch !in '0'..'9' && ch !in 'a'..'f') return false
+    }
+    return true
+}
+
+/**
+ * Strict O(N) linear splitter extracting `![alt](arl-artifact://<32-hex>)` embeds
+ * (including empty `alt` `![](arl-artifact://...)`) into [MarkdownBlock.ArtifactImage] blocks.
+ */
+private fun splitParagraphOnArtifactImages(rawParagraph: String): List<MarkdownBlock> {
+    val trimmedAll = rawParagraph.trim()
+    if (trimmedAll.isEmpty()) return emptyList()
+    if (!trimmedAll.contains("![") || !trimmedAll.contains(MD_IMAGE_SCHEME_ANCHOR)) {
+        return listOf(MarkdownBlock.Paragraph(trimmedAll))
+    }
+
+    val out = ArrayList<MarkdownBlock>()
+    val n = trimmedAll.length
+    var emittedUpTo = 0
+    var searchPos = 0
+
+    while (searchPos < n) {
+        val bang = trimmedAll.indexOf("![", searchPos)
+        if (bang < 0) break
+        val anchor = trimmedAll.indexOf(MD_IMAGE_SCHEME_ANCHOR, bang + 2)
+        if (anchor < 0) break
+        val altSlice = trimmedAll.substring(bang + 2, anchor)
+        if (altSlice.indexOf('\n') >= 0 || altSlice.indexOf('\r') >= 0 || altSlice.indexOf('[') >= 0) {
+            searchPos = bang + 2
+            continue
+        }
+        val idStart = anchor + MD_IMAGE_SCHEME_ANCHOR.length
+        val idEnd = idStart + 32
+        if (idEnd < n && trimmedAll[idEnd] == ')' && isLowerHex32Id(trimmedAll.substring(idStart, idEnd))) {
+            val before = trimmedAll.substring(emittedUpTo, bang).trim()
+            if (before.isNotEmpty()) {
+                out += MarkdownBlock.Paragraph(before)
+            }
+            val cleanAlt = SecuritySanitizer.sanitizeSingleLine(altSlice.trim(), 140)
+            out += MarkdownBlock.ArtifactImage(
+                altText = cleanAlt,
+                artifactId = trimmedAll.substring(idStart, idEnd)
+            )
+            emittedUpTo = idEnd + 1
+            searchPos = idEnd + 1
+        } else {
+            searchPos = anchor + 2
+        }
+    }
+
+    if (emittedUpTo == 0) {
+        return listOf(MarkdownBlock.Paragraph(trimmedAll))
+    }
+    if (emittedUpTo < n) {
+        val tail = trimmedAll.substring(emittedUpTo).trim()
+        if (tail.isNotEmpty()) {
+            out += MarkdownBlock.Paragraph(tail)
+        }
+    }
+    return out
+}
 
 private fun countLeadingIndentColumns(line: String): Int {
     var cols = 0
@@ -2777,12 +3168,14 @@ internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     val paragraphBuf = StringBuilder()
     val codeBuf = StringBuilder()
     var inCode = false
+    var codeFenceLen = 0
+    var carouselFenceLen = 0
     var codeLang = ""
 
     fun flushParagraph() {
         val text = paragraphBuf.toString().trim()
         if (text.isNotEmpty()) {
-            result += MarkdownBlock.Paragraph(text)
+            result.addAll(splitParagraphOnArtifactImages(text))
         }
         paragraphBuf.setLength(0)
     }
@@ -2797,21 +3190,43 @@ internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
         val indentCols = countLeadingIndentColumns(line)
         val trimmed = line.trimStart()
         if (trimmed.startsWith("```")) {
+            var fenceTicks = 0
+            while (fenceTicks < trimmed.length && trimmed[fenceTicks] == '`') fenceTicks++
+            val fenceRest = trimmed.substring(fenceTicks).trim()
             if (!inCode) {
+                if (carouselFenceLen == 0 && fenceRest.equals("carousel", ignoreCase = true)) {
+                    flushParagraph()
+                    carouselFenceLen = fenceTicks
+                    continue
+                }
+                if (carouselFenceLen > 0 && fenceTicks >= carouselFenceLen && fenceRest.isEmpty()) {
+                    flushParagraph()
+                    carouselFenceLen = 0
+                    continue
+                }
                 flushParagraph()
                 inCode = true
-                codeLang = trimmed.removePrefix("```").trim().take(20)
-            } else {
+                codeFenceLen = fenceTicks
+                codeLang = fenceRest.take(20)
+                continue
+            } else if (fenceTicks >= codeFenceLen && fenceRest.isEmpty()) {
                 flushCode()
                 inCode = false
+                codeFenceLen = 0
                 codeLang = ""
+                continue
             }
-            continue
         }
 
         if (inCode) {
             if (codeBuf.isNotEmpty()) codeBuf.append('\n')
             codeBuf.append(line)
+            continue
+        }
+
+        if (trimmed == "<!-- slide -->") {
+            flushParagraph()
+            result += MarkdownBlock.HorizontalRule
             continue
         }
 
@@ -3167,7 +3582,8 @@ internal fun buildInlineFormattedTextWithLinks(
 @Composable
 internal fun MarkdownMessageBody(
     text: String,
-    onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit = { _, _ -> }
+    onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit = { _, _ -> },
+    onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)? = null
 ) {
     val context = LocalContext.current
     val editorial = LocalEditorialPalette.current
@@ -3355,8 +3771,152 @@ internal fun MarkdownMessageBody(
                     )
                 }
 
+                is MarkdownBlock.ArtifactImage -> {
+                    MarkdownInlineArtifactImage(
+                        altText = block.altText,
+                        artifactId = block.artifactId,
+                        onLoadArtifactImageBytes = onLoadArtifactImageBytes,
+                        onOpenArtifactPreview = onOpenArtifactPreview
+                    )
+                }
+
                 is MarkdownBlock.CodeBlock -> {
                     CopyableCodeBlockCard(lang = block.lang, code = block.code)
+                }
+            }
+        }
+    }
+}
+
+private sealed class InlineArtifactImgState {
+    data object Loading : InlineArtifactImgState()
+    data class Ready(val bitmap: ImageBitmap) : InlineArtifactImgState()
+    data object FallbackCard : InlineArtifactImgState()
+}
+
+@Composable
+private fun MarkdownInlineArtifactImage(
+    altText: String,
+    artifactId: String,
+    onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)?,
+    onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit
+) {
+    val editorial = LocalEditorialPalette.current
+    val fallbackTitle = altText.ifBlank { stringResource(R.string.artifact_image_cd) }
+
+    val imgState by produceState<InlineArtifactImgState>(
+        initialValue = if (onLoadArtifactImageBytes != null) {
+            InlineArtifactImgState.Loading
+        } else {
+            InlineArtifactImgState.FallbackCard
+        },
+        key1 = artifactId,
+        key2 = onLoadArtifactImageBytes != null
+    ) {
+        val loader = onLoadArtifactImageBytes
+        if (loader == null) {
+            value = InlineArtifactImgState.FallbackCard
+            return@produceState
+        }
+        val bytes = runCatching { loader(artifactId) }.getOrNull()
+        if (bytes == null || bytes.isEmpty()) {
+            value = InlineArtifactImgState.FallbackCard
+            return@produceState
+        }
+        val decoded = withContext(Dispatchers.Default) {
+            ImageCompressor.decodeDisplayBitmap(bytes, 1600)?.asImageBitmap()
+        }
+        value = if (decoded != null) {
+            InlineArtifactImgState.Ready(decoded)
+        } else {
+            InlineArtifactImgState.FallbackCard
+        }
+    }
+
+    when (val st = imgState) {
+        is InlineArtifactImgState.Ready -> {
+            Surface(
+                onClick = { onOpenArtifactPreview(artifactId, fallbackTitle) },
+                shape = RoundedCornerShape(14.dp),
+                color = editorial.surface,
+                border = BorderStroke(1.dp, editorial.borderStrong),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Image(
+                        bitmap = st.bitmap,
+                        contentDescription = fallbackTitle,
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 96.dp, max = 440.dp)
+                    )
+                    if (altText.isNotBlank()) {
+                        Text(
+                            text = altText,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = editorial.textMuted,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        is InlineArtifactImgState.Loading -> {
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = editorial.surface,
+                border = BorderStroke(1.dp, editorial.border),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(148.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        color = editorial.accent,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
+            }
+        }
+
+        is InlineArtifactImgState.FallbackCard -> {
+            Surface(
+                onClick = { onOpenArtifactPreview(artifactId, fallbackTitle) },
+                shape = RoundedCornerShape(12.dp),
+                color = editorial.surface2,
+                border = BorderStroke(1.dp, editorial.borderStrong),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = null,
+                        tint = editorial.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = fallbackTitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = editorial.text,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = stringResource(R.string.chat_photo_open),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = editorial.accent
+                    )
                 }
             }
         }

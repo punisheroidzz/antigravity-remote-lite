@@ -355,6 +355,13 @@ data class WsE2eeFrameDto(
 )
 
 @Serializable
+data class ProjectSummaryDto(
+    val projectKey: String = "",
+    val name: String = "",
+    val chatCount: Int = 0
+)
+
+@Serializable
 data class WorkspaceRootDto(
     val id: String,
     val label: String,
@@ -364,6 +371,7 @@ data class WorkspaceRootDto(
 @Serializable
 data class WorkspacesResponseDto(
     val roots: List<WorkspaceRootDto> = emptyList(),
+    val projects: List<ProjectSummaryDto> = emptyList(),
     val windows: List<WindowSummaryDto> = emptyList(),
     val capabilities: CapabilitiesDto? = null
 )
@@ -371,7 +379,8 @@ data class WorkspacesResponseDto(
 @Serializable
 data class CreateWindowRequestDto(
     val cwd: String = "",
-    val title: String? = null
+    val title: String? = null,
+    val projectKey: String? = null
 )
 
 @Serializable
@@ -645,6 +654,7 @@ data class CapabilitiesDto(
 data class HelloPayloadDto(
     val headSeq: Long = 0L,
     val windows: List<WindowSummaryDto> = emptyList(),
+    val projects: List<ProjectSummaryDto> = emptyList(),
     val pendingPermissions: List<PermissionRequestDto> = emptyList(),
     val activeSwarm: SwarmStateWireDto? = null,
     val swarmsByWindow: Map<String, SwarmStateWireDto> = emptyMap(),
@@ -665,6 +675,8 @@ data class WindowSummaryDto(
     val windowId: String,
     val title: String,
     val cwdDisplay: String = "",
+    val projectKey: String? = null,
+    val projectName: String? = null,
     val model: String = "",
     val availableModels: List<ConfigOptionDto> = emptyList(),
     val thoughtLevel: String = "",
@@ -698,6 +710,7 @@ data class WindowClosedPayloadDto(
 @Serializable
 data class CachedAppSnapshot(
     val windows: List<WindowSummaryDto> = emptyList(),
+    val projects: List<ProjectSummaryDto> = emptyList(),
     val messagesByWindow: Map<String, List<ChatMessageDto>> = emptyMap(),
     val activeSwarm: SwarmStateWireDto? = null,
     val swarmsByWindow: Map<String, SwarmStateWireDto> = emptyMap(),

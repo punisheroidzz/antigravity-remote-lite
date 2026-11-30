@@ -9,6 +9,11 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -70,7 +75,7 @@ class RemoteBridgeService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_CONNECTION)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_stat_antigravity)
             .setContentTitle(locCtx.getString(R.string.app_name))
             .setContentText(statusText)
             .setOngoing(true)
@@ -83,8 +88,14 @@ class RemoteBridgeService : Service() {
     companion object {
         const val CHANNEL_CONNECTION = "bridge_connection"
         const val CHANNEL_ALERTS = "bridge_alerts"
+        const val CHANNEL_REPLIES = "bridge_agent_replies"
+        const val EXTRA_OPEN_WINDOW_ID = "extra_open_window_id"
         private const val NOTIF_ID_CONNECTION = 1001
         private const val NOTIF_ID_ALERT_BASE = 2000
+        private const val NOTIF_ID_REPLY_BASE = 4000
+
+        @Volatile
+        private var cachedAvatarBitmap: Bitmap? = null
 
         private const val ACTION_START_OR_UPDATE = "app.antigravity.remote.action.START_OR_UPDATE"
         private const val ACTION_STOP = "app.antigravity.remote.action.STOP"
@@ -108,8 +119,17 @@ class RemoteBridgeService : Service() {
             ).apply {
                 lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             }
+            val repliesChannel = NotificationChannel(
+                CHANNEL_REPLIES,
+                context.getString(R.string.notif_channel_replies),
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+                setShowBadge(true)
+            }
             nm.createNotificationChannel(connChannel)
             nm.createNotificationChannel(alertChannel)
+            nm.createNotificationChannel(repliesChannel)
         }
 
         /**
@@ -164,13 +184,13 @@ class RemoteBridgeService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val publicVersion = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setSmallIcon(R.drawable.ic_stat_antigravity)
                 .setContentTitle(context.getString(R.string.app_name))
                 .setContentText(context.getString(R.string.notif_attention_needed))
                 .build()
 
             val notif = NotificationCompat.Builder(context, CHANNEL_ALERTS)
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setSmallIcon(R.drawable.ic_stat_antigravity)
                 .setContentTitle(title)
                 .setContentText(publicSummary)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -181,6 +201,131 @@ class RemoteBridgeService : Service() {
                 .build()
 
             runCatching { nm.notify(NOTIF_ID_ALERT_BASE + alertId, notif) }
+        }
+
+        private fun replyNotificationIdForWindow(windowId: String): Int =
+            NOTIF_ID_REPLY_BASE + (windowId.hashCode() and 0x0FFF)
+
+        private fun getOrCreateAvatarBitmap(): Bitmap {
+            cachedAvatarBitmap?.let { return it }
+            val size = 128
+            val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+            // Warm dark rounded-square avatar matching launcher palette
+            paint.color = 0xFF1F1812.toInt()
+            paint.style = Paint.Style.FILL
+            canvas.drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), 36f, 36f, paint)
+
+            // Subtle amber border
+            paint.color = 0x99F59E0B.toInt()
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = 3.5f
+            canvas.drawRoundRect(RectF(3f, 3f, size - 3f, size - 3f), 34f, 34f, paint)
+
+            // Terracotta-gold Antigravity spark emblem in center
+            paint.style = Paint.Style.FILL
+            paint.color = 0xFFD97757.toInt()
+            val spark = Path().apply {
+                moveTo(64f, 22f)
+                lineTo(75f, 53f)
+                lineTo(106f, 64f)
+                lineTo(75f, 75f)
+                lineTo(64f, 106f)
+                lineTo(53f, 75f)
+                lineTo(22f, 64f)
+                lineTo(53f, 53f)
+                close()
+            }
+            canvas.drawPath(spark, paint)
+
+            paint.color = 0xFFFDE68A.toInt()
+            canvas.drawCircle(64f, 64f, 10f, paint)
+
+            cachedAvatarBitmap = bmp
+            return bmp
+        }
+
+        /**
+         * Posts a Messenger/Conversation-style expandable agent reply notification (`MessagingStyle`)
+         * with the conversation title, project/PC subtitle, and sanitized reply snippet.
+         * Tapping opens `MainActivity` directly into [windowId].
+         */
+        fun postAgentReplyNotification(
+            context: Context,
+            windowId: String,
+            chatTitle: String,
+            subHeader: String,
+            replySnippet: String,
+            showTextPreview: Boolean,
+            timestampMs: Long = System.currentTimeMillis()
+        ) {
+            if (windowId.isBlank()) return
+            ensureChannels(context)
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val notifId = replyNotificationIdForWindow(windowId)
+
+            val openIntent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_WINDOW_ID, windowId)
+            }
+            val pending = PendingIntent.getActivity(
+                context,
+                notifId,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val avatarBmp = runCatching { getOrCreateAvatarBitmap() }.getOrNull()
+            val bodyText = if (showTextPreview && replySnippet.isNotBlank()) {
+                replySnippet
+            } else {
+                context.getString(R.string.notif_reply_hidden_preview)
+            }
+
+            val publicFallback = NotificationCompat.Builder(context, CHANNEL_REPLIES)
+                .setSmallIcon(R.drawable.ic_stat_antigravity)
+                .setContentTitle(chatTitle)
+                .setContentText(context.getString(R.string.notif_reply_hidden_preview))
+                .build()
+
+            val builder = NotificationCompat.Builder(context, CHANNEL_REPLIES)
+                .setSmallIcon(R.drawable.ic_stat_antigravity)
+                .setContentTitle(chatTitle)
+                .setContentText(bodyText)
+                .setSubText(subHeader.takeIf { it.isNotBlank() })
+                .setWhen(timestampMs)
+                .setShowWhen(true)
+                .setStyle(
+                    NotificationCompat.BigTextStyle()
+                        .setBigContentTitle(chatTitle)
+                        .bigText(bodyText)
+                        .also { style ->
+                            if (subHeader.isNotBlank()) style.setSummaryText(subHeader)
+                        }
+                )
+                .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setVisibility(
+                    if (showTextPreview) NotificationCompat.VISIBILITY_PUBLIC
+                    else NotificationCompat.VISIBILITY_PRIVATE
+                )
+                .setPublicVersion(publicFallback)
+                .setContentIntent(pending)
+
+            if (avatarBmp != null) {
+                builder.setLargeIcon(avatarBmp)
+            }
+
+            runCatching { nm.notify(notifId, builder.build()) }
+        }
+
+        fun cancelWindowReplyNotification(context: Context, windowId: String) {
+            if (windowId.isBlank()) return
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            runCatching { nm.cancel(replyNotificationIdForWindow(windowId)) }
         }
     }
 }

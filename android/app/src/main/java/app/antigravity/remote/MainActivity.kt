@@ -22,6 +22,7 @@ import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -104,6 +105,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.antigravity.remote.data.ProjectSummaryDto
 import app.antigravity.remote.data.SessionPulseStatus
 import app.antigravity.remote.data.WindowSummaryDto
 import app.antigravity.remote.data.WorkspaceRootDto
@@ -113,6 +115,7 @@ import app.antigravity.remote.i18n.wrapActivityForLocale
 import app.antigravity.remote.network.ConnectionPhase
 import app.antigravity.remote.network.ConnectionUiState
 import app.antigravity.remote.security.SecuritySanitizer
+import app.antigravity.remote.service.RemoteBridgeService
 import app.antigravity.remote.ui.ArtifactPreviewModal
 import app.antigravity.remote.ui.ChatScreen
 import app.antigravity.remote.ui.LivingHiveScreen
@@ -128,6 +131,8 @@ import app.antigravity.remote.viewmodel.ArtifactPreviewSheetState
 import app.antigravity.remote.viewmodel.MAX_STAGED_ATTACHMENTS
 import app.antigravity.remote.viewmodel.MainUiState
 import app.antigravity.remote.viewmodel.MainViewModel
+import app.antigravity.remote.viewmodel.PROJECT_FILTER_ALL
+import app.antigravity.remote.viewmodel.PROJECT_FILTER_GENERAL
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -139,6 +144,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        handleNotificationOpenWindowIntent(intent)
         handleIncomingShareIntent(intent)
 
         setContent {
@@ -207,7 +213,17 @@ class MainActivity : FragmentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleNotificationOpenWindowIntent(intent)
         handleIncomingShareIntent(intent)
+    }
+
+    private fun handleNotificationOpenWindowIntent(intent: Intent?) {
+        if (intent == null) return
+        val targetWindowId = intent.getStringExtra(RemoteBridgeService.EXTRA_OPEN_WINDOW_ID)?.trim().orEmpty()
+        if (targetWindowId.isNotEmpty()) {
+            intent.removeExtra(RemoteBridgeService.EXTRA_OPEN_WINDOW_ID)
+            viewModel.openWindowFromNotification(targetWindowId)
+        }
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
@@ -512,6 +528,7 @@ private fun AntigravityRemoteApp(
                             onScanResult = { viewModel.pairWithRawPayload(it) },
                             onCancelPairing = { viewModel.cancelPairing() },
                             onRequestNotificationPermission = requestNotifications,
+                            onSensitiveUiChanged = { viewModel.setPairingSensitiveUiActive(it) },
                             modifier = Modifier
                                 .statusBarsPadding()
                                 .navigationBarsPadding()
@@ -657,12 +674,19 @@ private fun AntigravityRemoteApp(
                                     onRemoveStagedAttachment = { viewModel.removeStagedAttachment(it) },
                                     onClearStagedAttachments = { viewModel.clearStagedAttachment() },
                                     onLoadChatPhotoBytes = { viewModel.loadChatPhotoBytes(it) },
+                                    onLoadArtifactImageBytes = { viewModel.loadArtifactImageBytes(it) },
                                     onOpenArtifactPreview = { id, title -> viewModel.openArtifactPreview(id, title) },
                                     onSelectModel = { viewModel.selectModel(it) },
                                     onSelectThoughtLevel = { viewModel.selectThoughtLevel(it) },
                                     onSelectPolicy = { viewModel.requestPolicyChange(it) },
                                     onRespondPermission = { id, opt -> viewModel.respondToPermission(id, opt) },
-                                    onCreateWindow = { viewModel.createNewWindow() },
+                                    onCreateWindow = {
+                                        if (uiState.effectiveProjects.isNotEmpty() || uiState.workspaceRoots.size > 1) {
+                                            showWorkspacePicker = true
+                                        } else {
+                                            viewModel.createNewWindow()
+                                        }
+                                    },
                                     modifier = Modifier.weight(1f)
                                 )
 
@@ -719,13 +743,14 @@ private fun AntigravityRemoteApp(
                         permissionRefreshTick = permissionRefreshTick,
                         onCloseDrawer = { coroutineScope.launch { drawerState.close() } },
                         onNewSessionClick = {
-                            if (uiState.workspaceRoots.size > 1) {
+                            if (uiState.effectiveProjects.isNotEmpty() || uiState.workspaceRoots.size > 1) {
                                 showWorkspacePicker = true
                             } else {
                                 coroutineScope.launch { drawerState.close() }
                                 viewModel.createNewWindow()
                             }
                         },
+                        onSelectProjectFilter = { viewModel.selectProjectFilter(it) },
                         onSelectWindow = { id ->
                             viewModel.selectWindow(id)
                             viewModel.selectTab(AppTab.CHAT)
@@ -734,6 +759,8 @@ private fun AntigravityRemoteApp(
                         onSelectTheme = { viewModel.setThemeMode(it) },
                         onSelectLanguage = { viewModel.setLanguagePreference(it) },
                         onToggleHoldQueuedMessages = { viewModel.setHoldQueuedMessagesEnabled(it) },
+                        onToggleAgentReplyNotifications = { viewModel.setAgentReplyNotificationsEnabled(it) },
+                        onToggleNotificationTextPreview = { viewModel.setNotificationTextPreviewEnabled(it) },
                         onToggleBiometricLock = { enabled ->
                             if (enabled && canUseBiometrics) {
                                 launchBiometricPrompt(
@@ -760,10 +787,17 @@ private fun AntigravityRemoteApp(
         mainContent()
     }
 
-    // Optional Workspace Picker Dialog (only when multiple workspace roots exist)
+    // Project & Workspace Picker Dialog (when Antigravity projects or multiple workspace roots exist)
     if (showWorkspacePicker && !uiState.isAppLocked) {
         WorkspacePickerDialog(
+            projects = uiState.effectiveProjects,
+            selectedProjectFilter = uiState.selectedProjectFilter,
             roots = uiState.workspaceRoots,
+            onSelectProject = { projKey ->
+                showWorkspacePicker = false
+                coroutineScope.launch { drawerState.close() }
+                viewModel.createNewWindow(projectKey = projKey)
+            },
             onSelectCwd = { cwd ->
                 showWorkspacePicker = false
                 coroutineScope.launch { drawerState.close() }
@@ -823,6 +857,7 @@ private fun AntigravityRemoteApp(
             appIsDarkTheme = isAppDarkTheme,
             onRetry = { id, title -> viewModel.openArtifactPreview(id, title) },
             onOpenNestedArtifact = { id, title -> viewModel.openArtifactPreview(id, title) },
+            onLoadArtifactImageBytes = { viewModel.loadArtifactImageBytes(it) },
             onDismiss = { viewModel.closeArtifactPreview() }
         )
     }
@@ -1124,10 +1159,13 @@ private fun EditorialSlideOutDrawerContent(
     permissionRefreshTick: Int,
     onCloseDrawer: () -> Unit,
     onNewSessionClick: () -> Unit,
+    onSelectProjectFilter: (String) -> Unit,
     onSelectWindow: (String) -> Unit,
     onSelectTheme: (String) -> Unit,
     onSelectLanguage: (LanguagePreference) -> Unit,
     onToggleHoldQueuedMessages: (Boolean) -> Unit,
+    onToggleAgentReplyNotifications: (Boolean) -> Unit,
+    onToggleNotificationTextPreview: (Boolean) -> Unit,
     onToggleBiometricLock: (Boolean) -> Unit,
     onCheckForUpdate: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
@@ -1358,7 +1396,37 @@ private fun EditorialSlideOutDrawerContent(
                         }
                     }
 
+                    val liveProjects = uiState.effectiveProjects
+                    if (liveProjects.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            DrawerProjectFilterPill(
+                                label = "${stringResource(R.string.drawer_filter_all)} · ${uiState.windows.size}",
+                                selected = uiState.selectedProjectFilter == PROJECT_FILTER_ALL,
+                                onClick = { onSelectProjectFilter(PROJECT_FILTER_ALL) }
+                            )
+                            liveProjects.forEach { proj ->
+                                DrawerProjectFilterPill(
+                                    label = "📁 ${proj.name} · ${proj.chatCount}",
+                                    selected = uiState.selectedProjectFilter == proj.projectKey,
+                                    onClick = { onSelectProjectFilter(proj.projectKey) }
+                                )
+                            }
+                            DrawerProjectFilterPill(
+                                label = "${stringResource(R.string.drawer_filter_general)} · ${uiState.generalChatCount}",
+                                selected = uiState.selectedProjectFilter == PROJECT_FILTER_GENERAL,
+                                onClick = { onSelectProjectFilter(PROJECT_FILTER_GENERAL) }
+                            )
+                        }
+                    }
+
                     // Full-height scrollable session cards
+                    val displayedWindows = uiState.filteredDrawerWindows
                     Column(
                         modifier = Modifier
                             .weight(1f)
@@ -1366,7 +1434,7 @@ private fun EditorialSlideOutDrawerContent(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (uiState.windows.isEmpty()) {
+                        if (displayedWindows.isEmpty()) {
                             Text(
                                 text = stringResource(R.string.drawer_empty_sessions),
                                 style = MaterialTheme.typography.bodySmall,
@@ -1376,7 +1444,7 @@ private fun EditorialSlideOutDrawerContent(
                         } else {
                             val workingWord = stringResource(R.string.session_working)
                             val defaultChatTitle = stringResource(R.string.default_chat_title)
-                            uiState.windows.forEach { win ->
+                            displayedWindows.forEach { win ->
                                 val selected = win.windowId == uiState.activeWindow?.windowId
                                 val pulse = uiState.sessionPulseFor(win.windowId, drawerNowMs)
                                 val winPermCount = uiState.pendingPermissions.count { it.windowId == win.windowId }
@@ -1503,20 +1571,48 @@ private fun EditorialSlideOutDrawerContent(
                                                 }
                                             }
 
-                                            Text(
-                                                text = row2Text,
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontSize = 11.sp,
-                                                    fontWeight = if (pulse.status == SessionPulseStatus.IDLE) {
-                                                        FontWeight.Normal
-                                                    } else {
-                                                        FontWeight.Medium
+                                            val showProjBadge = uiState.selectedProjectFilter == PROJECT_FILTER_ALL &&
+                                                !win.projectName.isNullOrBlank()
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                if (showProjBadge) {
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = editorial.surface2,
+                                                        border = BorderStroke(1.dp, editorial.border)
+                                                    ) {
+                                                        Text(
+                                                            text = "📁 ${win.projectName}",
+                                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Medium
+                                                            ),
+                                                            color = editorial.textMuted,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                        )
                                                     }
-                                                ),
-                                                color = row2Color,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
+                                                }
+                                                Text(
+                                                    text = row2Text,
+                                                    style = MaterialTheme.typography.labelSmall.copy(
+                                                        fontSize = 11.sp,
+                                                        fontWeight = if (pulse.status == SessionPulseStatus.IDLE) {
+                                                            FontWeight.Normal
+                                                        } else {
+                                                            FontWeight.Medium
+                                                        }
+                                                    ),
+                                                    color = row2Color,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
                                         }
 
                                         if (selected) {
@@ -1690,6 +1786,99 @@ private fun EditorialSlideOutDrawerContent(
                                 Switch(
                                     checked = uiState.holdQueuedMessagesEnabled,
                                     onCheckedChange = onToggleHoldQueuedMessages,
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = editorial.accentFg,
+                                        checkedTrackColor = editorial.accent
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    // Card 2b: Notifications (Уведомления — пуш с ответом агента как в мессенджере)
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = editorial.bg,
+                        border = BorderStroke(1.dp, editorial.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_section_notifications),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.4.sp
+                                ),
+                                color = editorial.textFaint
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.settings_notif_replies_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = editorial.text
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.settings_notif_replies_sub),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = editorial.textMuted
+                                    )
+                                }
+                                Switch(
+                                    checked = uiState.agentReplyNotificationsEnabled,
+                                    onCheckedChange = { enabled ->
+                                        if (enabled && needsNotifPerm) {
+                                            onRequestNotificationPermission()
+                                        }
+                                        onToggleAgentReplyNotifications(enabled)
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = editorial.accentFg,
+                                        checkedTrackColor = editorial.accent
+                                    )
+                                )
+                            }
+
+                            HorizontalDivider(color = editorial.border)
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = stringResource(R.string.settings_notif_preview_title),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = if (uiState.agentReplyNotificationsEnabled) {
+                                            editorial.text
+                                        } else {
+                                            editorial.textFaint
+                                        }
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.settings_notif_preview_sub),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (uiState.agentReplyNotificationsEnabled) {
+                                            editorial.textMuted
+                                        } else {
+                                            editorial.textFaint
+                                        }
+                                    )
+                                }
+                                Switch(
+                                    checked = uiState.notificationTextPreviewEnabled,
+                                    onCheckedChange = onToggleNotificationTextPreview,
+                                    enabled = uiState.agentReplyNotificationsEnabled,
                                     colors = SwitchDefaults.colors(
                                         checkedThumbColor = editorial.accentFg,
                                         checkedTrackColor = editorial.accent
@@ -1935,20 +2124,55 @@ private fun EditorialSlideOutDrawerContent(
 }
 
 @Composable
+private fun DrawerProjectFilterPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val editorial = LocalEditorialPalette.current
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(999.dp),
+        color = if (selected) editorial.accent else editorial.bg,
+        border = BorderStroke(1.dp, if (selected) editorial.accent else editorial.border)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 11.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+            ),
+            color = if (selected) editorial.accentFg else editorial.textMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
 private fun WorkspacePickerDialog(
+    projects: List<ProjectSummaryDto>,
+    selectedProjectFilter: String,
     roots: List<WorkspaceRootDto>,
+    onSelectProject: (String) -> Unit,
     onSelectCwd: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val editorial = LocalEditorialPalette.current
     val fallbackProject = stringResource(R.string.dialog_workspace_project_fallback)
+    val hasProjects = projects.isNotEmpty()
+    val generalHighlighted = !hasProjects || selectedProjectFilter == PROJECT_FILTER_GENERAL
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = editorial.surface,
         titleContentColor = editorial.text,
         title = {
             Text(
-                text = stringResource(R.string.dialog_workspace_title),
+                text = stringResource(
+                    if (hasProjects) R.string.dialog_session_title else R.string.dialog_workspace_title
+                ),
                 style = MaterialTheme.typography.titleMedium
             )
         },
@@ -1959,47 +2183,126 @@ private fun WorkspacePickerDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                if (hasProjects) {
+                    Text(
+                        text = stringResource(R.string.dialog_session_sub),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = editorial.textMuted,
+                        modifier = Modifier.padding(bottom = 2.dp)
+                    )
+                    projects.forEachIndexed { index, proj ->
+                        val highlighted = selectedProjectFilter == proj.projectKey ||
+                            (selectedProjectFilter == PROJECT_FILTER_ALL && index == 0)
+                        Surface(
+                            onClick = { onSelectProject(proj.projectKey) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (highlighted) editorial.accentSoft else editorial.bg,
+                            border = BorderStroke(
+                                1.dp,
+                                if (highlighted) editorial.accent else editorial.border
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = "📁 ${proj.name}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = editorial.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp)
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = editorial.surface2,
+                                        border = BorderStroke(1.dp, editorial.border)
+                                    ) {
+                                        Text(
+                                            text = stringResource(
+                                                R.string.dialog_session_project_badge,
+                                                proj.chatCount
+                                            ),
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                                            color = editorial.textMuted,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = stringResource(R.string.dialog_session_project_sub, proj.name),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = editorial.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Surface(
                     onClick = { onSelectCwd("") },
                     shape = RoundedCornerShape(12.dp),
-                    color = editorial.accentSoft,
-                    border = BorderStroke(1.dp, editorial.accent),
+                    color = if (generalHighlighted) editorial.accentSoft else editorial.bg,
+                    border = BorderStroke(1.dp, if (generalHighlighted) editorial.accent else editorial.border),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.padding(11.dp)) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
                         Text(
-                            text = stringResource(R.string.dialog_workspace_general),
+                            text = if (hasProjects) {
+                                "💬 ${stringResource(R.string.dialog_session_general_title)}"
+                            } else {
+                                stringResource(R.string.dialog_workspace_general)
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             color = editorial.text
                         )
                         Text(
-                            text = stringResource(R.string.dialog_workspace_general_sub),
+                            text = stringResource(
+                                if (hasProjects) R.string.dialog_session_general_sub else R.string.dialog_workspace_general_sub
+                            ),
                             style = MaterialTheme.typography.labelSmall,
                             color = editorial.textMuted
                         )
                     }
                 }
-                roots.forEach { root ->
-                    Surface(
-                        onClick = { onSelectCwd(root.path) },
-                        shape = RoundedCornerShape(12.dp),
-                        color = editorial.bg,
-                        border = BorderStroke(1.dp, editorial.border),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.padding(11.dp)) {
-                            Text(
-                                text = root.label.ifBlank { fallbackProject },
-                                style = MaterialTheme.typography.titleSmall,
-                                color = editorial.text
-                            )
-                            Text(
-                                text = root.path,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = editorial.textMuted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+
+                if (roots.size > 1) {
+                    roots.forEach { root ->
+                        Surface(
+                            onClick = { onSelectCwd(root.path) },
+                            shape = RoundedCornerShape(12.dp),
+                            color = editorial.bg,
+                            border = BorderStroke(1.dp, editorial.border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(11.dp)) {
+                                Text(
+                                    text = root.label.ifBlank { fallbackProject },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = editorial.text
+                                )
+                                Text(
+                                    text = root.path,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = editorial.textMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

@@ -487,7 +487,7 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         allowRemoteTurbo: boolean;
       };
       assert.equal(health.ok, true);
-      assert.equal(health.version, '1.0.3');
+      assert.equal(health.version, '1.0.4');
       assert.equal(health.allowRemoteAuto, false);
       assert.equal(health.allowRemoteTurbo, false);
 
@@ -1993,7 +1993,7 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         headers: { Host: lanHost, Authorization: lanHealthAuth.authorization },
       });
       assert.equal(lanHealthRes.status, 200);
-      assert.equal((JSON.parse(lanHealthRes.body) as { version: string }).version, '1.0.3');
+      assert.equal((JSON.parse(lanHealthRes.body) as { version: string }).version, '1.0.4');
 
       // OkHttp MultipartBody.FORM JPEG upload over secondary LAN HTTPS TLS with ARL2 + X-Content-SHA256
       const sampleJpeg = Buffer.from([

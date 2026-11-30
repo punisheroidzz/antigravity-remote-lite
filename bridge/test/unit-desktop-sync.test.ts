@@ -73,6 +73,7 @@ function seedActiveTestDevice(storage: BridgeStorage, deviceId: string): void {
 interface FakeLsState {
   csrfToken: string;
   globalPreset: string;
+  projects: Array<{ id: string; name: string; folderUris?: string[] }>;
   conversations: Array<Record<string, unknown>>;
   listConversationBodies: Array<Record<string, unknown>>;
   createConversationBodies: Array<Record<string, unknown>>;
@@ -105,6 +106,7 @@ async function startFakeDesktopLsServer(initialPreset = 'AGENT_PERMISSION_PRESET
   const state: FakeLsState = {
     csrfToken: `fake-csrf-${crypto.randomBytes(12).toString('hex')}`,
     globalPreset: initialPreset,
+    projects: [],
     conversations: [],
     listConversationBodies: [],
     createConversationBodies: [],
@@ -218,6 +220,32 @@ async function startFakeDesktopLsServer(initialPreset = 'AGENT_PERMISSION_PRESET
             },
           })
         );
+        return;
+      }
+
+      if (urlPath === '/exa.language_server_pb.LanguageServerService/ListProjects') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            projectIds: ['outside-of-project', ...state.projects.map((p) => p.id)],
+          })
+        );
+        return;
+      }
+
+      if (urlPath === '/exa.language_server_pb.LanguageServerService/ReadProjects') {
+        const reqIds = Array.isArray(bodyJson.ids) ? (bodyJson.ids as string[]) : [];
+        const matched = state.projects
+          .filter((p) => reqIds.includes(p.id))
+          .map((p) => ({
+            id: p.id,
+            name: p.name,
+            projectResources: p.folderUris
+              ? { resources: p.folderUris.map((folderUri) => ({ folderUri })) }
+              : {},
+          }));
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ projects: matched }));
         return;
       }
 
@@ -4371,6 +4399,132 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       }
     } finally {
       await mgrLs.shutdown();
+      storage.close();
+      await fakeLs.close();
+      cleanupTempDir(tmp);
+    }
+  });
+
+  it('v1.0.4 Antigravity Projects sync & creation: syncs ListProjects/ReadProjects chats alongside general column without leaking raw UUIDs, ignores CLI stubs, and creates sessions inside selected project', async () => {
+    const tmp = makeTempDir('arl-v104-proj-');
+    const dataDir = path.join(tmp, 'data');
+    const daemonDir = path.join(tmp, 'daemon');
+    const wsDir = path.join(tmp, 'workspace');
+    const projFolder = path.join(tmp, 'demo-project');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(projFolder, { recursive: true });
+    const settingsPath = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['.ssh', '.env', '.aws'] } }));
+
+    const fakeLs = await startFakeDesktopLsServer('AGENT_PERMISSION_PRESET_DEFAULT');
+    const fakePid = 63999;
+    const expectedBinDir = path.join(tmp, 'Antigravity', 'resources', 'bin');
+    writeHubJson(daemonDir, fakePid, fakeLs.port, fakeLs.state.csrfToken);
+
+    const demoProjPid = '77777777-8888-4999-aaaa-bbbbbbbbbbbb';
+    fakeLs.state.projects = [
+      {
+        id: demoProjPid,
+        name: 'demo-project',
+        folderUris: [pathToFileURL(projFolder).href],
+      },
+    ];
+
+    const now = Date.now();
+    fakeLs.state.conversations = [
+      {
+        id: 'c1000001-1111-2222-3333-444444444444',
+        metadata: { projectId: demoProjPid, createTime: new Date(now - 30_000).toISOString() },
+        annotations: {},
+        state: {
+          summary: 'Feature Architecture Review',
+          updateTime: new Date(now - 5_000).toISOString(),
+          runState: 'RUN_STATE_RUNNING',
+        },
+      },
+      {
+        id: 'c1000002-1111-2222-3333-444444444444',
+        metadata: { projectId: 'outside-of-project', createTime: new Date(now - 90_000).toISOString() },
+        annotations: {},
+        state: {
+          summary: 'General Quick Question',
+          updateTime: new Date(now - 80_000).toISOString(),
+          runState: 'RUN_STATE_IDLE',
+        },
+      },
+      {
+        id: 'c1000003-1111-2222-3333-444444444444',
+        metadata: { projectId: 'default-cli-project', createTime: new Date(now - 1_000).toISOString() },
+        annotations: {},
+        state: {
+          summary: 'Unregistered CLI Stub',
+          updateTime: new Date(now - 1_000).toISOString(),
+          runState: 'RUN_STATE_IDLE',
+        },
+      },
+    ];
+
+    const storage = new BridgeStorage(dataDir, { skipAcl: true });
+    const redactor = new Redactor();
+    const lsClient = new DesktopLsClient({
+      redactor,
+      daemonDir,
+      expectedLsBinDir: expectedBinDir,
+      processLookup: async () => new Map([[fakePid, path.join(expectedBinDir, 'language_server.exe')]]),
+    });
+    const cfg = makeTestBridgeConfig(dataDir, wsDir, settingsPath);
+    const mgr = new AcpManager(
+      cfg,
+      storage,
+      redactor,
+      new AttachmentStore(dataDir),
+      new SwarmWatcher(redactor, null),
+      { desktopLsClient: lsClient }
+    );
+
+    try {
+      await mgr.runStartupChecks({ skipSandboxProbe: true });
+
+      const projects = mgr.listProjects();
+      assert.equal(projects.length, 1);
+      assert.equal(projects[0].name, 'demo-project');
+      assert.equal(projects[0].chatCount, 1);
+      assert.match(projects[0].projectKey, /^proj_[0-9a-f]{12}$/);
+      assert.equal(projects[0].projectKey.includes('77777777'), false, 'Never expose raw project UUID');
+
+      const wins = mgr.listWindows();
+      assert.equal(wins.length, 2, 'Syncs demo-project + general, excludes unregistered CLI stub');
+      assert.equal(wins[0].title, 'Feature Architecture Review');
+      assert.equal(wins[0].projectKey, projects[0].projectKey);
+      assert.equal(wins[0].projectName, 'demo-project');
+      assert.equal(wins[1].title, 'General Quick Question');
+      assert.equal(wins[1].projectKey, null);
+      assert.equal(wins[1].projectName, null);
+
+      // Create new window directly inside `demo-project`
+      const resolvedProj = mgr.resolveDesktopProjectByKey(projects[0].projectKey);
+      assert.ok(resolvedProj);
+      const createdInProj = await mgr.createWindow(
+        resolvedProj!.safeLocalDir || wsDir,
+        'Новый чат',
+        resolvedProj!.name,
+        {
+          workspaceFree: false,
+          desktopProjectId: resolvedProj!.projectId,
+          projectKey: resolvedProj!.projectKey,
+          projectName: resolvedProj!.name,
+          projectFolderUris: resolvedProj!.folderUris,
+        }
+      );
+      assert.equal(createdInProj.projectKey, projects[0].projectKey);
+      assert.equal(createdInProj.projectName, 'demo-project');
+      assert.equal(fakeLs.state.createConversationBodies.length, 1);
+      assert.equal(fakeLs.state.createConversationBodies[0].projectId, demoProjPid);
+      assert.equal(fakeLs.state.createConversationBodies[0].title, undefined);
+      assert.equal(mgr.listProjects()[0].chatCount, 2);
+    } finally {
+      await mgr.shutdown();
       storage.close();
       await fakeLs.close();
       cleanupTempDir(tmp);

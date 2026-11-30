@@ -212,6 +212,8 @@ export class ArtifactPreviewStore {
   private readonly redactor: Redactor;
   private readonly hmacKey: Buffer;
   private readonly roots: ResolvedArtifactRoot[] = [];
+  private readonly seenRoots = new Set<string>();
+  private readonly userProfileNorm: string;
   private readonly forbiddenNormDirs: string[] = [];
   private readonly workspaceDenylist: Set<string>;
   private readonly brainDenylist: Set<string>;
@@ -232,6 +234,7 @@ export class ArtifactPreviewStore {
     }
 
     const userProfile = options.userProfile ?? process.env.USERPROFILE ?? os.homedir();
+    this.userProfileNorm = normalizeForContainment(path.resolve(userProfile));
 
     // Forbidden directories (never allow reading Bridge's own dataDir as an artifact)
     const rawForbidden = [options.config.dataDir, ...(options.forbiddenDirs ?? [])];
@@ -247,7 +250,6 @@ export class ArtifactPreviewStore {
       } catch {}
     }
 
-    const seenRoots = new Set<string>();
     const addRoot = (rawDir: string | undefined, kind: 'brain' | 'workspace') => {
       if (!rawDir || !rawDir.trim()) return;
       const expanded = expandLocalEnvVars(rawDir.trim());
@@ -257,8 +259,8 @@ export class ArtifactPreviewStore {
         if (lstat.isSymbolicLink() || !lstat.isDirectory()) return;
         const real = fs.realpathSync.native(checked);
         const normLower = normalizeForContainment(real);
-        if (seenRoots.has(`${kind}:${normLower}`)) return;
-        seenRoots.add(`${kind}:${normLower}`);
+        if (this.seenRoots.has(`${kind}:${normLower}`)) return;
+        this.seenRoots.add(`${kind}:${normLower}`);
         this.roots.push({ kind, realPath: real, normLower });
       } catch {
         // Skip non-existent or inaccessible root safely
@@ -280,6 +282,47 @@ export class ArtifactPreviewStore {
     }
     if (options.includeDocumentsRoot !== false) {
       addRoot(path.join(userProfile, 'Documents'), 'workspace');
+    }
+  }
+
+  /**
+   * Safely registers an explicit Desktop Antigravity Project directory as a read-only
+   * workspace root (rejecting drive roots, `%USERPROFILE%` root itself, Windows system dirs,
+   * symlinks, and forbidden directories).
+   */
+  addDynamicWorkspaceRoot(rawDir: string): boolean {
+    if (!rawDir || !rawDir.trim()) return false;
+    const expanded = expandLocalEnvVars(rawDir.trim());
+    try {
+      const checked = assertSafeWindowsPathSyntax(expanded);
+      const lstat = fs.lstatSync(checked);
+      if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+      const real = fs.realpathSync.native(checked);
+      const normLower = normalizeForContainment(real);
+      if (!normLower || /^[a-z]:$/i.test(normLower) || normLower === '/') return false;
+      if (normLower === this.userProfileNorm) return false;
+      if (
+        /^[a-z]:\/(?:windows|program files|program files \(x86\)|programdata)(?:\/|$)/i.test(
+          normLower
+        )
+      ) {
+        return false;
+      }
+      for (const forbidden of this.forbiddenNormDirs) {
+        if (normLower === forbidden || normLower.startsWith(`${forbidden}/`)) return false;
+      }
+      const relFromHome = normLower.startsWith(`${this.userProfileNorm}/`)
+        ? normLower.slice(this.userProfileNorm.length + 1)
+        : '';
+      if (relFromHome && hasSensitivePathSegment(relFromHome, this.workspaceDenylist)) {
+        return false;
+      }
+      if (this.seenRoots.has(`workspace:${normLower}`)) return true;
+      this.seenRoots.add(`workspace:${normLower}`);
+      this.roots.push({ kind: 'workspace', realPath: real, normLower });
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -491,6 +534,8 @@ export class ArtifactPreviewStore {
     let nonCodeBuf: string[] = [];
     let activeFenceChar = '';
     let activeFenceLen = 0;
+    let carouselFenceChar = '';
+    let carouselFenceLen = 0;
     const budget = { remaining: MAX_ARTIFACTS_PER_MESSAGE };
 
     const flushNonCode = () => {
@@ -509,6 +554,25 @@ export class ArtifactPreviewStore {
         let count = 0;
         while (count < trimmed.length && trimmed[count] === firstCh) count++;
         if (count >= 3) {
+          const fenceInfo = trimmed.slice(count).trim().toLowerCase();
+          if (activeFenceLen === 0 && carouselFenceLen === 0 && fenceInfo === 'carousel') {
+            carouselFenceChar = firstCh;
+            carouselFenceLen = count;
+            nonCodeBuf.push(line);
+            continue;
+          }
+          if (
+            activeFenceLen === 0 &&
+            carouselFenceLen > 0 &&
+            firstCh === carouselFenceChar &&
+            count >= carouselFenceLen &&
+            fenceInfo === ''
+          ) {
+            carouselFenceChar = '';
+            carouselFenceLen = 0;
+            nonCodeBuf.push(line);
+            continue;
+          }
           if (activeFenceLen === 0) {
             flushNonCode();
             activeFenceChar = firstCh;
@@ -518,7 +582,7 @@ export class ArtifactPreviewStore {
           } else if (
             firstCh === activeFenceChar &&
             count >= activeFenceLen &&
-            trimmed.slice(count).trim() === ''
+            fenceInfo === ''
           ) {
             activeFenceChar = '';
             activeFenceLen = 0;
@@ -652,7 +716,11 @@ export class ArtifactPreviewStore {
     return out.join('');
   }
 
-  private rewriteFileMarkdownLinksLinear(src: string, budget: { remaining: number }): string {
+  private rewriteFileMarkdownLinksLinear(
+    src: string,
+    budget: { remaining: number },
+    preserveImageSyntax = false
+  ): string {
     const lower = src.toLowerCase();
     const anchorStr = '](file://';
     if (!lower.includes(anchorStr)) return src;
@@ -722,11 +790,166 @@ export class ArtifactPreviewStore {
             ? `🖼 ${registered.fileName}`
             : registered.fileName;
         const safeLabel = sanitizeMarkdownLabel(rawLabel, labelFallback, this.redactor);
-        out.push(`[${safeLabel}](arl-artifact://${registered.artifactId})`);
+        const prefix =
+          preserveImageSyntax && isImageSyntax && registered.kind === 'image' ? '!' : '';
+        out.push(`${prefix}[${safeLabel}](arl-artifact://${registered.artifactId})`);
         emittedUpTo = closeParen + 1;
       }
 
       searchPos = closeParen + 1;
+    }
+
+    if (emittedUpTo === 0) return src;
+    if (emittedUpTo < n) out.push(src.slice(emittedUpTo));
+    return out.join('');
+  }
+
+  /**
+   * Rewrites embedded images (`![alt](C:/...)`, `![alt](file:///...)`, `![alt](./img.png)`) and
+   * nested `file://` links inside a `.md` artifact into `arl-artifact://<32-hex>` BEFORE `Redactor`
+   * runs so inline images render directly inside the mobile Markdown preview modal (`v1.0.4`).
+   */
+  rewriteMarkdownDocumentBeforeRedaction(rawMarkdown: string, documentDirPath: string): string {
+    if (!rawMarkdown) return rawMarkdown;
+    const lines = rawMarkdown.split('\n');
+    const out: string[] = [];
+    let nonCodeBuf: string[] = [];
+    let activeFenceChar = '';
+    let activeFenceLen = 0;
+    let carouselFenceChar = '';
+    let carouselFenceLen = 0;
+    const budget = { remaining: MAX_ARTIFACTS_PER_MESSAGE };
+
+    const flushNonCode = () => {
+      if (nonCodeBuf.length === 0) return;
+      const chunk = nonCodeBuf.join('\n');
+      nonCodeBuf = [];
+      const afterEmbeds = this.rewriteAgentEmbedsLinear(chunk, budget);
+      const afterFileLinks = this.rewriteFileMarkdownLinksLinear(afterEmbeds, budget, true);
+      const afterImages = this.rewriteMarkdownImagePathsLinear(
+        afterFileLinks,
+        documentDirPath,
+        budget
+      );
+      out.push(afterImages);
+    };
+
+    for (const line of lines) {
+      const trimmed = line.trimStart();
+      const firstCh = trimmed[0];
+      if (firstCh === '`' || firstCh === '~') {
+        let count = 0;
+        while (count < trimmed.length && trimmed[count] === firstCh) count++;
+        if (count >= 3) {
+          const fenceInfo = trimmed.slice(count).trim().toLowerCase();
+          if (activeFenceLen === 0 && carouselFenceLen === 0 && fenceInfo === 'carousel') {
+            carouselFenceChar = firstCh;
+            carouselFenceLen = count;
+            nonCodeBuf.push(line);
+            continue;
+          }
+          if (
+            activeFenceLen === 0 &&
+            carouselFenceLen > 0 &&
+            firstCh === carouselFenceChar &&
+            count >= carouselFenceLen &&
+            fenceInfo === ''
+          ) {
+            carouselFenceChar = '';
+            carouselFenceLen = 0;
+            nonCodeBuf.push(line);
+            continue;
+          }
+          if (activeFenceLen === 0) {
+            flushNonCode();
+            activeFenceChar = firstCh;
+            activeFenceLen = count;
+            out.push(line);
+            continue;
+          } else if (
+            firstCh === activeFenceChar &&
+            count >= activeFenceLen &&
+            fenceInfo === ''
+          ) {
+            activeFenceChar = '';
+            activeFenceLen = 0;
+            out.push(line);
+            continue;
+          }
+        }
+      }
+      if (activeFenceLen > 0) {
+        out.push(line);
+      } else {
+        nonCodeBuf.push(line);
+      }
+    }
+    flushNonCode();
+    return out.join('\n');
+  }
+
+  private rewriteMarkdownImagePathsLinear(
+    src: string,
+    documentDirPath: string,
+    budget: { remaining: number }
+  ): string {
+    if (!src.includes('![') || budget.remaining <= 0) return src;
+    const n = src.length;
+    const out: string[] = [];
+    let emittedUpTo = 0;
+    let searchPos = 0;
+
+    while (searchPos < n && budget.remaining > 0) {
+      const bang = src.indexOf('![', searchPos);
+      if (bang < 0) break;
+      const closeBracket = src.indexOf('](', bang + 2);
+      if (closeBracket < 0) break;
+      // Reject multiline alt text
+      const altSlice = src.slice(bang + 2, closeBracket);
+      if (altSlice.includes('\n') || altSlice.includes('\r') || altSlice.includes('[')) {
+        searchPos = bang + 2;
+        continue;
+      }
+
+      const urlStart = closeParenScanStart(closeBracket + 2);
+      let urlEnd = urlStart;
+      while (
+        urlEnd < n &&
+        src[urlEnd] !== ')' &&
+        src[urlEnd] !== '\n' &&
+        src[urlEnd] !== '\r'
+      ) {
+        urlEnd++;
+      }
+      if (urlEnd >= n || src[urlEnd] !== ')') {
+        searchPos = closeBracket + 2;
+        continue;
+      }
+
+      const rawTarget = src.slice(urlStart, urlEnd).trim();
+      if (rawTarget.toLowerCase().startsWith('arl-artifact://')) {
+        searchPos = urlEnd + 1;
+        continue;
+      }
+
+      const candidatePath = resolveMarkdownImageCandidatePath(rawTarget, documentDirPath);
+      if (candidatePath) {
+        const registered = this.registerFilePath(candidatePath, altSlice || undefined);
+        if (registered && registered.kind === 'image') {
+          budget.remaining -= 1;
+          if (bang > emittedUpTo) {
+            out.push(src.slice(emittedUpTo, bang));
+          }
+          const safeLabel = sanitizeMarkdownLabel(
+            altSlice,
+            `🖼 ${registered.fileName}`,
+            this.redactor
+          );
+          out.push(`![${safeLabel}](arl-artifact://${registered.artifactId})`);
+          emittedUpTo = urlEnd + 1;
+        }
+      }
+      searchPos = urlEnd + 1;
     }
 
     if (emittedUpTo === 0) return src;
@@ -799,7 +1022,11 @@ export class ArtifactPreviewStore {
     }
 
     const rawUtf8 = bytes.toString('utf8');
-    const redactedText = this.redactor.redactString(rawUtf8);
+    const preRewritten =
+      meta.kind === 'markdown'
+        ? this.rewriteMarkdownDocumentBeforeRedaction(rawUtf8, path.dirname(meta.realPath))
+        : rawUtf8;
+    const redactedText = this.redactor.redactString(preRewritten);
     const title = extractTitleFromText(meta.kind, redactedText, meta.fileName);
 
     return {
@@ -812,6 +1039,60 @@ export class ArtifactPreviewStore {
       textContent: redactedText,
       base64Data: null,
     };
+  }
+}
+
+function closeParenScanStart(idx: number): number {
+  return idx;
+}
+
+function resolveMarkdownImageCandidatePath(rawTarget: string, documentDirPath: string): string | null {
+  if (!rawTarget || rawTarget.length > 2_048) return null;
+  let cleaned = stripUnsafeDisplayChars(rawTarget).trim();
+  // Strip optional surrounding <...> in Markdown image targets
+  if (cleaned.startsWith('<') && cleaned.endsWith('>')) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  if (!cleaned) return null;
+  if (cleaned.toLowerCase().startsWith('file://')) {
+    return parseFileUriToLocalPath(cleaned);
+  }
+  // Reject non-file URI schemes (http:, https:, data:, javascript:, arl-artifact:, etc.)
+  // while permitting single-letter Windows drive paths like `C:/...` or `C:\...`
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]+:/.test(cleaned)) {
+    return null;
+  }
+  // Reject UNC / network share paths (`\\server\...` or `//server/...`)
+  if (/^[/\\]{2}/.test(cleaned)) {
+    return null;
+  }
+  const hashIdx = cleaned.indexOf('#');
+  if (hashIdx >= 0) cleaned = cleaned.slice(0, hashIdx);
+  const queryIdx = cleaned.indexOf('?');
+  if (queryIdx >= 0) cleaned = cleaned.slice(0, queryIdx);
+  cleaned = cleaned.trim();
+  if (!cleaned) return null;
+
+  try {
+    if (cleaned.includes('%')) {
+      cleaned = decodeURIComponent(cleaned);
+    }
+  } catch {
+    // Keep literal path if percent is part of filename
+  }
+  if (!cleaned || cleaned.includes('\u0000')) return null;
+
+  if (process.platform === 'win32' && /^\/[A-Za-z]:[\\/]/.test(cleaned)) {
+    cleaned = cleaned.slice(1);
+  }
+
+  const resolved = path.isAbsolute(cleaned)
+    ? cleaned
+    : path.resolve(documentDirPath, cleaned);
+  try {
+    return assertSafeWindowsPathSyntax(resolved);
+  } catch {
+    return null;
   }
 }
 

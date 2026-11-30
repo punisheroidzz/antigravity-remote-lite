@@ -261,4 +261,22 @@
     <string name="settings_section_chat">Chat &amp; sending</string>
     <string name="settings_hold_queued_title">Hold messages in box (Antigravity style)</string>
     <string name="settings_hold_queued_sub">When agent is busy, keep message above input with Send Now or auto-send after reply</string>
+    <string name="drawer_filter_all">All</string>
+    <string name="drawer_filter_general">General</string>
+    <string name="dialog_session_title">New session</string>
+    <string name="dialog_session_sub">Select an Antigravity project on your PC or start a general chat:</string>
+    <string name="dialog_session_project_badge">Project · %1$d</string>
+    <string name="dialog_session_project_sub">Create session directly inside %1$s</string>
+    <string name="dialog_session_general_title">General chat (outside project)</string>
+    <string name="dialog_session_general_sub">Standard chat in Antigravity general column</string>
+    <string name="notif_channel_replies">Agent replies</string>
+    <string name="notif_reply_hidden_preview">Agent finished replying — tap to read</string>
+    <string name="settings_section_notifications">Notifications</string>
+    <string name="settings_notif_replies_title">Agent replies in shade</string>
+    <string name="settings_notif_replies_sub">Notify with chat title and reply snippet when agent finishes</string>
+    <string name="settings_notif_preview_title">Show text preview</string>
+    <string name="settings_notif_preview_sub">Show the first lines of the reply (secrets are scrubbed by Bridge)</string>
+    <string name="chat_lightbox_counter">%1$d of %2$d</string>
+    <string name="chat_cd_prev_photo">Previous photo</string>
+    <string name="chat_cd_next_photo">Next photo</string>
 </resources>

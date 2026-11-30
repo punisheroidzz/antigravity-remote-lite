@@ -36,6 +36,8 @@ class SecureVault(private val context: Context) {
     private val languageKey = stringPreferencesKey("ui_language_v1")
     private val biometricLockKey = booleanPreferencesKey("biometric_lock_enabled_v1")
     private val holdQueuedMessagesKey = booleanPreferencesKey("hold_queued_messages_v1")
+    private val agentReplyNotifsKey = booleanPreferencesKey("agent_reply_notifs_v1")
+    private val notifTextPreviewKey = booleanPreferencesKey("notif_text_preview_v1")
     private val aead: Aead by lazy { initAead() }
 
     private fun initAead(): Aead {
@@ -168,6 +170,26 @@ class SecureVault(private val context: Context) {
     suspend fun saveHoldQueuedMessagesEnabled(enabled: Boolean) {
         appContext.vaultDataStore.edit { prefs ->
             prefs[holdQueuedMessagesKey] = enabled
+        }
+    }
+
+    val agentReplyNotificationsFlow: Flow<Boolean> = appContext.vaultDataStore.data.map { prefs ->
+        prefs[agentReplyNotifsKey] ?: true
+    }
+
+    suspend fun saveAgentReplyNotificationsEnabled(enabled: Boolean) {
+        appContext.vaultDataStore.edit { prefs ->
+            prefs[agentReplyNotifsKey] = enabled
+        }
+    }
+
+    val notificationTextPreviewFlow: Flow<Boolean> = appContext.vaultDataStore.data.map { prefs ->
+        prefs[notifTextPreviewKey] ?: true
+    }
+
+    suspend fun saveNotificationTextPreviewEnabled(enabled: Boolean) {
+        appContext.vaultDataStore.edit { prefs ->
+            prefs[notifTextPreviewKey] = enabled
         }
     }
 

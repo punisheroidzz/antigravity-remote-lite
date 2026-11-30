@@ -62,6 +62,12 @@ export interface DesktopAvailableModelEntry {
   supportsThinking: boolean;
 }
 
+export interface DesktopProjectEntry {
+  projectId: string;
+  name: string;
+  folderUris: string[];
+}
+
 export interface DesktopConversationSummary {
   cascadeId: string;
   title: string;
@@ -1408,6 +1414,85 @@ export class DesktopLsClient {
   }
 
   /**
+   * Lists user-created Antigravity Projects (`ListProjects` + `ReadProjects`),
+   * excluding the built-in `outside-of-project` sentinel.
+   */
+  async listProjects(): Promise<DesktopProjectEntry[]> {
+    const ep = this.endpoint;
+    if (!ep) return [];
+    try {
+      const listRes = await this.callUnaryOnEndpoint(
+        ep,
+        '/exa.language_server_pb.LanguageServerService/ListProjects',
+        {},
+        'x-codeium-csrf-token',
+        8_000
+      );
+      if (listRes.status !== 200 || !listRes.json) return [];
+      const rawIds = Array.isArray(listRes.json.projectIds) ? listRes.json.projectIds : [];
+      const cleanIds = rawIds
+        .filter((x): x is string => typeof x === 'string')
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0 && s !== 'outside-of-project')
+        .slice(0, 50);
+      if (cleanIds.length === 0) return [];
+
+      const readRes = await this.callUnaryOnEndpoint(
+        ep,
+        '/exa.language_server_pb.LanguageServerService/ReadProjects',
+        { ids: cleanIds },
+        'x-codeium-csrf-token',
+        8_000
+      );
+      if (readRes.status !== 200 || !readRes.json) return [];
+      const rawProjects = Array.isArray(readRes.json.projects)
+        ? (readRes.json.projects as Array<Record<string, unknown>>)
+        : [];
+      const out: DesktopProjectEntry[] = [];
+      const seen = new Set<string>();
+      for (const p of rawProjects) {
+        if (!p || typeof p !== 'object') continue;
+        const pid = typeof p.id === 'string' ? p.id.trim() : '';
+        if (!pid || pid === 'outside-of-project' || seen.has(pid)) continue;
+        const rawName = typeof p.name === 'string' ? p.name.trim() : '';
+        const folderUris: string[] = [];
+        const projRes = p.projectResources as Record<string, unknown> | undefined;
+        const resources = Array.isArray(projRes?.resources)
+          ? (projRes!.resources as Array<Record<string, unknown>>)
+          : [];
+        for (const r of resources) {
+          if (typeof r?.folderUri === 'string' && r.folderUri.trim()) {
+            folderUris.push(r.folderUri.trim());
+          }
+        }
+        let fallbackFolderName = 'Project';
+        if (folderUris[0]) {
+          try {
+            const parsedPath = decodeURIComponent(folderUris[0].replace(/^file:\/\/\/?/i, ''));
+            const base = path.basename(parsedPath.replace(/[\\/]+$/, ''));
+            if (base) fallbackFolderName = base;
+          } catch {}
+        }
+        const safeName =
+          this.redactor
+            .redactString(rawName || fallbackFolderName)
+            .replace(/\s+/g, ' ')
+            .trim()
+            .slice(0, 64) || 'Project';
+        seen.add(pid);
+        out.push({
+          projectId: pid,
+          name: safeName,
+          folderUris,
+        });
+      }
+      return out;
+    } catch {
+      return [];
+    }
+  }
+
+  /**
    * Creates an EMPTY general-column conversation (`projectId: "outside-of-project"`) via
    * `/product.v1.ConversationService/CreateConversation` so chats appear 1:1 in Desktop
    * Antigravity's general sidebar column without creating folder sections.
@@ -1418,13 +1503,32 @@ export class DesktopLsClient {
     model?: string;
     title?: string;
   }): Promise<{ conversationId: string; projectId: string }> {
+    return this.createConversationInProject({
+      projectId: 'outside-of-project',
+      model: options?.model,
+      title: options?.title,
+      fallbackWorkspaceUris: [],
+    });
+  }
+
+  /**
+   * Creates an EMPTY conversation inside a specific `projectId` (`"outside-of-project"` or an
+   * Antigravity Project ID from `ListProjects`) via `/product.v1.ConversationService/CreateConversation`.
+   */
+  async createConversationInProject(options: {
+    projectId: string;
+    model?: string;
+    title?: string;
+    fallbackWorkspaceUris?: string[];
+  }): Promise<{ conversationId: string; projectId: string }> {
     const ep = this.requireEndpoint();
+    const targetProjectId = options.projectId.trim() || 'outside-of-project';
     const rawTitle = typeof options?.title === 'string' ? options.title.trim() : '';
     const isDefaultTitle = isDefaultConversationTitle(rawTitle);
 
     const buildPayload = (includeModel: boolean): Record<string, unknown> => {
       const body: Record<string, unknown> = {
-        projectId: 'outside-of-project',
+        projectId: targetProjectId,
       };
       if (!isDefaultTitle) {
         body.title = rawTitle.slice(0, 64);
@@ -1461,22 +1565,22 @@ export class DesktopLsClient {
           const pid =
             typeof meta.projectId === 'string' && meta.projectId.trim()
               ? meta.projectId.trim()
-              : 'outside-of-project';
+              : targetProjectId;
           return { conversationId: cid, projectId: pid };
         }
       }
     } catch {
-      // Fall through cleanly to workspace-free StartCascade fallback
+      // Fall through cleanly to StartCascade fallback
     }
 
     const requestedModelEnum = options?.model
       ? this.resolveModelEnum(options.model, 'high')
       : undefined;
     const cascadeId = await this.startCascade({
-      workspaceUris: [],
+      workspaceUris: options.fallbackWorkspaceUris ?? [],
       requestedModelEnum,
     });
-    return { conversationId: cascadeId, projectId: 'outside-of-project' };
+    return { conversationId: cascadeId, projectId: targetProjectId };
   }
 
   /**

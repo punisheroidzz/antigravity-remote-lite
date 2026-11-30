@@ -24,10 +24,18 @@ export interface SlashCommandDto {
   source?: 'builtin' | 'skill';
 }
 
+export interface ProjectSummaryDto {
+  projectKey: string;
+  name: string;
+  chatCount: number;
+}
+
 export interface WindowSummaryDto {
   windowId: string;
   title: string;
   cwdDisplay: string;
+  projectKey?: string | null;
+  projectName?: string | null;
   model: string;
   availableModels: NamedOptionDto[];
   thoughtLevel: string;
@@ -148,6 +156,7 @@ export interface BridgeCapabilitiesDto {
 export interface HelloPayloadDto {
   headSeq: number;
   windows: WindowSummaryDto[];
+  projects?: ProjectSummaryDto[];
   pendingPermissions: PermissionRequestDto[];
   activeSwarm?: SwarmStateWireDto | null;
   swarmsByWindow?: Record<string, SwarmStateWireDto>;

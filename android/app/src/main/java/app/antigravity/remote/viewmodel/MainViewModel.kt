@@ -36,6 +36,7 @@ import app.antigravity.remote.data.PairingPayloadParser
 import app.antigravity.remote.data.PermRequestPayloadDto
 import app.antigravity.remote.data.PermResolvedPayloadDto
 import app.antigravity.remote.data.PermissionRequestDto
+import app.antigravity.remote.data.ProjectSummaryDto
 import app.antigravity.remote.data.QrPairingPayload
 import app.antigravity.remote.data.SessionPulseInfo
 import app.antigravity.remote.data.SessionTimeFormatter
@@ -71,6 +72,7 @@ import app.antigravity.remote.swarm.HiveViewMode
 import app.antigravity.remote.swarm.PollenPacketEvent
 import app.antigravity.remote.swarm.SwarmHiveUiState
 import app.antigravity.remote.swarm.SwarmStateMapper
+import app.antigravity.remote.ui.decodeBoundedArtifactImageBase64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -98,6 +100,78 @@ enum class AppTab { CHAT, SWARM }
 enum class DiscoveryProbeState { IDLE, SEARCHING, READY, OFFLINE }
 
 internal const val MAX_STAGED_ATTACHMENTS = 8
+const val PROJECT_FILTER_ALL = "__all__"
+const val PROJECT_FILTER_GENERAL = "__general__"
+
+internal fun filterWindowsByProject(
+    windows: List<WindowSummaryDto>,
+    filterKey: String
+): List<WindowSummaryDto> = when {
+    filterKey.isBlank() || filterKey == PROJECT_FILTER_ALL -> windows
+    filterKey == PROJECT_FILTER_GENERAL -> windows.filter { it.projectKey.isNullOrBlank() }
+    else -> windows.filter { it.projectKey == filterKey }
+}
+
+internal fun deriveProjectsWithLiveCounts(
+    serverProjects: List<ProjectSummaryDto>,
+    windows: List<WindowSummaryDto>
+): List<ProjectSummaryDto> {
+    val countMap = LinkedHashMap<String, Int>()
+    val fallbackNameMap = LinkedHashMap<String, String>()
+    for (w in windows) {
+        val pk = w.projectKey?.trim().orEmpty()
+        if (pk.isNotEmpty()) {
+            countMap[pk] = (countMap[pk] ?: 0) + 1
+            if (!w.projectName.isNullOrBlank() && !fallbackNameMap.containsKey(pk)) {
+                fallbackNameMap[pk] = w.projectName.trim()
+            }
+        }
+    }
+    val out = ArrayList<ProjectSummaryDto>()
+    val seen = HashSet<String>()
+    for (p in serverProjects) {
+        val pk = p.projectKey.trim()
+        if (pk.isEmpty() || !seen.add(pk)) continue
+        out += p.copy(chatCount = countMap[pk] ?: p.chatCount.coerceAtLeast(0))
+    }
+    for ((pk, cnt) in countMap) {
+        if (seen.add(pk)) {
+            out += ProjectSummaryDto(
+                projectKey = pk,
+                name = fallbackNameMap[pk] ?: "Project",
+                chatCount = cnt
+            )
+        }
+    }
+    return out
+}
+
+internal fun extractCleanNotificationPreview(
+    rawMarkdown: String,
+    maxChars: Int = 360
+): String {
+    if (rawMarkdown.isBlank()) return ""
+    val withoutFences = rawMarkdown.replace(Regex("```[\\s\\S]*?```"), " ")
+    val withoutImages = withoutFences.replace(Regex("!\\[([^\\]]*)]\\([^)]*\\)"), "$1")
+    val withoutLinks = withoutImages.replace(Regex("\\[([^\\]]+)]\\([^)]*\\)"), "$1")
+    val cleaned = withoutLinks
+        .lineSequence()
+        .map { line ->
+            line.trim()
+                .replace(Regex("^#{1,6}\\s+"), "")
+                .replace(Regex("^>+\\s*"), "")
+                .replace(Regex("^[•\\-*+]\\s+"), "")
+        }
+        .filter { it.isNotEmpty() }
+        .joinToString(" ")
+        .replace(Regex("[*_`~]+"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+    if (cleaned.length <= maxChars) return cleaned
+    val cut = cleaned.take(maxChars)
+    val lastSpace = cut.lastIndexOf(' ')
+    return "${(if (lastSpace > maxChars / 2) cut.substring(0, lastSpace) else cut).trimEnd()}…"
+}
 
 internal fun appendStagedAttachments(
     current: List<CompressedImage>,
@@ -508,6 +582,8 @@ data class MainUiState(
     val languagePreference: LanguagePreference = LanguagePreference.defaultFromLocale(),
     val capabilities: CapabilitiesDto = CapabilitiesDto(),
     val workspaceRoots: List<WorkspaceRootDto> = emptyList(),
+    val projects: List<ProjectSummaryDto> = emptyList(),
+    val selectedProjectFilter: String = PROJECT_FILTER_ALL,
     val windows: List<WindowSummaryDto> = emptyList(),
     val activeWindowId: String? = null,
     val messagesByWindow: Map<String, List<ChatMessageDto>> = emptyMap(),
@@ -529,6 +605,9 @@ data class MainUiState(
     val deviceLimitPrompt: DeviceLimitPromptUi? = null,
     val biometricLockEnabled: Boolean = false,
     val holdQueuedMessagesEnabled: Boolean = true,
+    val agentReplyNotificationsEnabled: Boolean = true,
+    val notificationTextPreviewEnabled: Boolean = true,
+    val pairingSensitiveUiActive: Boolean = false,
     val heldQueuedByWindow: Map<String, List<HeldQueuedPromptUi>> = emptyMap(),
     val isAppLocked: Boolean = false,
     val isCheckingUpdate: Boolean = false,
@@ -559,6 +638,15 @@ data class MainUiState(
 
     val activeHeldQueuedPrompts: List<HeldQueuedPromptUi>
         get() = activeWindow?.let { heldQueuedByWindow[it.windowId] } ?: emptyList()
+
+    val effectiveProjects: List<ProjectSummaryDto>
+        get() = deriveProjectsWithLiveCounts(projects, windows)
+
+    val filteredDrawerWindows: List<WindowSummaryDto>
+        get() = filterWindowsByProject(windows, selectedProjectFilter)
+
+    val generalChatCount: Int
+        get() = windows.count { it.projectKey.isNullOrBlank() }
 
     val stagedAttachment: CompressedImage?
         get() = stagedAttachments.firstOrNull()
@@ -601,10 +689,9 @@ data class MainUiState(
         }
 
     val requiresFlagSecure: Boolean
-        get() = !isPaired ||
-            isAppLocked ||
+        get() = isAppLocked ||
             showConnectionSheet ||
-            pendingPermissions.isNotEmpty()
+            (!isPaired && pairingSensitiveUiActive)
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -669,6 +756,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var networkReconnectJob: Job? = null
     private var lastObservedVpnActive: Boolean? = null
     private var alertCounter: Int = 1
+    private val lastNotifiedReplyMsgByWindow = LinkedHashMap<String, String>()
+    @Volatile
+    private var pendingNotificationWindowId: String? = null
     private val activeCompressionOps = AtomicInteger(0)
     private val localOptimisticSeq = AtomicLong(0L)
 
@@ -809,6 +899,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         observeLanguagePreference()
         observeBiometricLock()
         observeHoldQueuedMessages()
+        observeReplyNotificationPrefs()
         observeConnectionState()
         observeIncomingFrames()
         observeDiscoveredConfigUpdates()
@@ -844,6 +935,57 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             vault.saveHoldQueuedMessagesEnabled(enabled)
         }
         _uiState.update { it.copy(holdQueuedMessagesEnabled = enabled) }
+    }
+
+    private fun observeReplyNotificationPrefs() {
+        viewModelScope.launch {
+            vault.agentReplyNotificationsFlow.collect { enabled ->
+                _uiState.update { it.copy(agentReplyNotificationsEnabled = enabled) }
+            }
+        }
+        viewModelScope.launch {
+            vault.notificationTextPreviewFlow.collect { enabled ->
+                _uiState.update { it.copy(notificationTextPreviewEnabled = enabled) }
+            }
+        }
+    }
+
+    fun setAgentReplyNotificationsEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            vault.saveAgentReplyNotificationsEnabled(enabled)
+        }
+        _uiState.update { it.copy(agentReplyNotificationsEnabled = enabled) }
+    }
+
+    fun setNotificationTextPreviewEnabled(enabled: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            vault.saveNotificationTextPreviewEnabled(enabled)
+        }
+        _uiState.update { it.copy(notificationTextPreviewEnabled = enabled) }
+    }
+
+    fun setPairingSensitiveUiActive(active: Boolean) {
+        _uiState.update {
+            if (it.pairingSensitiveUiActive == active) it else it.copy(pairingSensitiveUiActive = active)
+        }
+    }
+
+    fun selectProjectFilter(filterKey: String) {
+        val clean = filterKey.trim().ifEmpty { PROJECT_FILTER_ALL }
+        _uiState.update { it.copy(selectedProjectFilter = clean) }
+    }
+
+    fun openWindowFromNotification(windowId: String) {
+        val cleanId = windowId.trim()
+        if (cleanId.isEmpty()) return
+        RemoteBridgeService.cancelWindowReplyNotification(appContext, cleanId)
+        val cur = _uiState.value
+        if (cur.windows.any { it.windowId == cleanId }) {
+            selectWindow(cleanId)
+            selectTab(AppTab.CHAT)
+        } else {
+            pendingNotificationWindowId = cleanId
+        }
     }
 
     private fun observeDiscoveredConfigUpdates() {
@@ -933,6 +1075,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             _uiState.update { state ->
                 val sortedCachedWindows = sortWindowsByUpdatedDesc(cached?.windows.orEmpty())
+                val cachedProjects = cached?.projects?.map { sanitizeProject(it) }.orEmpty()
+                // Seed notification dedupe map from cached latest agent messages so cold start never re-notifies old turns
+                cached?.messagesByWindow?.forEach { (wId, msgs) ->
+                    msgs.lastOrNull { it.role == "agent" && !it.isStreaming && it.text.isNotBlank() }?.let { lastAg ->
+                        lastNotifiedReplyMsgByWindow[wId] = lastAg.messageId
+                    }
+                }
                 val cachedWinIds = sortedCachedWindows.mapTo(HashSet()) { it.windowId }
                 val mappedSwarms = LinkedHashMap<String, SwarmHiveUiState>()
                 latestWireSwarmsByWindow.clear()
@@ -962,8 +1111,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     config = cfg,
                     biometricLockEnabled = bioEnabled,
                     isAppLocked = cfg?.isPaired == true && bioEnabled,
+                    projects = cachedProjects,
                     windows = sortedCachedWindows,
-                    activeWindowId = initialActiveWin?.windowId,
+                    activeWindowId = pendingNotificationWindowId?.takeIf { p ->
+                        sortedCachedWindows.any { it.windowId == p }
+                    } ?: initialActiveWin?.windowId,
                     activeTab = AppTab.CHAT,
                     messagesByWindow = cachedMsgs,
                     lastActivityAtMs = seededActivity,
@@ -1007,6 +1159,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(isAppLocked = true) }
             }
             syncForegroundServiceNotification()
+            state.activeWindow?.windowId?.let { activeId ->
+                RemoteBridgeService.cancelWindowReplyNotification(appContext, activeId)
+            }
             if (state.connection.phase == ConnectionPhase.DISCONNECTED ||
                 state.connection.phase == ConnectionPhase.RECONNECTING
             ) {
@@ -1285,35 +1440,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun checkAndDownloadAppUpdate() {
         val state = _uiState.value
         if (state.isCheckingUpdate) return
-        if (state.connection.phase != ConnectionPhase.ONLINE) {
+        val isOnline = state.connection.phase == ConnectionPhase.ONLINE
+        val isPublicOpenSourceBuild = buildConfigDiscoveryBundle == null
+        if (!isOnline && !isPublicOpenSourceBuild) {
             _snackbarMessages.tryEmit(str(R.string.vm_err_offline_update))
             return
         }
         viewModelScope.launch {
             _uiState.update { it.copy(isCheckingUpdate = true, updateStatusText = str(R.string.vm_update_checking)) }
             try {
-                val infoRes = bridgeClient.fetchAppUpdateInfo()
-                val info = infoRes.getOrElse { err ->
-                    _snackbarMessages.tryEmit(err.message ?: str(R.string.vm_update_check_failed))
-                    return@launch
-                }
-                if (!info.available || info.versionCode <= BuildConfig.VERSION_CODE) {
-                    _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
-                    return@launch
-                }
-                val expectedSha = info.sha256.trim()
-                if (expectedSha.isEmpty()) {
-                    _snackbarMessages.tryEmit(str(R.string.vm_update_no_sha))
-                    return@launch
-                }
-                _uiState.update { it.copy(updateStatusText = str(R.string.vm_update_downloading, info.versionName)) }
                 val targetFile = File(File(appContext.cacheDir, "apk-updates"), "antigravity-remote-lite-update.apk")
-                val dlRes = bridgeClient.downloadAppUpdateApk(targetFile, expectedSha)
-                dlRes.onSuccess { file ->
-                    _apkReadyToInstall.tryEmit(file)
-                }.onFailure { err ->
-                    _snackbarMessages.tryEmit(err.message ?: str(R.string.vm_update_download_failed))
+
+                // 1. Check paired PC Bridge first when online (owner's local dist-apk always takes priority)
+                var pcBridgeChecked = false
+                if (isOnline) {
+                    val infoRes = bridgeClient.fetchAppUpdateInfo()
+                    val info = infoRes.getOrNull()
+                    if (info != null) {
+                        pcBridgeChecked = true
+                        val isNewerOnBridge = info.available && (
+                            info.versionCode > BuildConfig.VERSION_CODE ||
+                                BridgeClient.compareSemverVersions(info.versionName, BuildConfig.VERSION_NAME) > 0
+                            )
+                        if (isNewerOnBridge) {
+                            val expectedSha = info.sha256.trim()
+                            if (expectedSha.isEmpty()) {
+                                _snackbarMessages.tryEmit(str(R.string.vm_update_no_sha))
+                                return@launch
+                            }
+                            _uiState.update { it.copy(updateStatusText = str(R.string.vm_update_downloading, info.versionName)) }
+                            val dlRes = bridgeClient.downloadAppUpdateApk(targetFile, expectedSha)
+                            dlRes.onSuccess { file ->
+                                _apkReadyToInstall.tryEmit(file)
+                            }.onFailure { err ->
+                                _snackbarMessages.tryEmit(err.message ?: str(R.string.vm_update_download_failed))
+                            }
+                            return@launch
+                        }
+                    } else if (!isPublicOpenSourceBuild) {
+                        _snackbarMessages.tryEmit(
+                            infoRes.exceptionOrNull()?.message ?: str(R.string.vm_update_check_failed)
+                        )
+                        return@launch
+                    }
                 }
+
+                // 2. Public Open-Source builds fall back to official GitHub Releases (with SHA-256 verification)
+                if (isPublicOpenSourceBuild) {
+                    val ghRes = bridgeClient.fetchPublicGitHubApkRelease()
+                    val ghInfo = ghRes.getOrElse { err ->
+                        if (pcBridgeChecked) {
+                            _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
+                        } else if (!isOnline) {
+                            _snackbarMessages.tryEmit(str(R.string.vm_err_offline_update))
+                        } else {
+                            _snackbarMessages.tryEmit(err.message ?: str(R.string.vm_update_check_failed))
+                        }
+                        return@launch
+                    }
+                    if (BridgeClient.compareSemverVersions(ghInfo.versionName, BuildConfig.VERSION_NAME) <= 0) {
+                        _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
+                        return@launch
+                    }
+                    _uiState.update { it.copy(updateStatusText = str(R.string.vm_update_downloading, ghInfo.versionName)) }
+                    val dlRes = bridgeClient.downloadPublicGitHubApk(
+                        downloadUrl = ghInfo.downloadUrl,
+                        targetFile = targetFile,
+                        expectedSha256 = ghInfo.sha256
+                    )
+                    dlRes.onSuccess { file ->
+                        _apkReadyToInstall.tryEmit(file)
+                    }.onFailure { err ->
+                        _snackbarMessages.tryEmit(err.message ?: str(R.string.vm_update_download_failed))
+                    }
+                    return@launch
+                }
+
+                _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
             } finally {
                 _uiState.update { it.copy(isCheckingUpdate = false, updateStatusText = null) }
             }
@@ -1544,18 +1747,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         path = SecuritySanitizer.sanitizeSingleLine(it.path, 220)
                     )
                 }
+                val cleanProjects = ws.projects.map { sanitizeProject(it) }
                 _uiState.update { state ->
                     val mergedWindows = if (ws.windows.isNotEmpty()) {
                         sortWindowsByUpdatedDesc(ws.windows.map { sanitizeWindow(it) })
                     } else {
                         sortWindowsByUpdatedDesc(state.windows)
                     }
+                    val mergedProjects = if (cleanProjects.isNotEmpty() || ws.projects.isEmpty()) {
+                        cleanProjects
+                    } else {
+                        state.projects
+                    }
+                    val validFilter = when {
+                        state.selectedProjectFilter == PROJECT_FILTER_ALL ||
+                            state.selectedProjectFilter == PROJECT_FILTER_GENERAL -> state.selectedProjectFilter
+                        mergedProjects.any { it.projectKey == state.selectedProjectFilter } ||
+                            mergedWindows.any { it.projectKey == state.selectedProjectFilter } -> state.selectedProjectFilter
+                        else -> PROJECT_FILTER_ALL
+                    }
                     val mergedCaps = ws.capabilities?.let { caps ->
                         caps.copy(slashCommands = SlashCommandsCatalog.sanitizeAndMerge(caps.slashCommands, isRussian = state.languagePreference.isRussian))
                     } ?: state.capabilities
-                    val nextActiveId = state.activeWindowId?.takeIf { id ->
+                    val pendingNotifWin = pendingNotificationWindowId
+                    val nextActiveId = pendingNotifWin?.takeIf { id ->
                         mergedWindows.any { it.windowId == id }
-                    } ?: mergedWindows.firstOrNull()?.windowId
+                    }?.also { pendingNotificationWindowId = null }
+                        ?: state.activeWindowId?.takeIf { id ->
+                            mergedWindows.any { it.windowId == id }
+                        }
+                        ?: mergedWindows.firstOrNull()?.windowId
                     val nextActiveWin = mergedWindows.firstOrNull { it.windowId == nextActiveId }
                     val nextTab = resolveActiveTabForWindowSwitch(
                         currentTab = state.activeTab,
@@ -1571,6 +1792,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     state.copy(
                         workspaceRoots = cleanRoots,
+                        projects = mergedProjects,
+                        selectedProjectFilter = validFilter,
                         windows = mergedWindows,
                         lastActivityAtMs = mergeWindowLastActivityMap(
                             previous = state.lastActivityAtMs,
@@ -1588,6 +1811,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectWindow(windowId: String) {
+        RemoteBridgeService.cancelWindowReplyNotification(appContext, windowId)
         _uiState.update { state ->
             val updatedWindows = state.windows.map { w ->
                 if (w.windowId == windowId) w.copy(unreadCount = 0) else w
@@ -1614,7 +1838,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun createNewWindow(cwd: String = "", title: String? = null) {
+    fun createNewWindow(cwd: String = "", title: String? = null, projectKey: String? = null) {
         val state = _uiState.value
         // #9 §5.1: Double-tap guard while session creation (~2s) is in flight
         if (state.isCreatingWindow) return
@@ -1627,7 +1851,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _uiState.update { it.copy(isCreatingWindow = true) }
             try {
-                val res = bridgeClient.createWindow(cwd = cwd, title = title)
+                val res = bridgeClient.createWindow(cwd = cwd, title = title, projectKey = projectKey)
                 res.onSuccess { created ->
                     val rawWin = sanitizeWindow(created.window)
                     val cleanWin = if (rawWin.updatedAt > 0L) rawWin else rawWin.copy(updatedAt = System.currentTimeMillis())
@@ -1848,6 +2072,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         artifactFetchJob?.cancel()
         artifactFetchJob = null
         _uiState.update { it.copy(artifactPreview = ArtifactPreviewSheetState.Closed) }
+    }
+
+    /**
+     * Loads and decodes bounded image bytes for inline `![alt](arl-artifact://<32-hex>)`
+     * embeds inside Markdown previews (`v1.0.4`), reusing the bounded LRU `artifactPreviewCache`.
+     */
+    suspend fun loadArtifactImageBytes(artifactId: String): ByteArray? = withContext(Dispatchers.IO) {
+        val cleanId = artifactId.trim().lowercase()
+        if (!ATTACHMENT_ID_REGEX.matches(cleanId)) return@withContext null
+        artifactPreviewCache.get(cleanId)?.let { cached ->
+            if (cached.isImage) {
+                return@withContext decodeBoundedArtifactImageBase64(cached.base64Data)
+            }
+            return@withContext null
+        }
+        val rawDto = bridgeClient.fetchArtifactPreview(cleanId).getOrNull() ?: return@withContext null
+        val sanitized = sanitizeArtifactPreviewDto(rawDto, cleanId, "") ?: return@withContext null
+        if (!sanitized.isImage) return@withContext null
+        artifactPreviewCache.put(sanitized)
+        decodeBoundedArtifactImageBase64(sanitized.base64Data)
     }
 
     private fun chatPhotoCacheDir(): File = File(appContext.cacheDir, "chat_photos")
@@ -2379,14 +2623,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         // Unconditional cursor reset so Bridge restarts never leave stale monotonic seq (QA-B3 / V-B3)
                         bridgeClient.setLastSeq(hello.headSeq)
                         val cleanWindows = sortWindowsByUpdatedDesc(hello.windows.map { sanitizeWindow(it) })
+                        val cleanProjects = hello.projects.map { sanitizeProject(it) }
                         val cleanPerms = hello.pendingPermissions.map { sanitizePermission(it) }
 
                         var emittedPackets: List<PollenPacketEvent> = emptyList()
                         var upgradedConfig: BridgeConnectionConfig? = null
                         _uiState.update { state ->
-                            val nextActiveId = state.activeWindowId?.takeIf { id ->
+                            val pendingNotifWin = pendingNotificationWindowId
+                            val nextActiveId = pendingNotifWin?.takeIf { id ->
                                 cleanWindows.any { it.windowId == id }
-                            } ?: cleanWindows.firstOrNull()?.windowId
+                            }?.also { pendingNotificationWindowId = null }
+                                ?: state.activeWindowId?.takeIf { id ->
+                                    cleanWindows.any { it.windowId == id }
+                                }
+                                ?: cleanWindows.firstOrNull()?.windowId
 
                             val validWindowIds = cleanWindows.mapTo(HashSet()) { it.windowId }
                             val nextSwarmsByWindow = LinkedHashMap<String, SwarmHiveUiState>()
@@ -2447,6 +2697,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             state.copy(
                                 config = nextCfg,
                                 capabilities = sanitizedCaps,
+                                projects = if (cleanProjects.isNotEmpty()) cleanProjects else state.projects,
                                 windows = cleanWindows,
                                 lastActivityAtMs = mergeWindowLastActivityMap(
                                     previous = state.lastActivityAtMs,
@@ -2482,8 +2733,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { WireJson.decodeFromJsonElement<WindowUpdatedPayloadDto>(env.payload) }
                     .onSuccess { upd ->
                         val cleanWin = sanitizeWindow(upd.window)
+                        var transitionedFromRunningToIdle = false
                         _uiState.update { state ->
                             val existing = state.windows.firstOrNull { it.windowId == cleanWin.windowId }
+                            if (existing?.runState == "running" && cleanWin.runState != "running") {
+                                transitionedFromRunningToIdle = true
+                            }
                             val preservedUpdatedAt = if (cleanWin.updatedAt > 0L) {
                                 cleanWin.updatedAt
                             } else {
@@ -2520,6 +2775,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (cleanWin.runState != "running") {
                             maybeAutoFlushHeldQueue(cleanWin.windowId)
+                            if (transitionedFromRunningToIdle) {
+                                maybeNotifyAgentReplyCompleted(cleanWin.windowId)
+                            }
                         }
                         syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()
@@ -2578,6 +2836,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         val cleanMsgs = snap.messages
                             .takeLast(MAX_MESSAGES_PER_WINDOW)
                             .map { sanitizeChatMessage(it) }
+                        cleanMsgs.lastOrNull { it.role == "agent" && !it.isStreaming && it.text.isNotBlank() }?.let { lastAg ->
+                            lastNotifiedReplyMsgByWindow.putIfAbsent(snap.windowId, lastAg.messageId)
+                        }
                         _uiState.update { state ->
                             val prevMsgs = state.messagesByWindow[snap.windowId].orEmpty()
                             val nextActivityMap = updateLastActivityOnSnapshot(
@@ -2699,6 +2960,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         if (end.stopReason != "cancelled" && end.error.isNullOrBlank()) {
                             maybeAutoFlushHeldQueue(end.windowId)
+                            maybeNotifyAgentReplyCompleted(end.windowId)
                         }
                         syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()
@@ -2840,7 +3102,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 list.takeLast(60)
             }
             val snap = CachedAppSnapshot(
-                windows = st.windows.take(12),
+                windows = st.windows.take(24),
+                projects = st.projects.take(30),
                 messagesByWindow = trimmedMessages,
                 activeSwarm = null,
                 swarmsByWindow = latestWireSwarmsByWindow.toMap(),
@@ -2852,23 +3115,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun maybeNotifyAgentReplyCompleted(windowId: String) {
+        val st = _uiState.value
+        if (!st.agentReplyNotificationsEnabled) return
+        val viewingThisWindowLive = isAppInForeground &&
+            !st.isAppLocked &&
+            st.activeWindow?.windowId == windowId
+        val msgs = st.messagesByWindow[windowId].orEmpty()
+        val latestAgent = msgs.lastOrNull { it.role == "agent" && it.text.isNotBlank() }
+        if (viewingThisWindowLive) {
+            if (latestAgent != null) {
+                lastNotifiedReplyMsgByWindow[windowId] = latestAgent.messageId
+            }
+            return
+        }
+        if (latestAgent != null && lastNotifiedReplyMsgByWindow[windowId] == latestAgent.messageId) {
+            return
+        }
+        if (latestAgent != null) {
+            lastNotifiedReplyMsgByWindow[windowId] = latestAgent.messageId
+        }
+
+        val win = st.windows.firstOrNull { it.windowId == windowId }
+        val localized = locCtx()
+        val chatTitle = win?.title?.takeIf { it.isNotBlank() }
+            ?: localized.getString(R.string.default_chat_title)
+        val subHeader = win?.projectName?.takeIf { it.isNotBlank() }
+            ?: st.config?.serverName?.takeIf { it.isNotBlank() }
+            ?: ""
+        val snippet = latestAgent?.text?.let { extractCleanNotificationPreview(it, 360) }.orEmpty()
+
+        RemoteBridgeService.postAgentReplyNotification(
+            context = localized,
+            windowId = windowId,
+            chatTitle = chatTitle,
+            subHeader = subHeader,
+            replySnippet = snippet,
+            showTextPreview = st.notificationTextPreviewEnabled
+        )
+    }
+
     // =========================================================================
     // Sanitization & Demo Helpers
     // =========================================================================
 
-    private fun sanitizeWindow(w: WindowSummaryDto): WindowSummaryDto = w.copy(
-        title = SecuritySanitizer.sanitizeSingleLine(w.title.ifBlank { str(R.string.default_chat_title) }, 64),
-        cwdDisplay = stripLegacyLaptopPrefix(SecuritySanitizer.sanitizeSingleLine(w.cwdDisplay, 140)),
-        model = SecuritySanitizer.sanitizeSingleLine(w.model, 64),
-        thoughtLevel = SecuritySanitizer.sanitizeSingleLine(w.thoughtLevel, 32),
-        policy = SecuritySanitizer.sanitizeSingleLine(w.policy.ifBlank { "default" }, 16).lowercase(),
-        runState = SecuritySanitizer.sanitizeSingleLine(w.runState.ifBlank { "idle" }, 16).lowercase(),
-        updatedAt = if (SessionTimeFormatter.isSafeEpochMs(w.updatedAt)) w.updatedAt else 0L,
-        lastActivityAt = if (SessionTimeFormatter.isSafeEpochMs(w.lastActivityAt)) w.lastActivityAt else 0L,
-        queuedCount = w.queuedCount.coerceAtLeast(0),
-        swarmWorkingCount = w.swarmWorkingCount.coerceAtLeast(0),
-        swarmTotalCount = w.swarmTotalCount.coerceAtLeast(0)
-    )
+    private fun sanitizeProject(p: ProjectSummaryDto): ProjectSummaryDto {
+        val cleanKey = p.projectKey.trim().lowercase()
+        val safeKey = if (PROJECT_KEY_REGEX.matches(cleanKey)) cleanKey else ""
+        val safeName = SecuritySanitizer.sanitizeSingleLine(p.name.ifBlank { "Project" }, 64).ifBlank { "Project" }
+        return ProjectSummaryDto(
+            projectKey = safeKey,
+            name = safeName,
+            chatCount = p.chatCount.coerceAtLeast(0)
+        )
+    }
+
+    private fun sanitizeWindow(w: WindowSummaryDto): WindowSummaryDto {
+        val cleanProjKey = w.projectKey?.trim()?.lowercase()?.takeIf { PROJECT_KEY_REGEX.matches(it) }
+        val cleanProjName = w.projectName
+            ?.let { SecuritySanitizer.sanitizeSingleLine(it, 64) }
+            ?.takeIf { it.isNotBlank() }
+        return w.copy(
+            title = SecuritySanitizer.sanitizeSingleLine(w.title.ifBlank { str(R.string.default_chat_title) }, 64),
+            cwdDisplay = stripLegacyLaptopPrefix(SecuritySanitizer.sanitizeSingleLine(w.cwdDisplay, 140)),
+            projectKey = cleanProjKey,
+            projectName = if (cleanProjKey != null) cleanProjName else null,
+            model = SecuritySanitizer.sanitizeSingleLine(w.model, 64),
+            thoughtLevel = SecuritySanitizer.sanitizeSingleLine(w.thoughtLevel, 32),
+            policy = SecuritySanitizer.sanitizeSingleLine(w.policy.ifBlank { "default" }, 16).lowercase(),
+            runState = SecuritySanitizer.sanitizeSingleLine(w.runState.ifBlank { "idle" }, 16).lowercase(),
+            updatedAt = if (SessionTimeFormatter.isSafeEpochMs(w.updatedAt)) w.updatedAt else 0L,
+            lastActivityAt = if (SessionTimeFormatter.isSafeEpochMs(w.lastActivityAt)) w.lastActivityAt else 0L,
+            queuedCount = w.queuedCount.coerceAtLeast(0),
+            swarmWorkingCount = w.swarmWorkingCount.coerceAtLeast(0),
+            swarmTotalCount = w.swarmTotalCount.coerceAtLeast(0)
+        )
+    }
 
     private fun sanitizeChatMessage(m: ChatMessageDto): ChatMessageDto {
         val safeCreatedAt = if (SessionTimeFormatter.isSafeEpochMs(m.createdAt)) m.createdAt else 0L
@@ -3113,5 +3435,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_MEM_CACHED_CHAT_PHOTOS = 16
         private const val MAX_MEM_CACHED_CHAT_PHOTO_BYTES = 12L * 1024L * 1024L
         private val ATTACHMENT_ID_REGEX = Regex("^[0-9a-f]{32}$")
+        private val PROJECT_KEY_REGEX = Regex("^proj_[0-9a-f]{12}$")
     }
 }

@@ -34,6 +34,8 @@ export interface StoredWindowRow {
   title: string;
   cwd: string;
   cwdDisplay: string;
+  projectKey?: string | null;
+  projectName?: string | null;
   policy: PolicyPreset;
   model: string;
   availableModels: NamedOptionDto[];
@@ -255,6 +257,16 @@ export class BridgeStorage {
       this.db.exec('ALTER TABLE messages ADD COLUMN updated_at INTEGER;');
       this.db.exec('UPDATE messages SET updated_at = created_at WHERE updated_at IS NULL;');
     }
+
+    // Idempotent schema migration for v1.0.4 Antigravity Project grouping
+    const winCols = this.db.prepare('PRAGMA table_info(windows)').all() as Array<{ name?: string }>;
+    const winColNames = new Set(winCols.map((c) => String(c.name || '')));
+    if (!winColNames.has('project_key')) {
+      this.db.exec('ALTER TABLE windows ADD COLUMN project_key TEXT;');
+    }
+    if (!winColNames.has('project_name')) {
+      this.db.exec('ALTER TABLE windows ADD COLUMN project_name TEXT;');
+    }
   }
 
   purgeOldRecords(now = Date.now()): void {
@@ -422,15 +434,17 @@ export class BridgeStorage {
     this.db
       .prepare(
         `INSERT INTO windows (
-          window_id, acp_session_id, title, cwd, cwd_display, policy, model,
+          window_id, acp_session_id, title, cwd, cwd_display, project_key, project_name, policy, model,
           available_models_json, thought_level, available_thoughts_json,
           unread_count, created_at, updated_at, closed
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(window_id) DO UPDATE SET
           acp_session_id = excluded.acp_session_id,
           title = excluded.title,
           cwd = excluded.cwd,
           cwd_display = excluded.cwd_display,
+          project_key = excluded.project_key,
+          project_name = excluded.project_name,
           policy = excluded.policy,
           model = excluded.model,
           available_models_json = excluded.available_models_json,
@@ -446,6 +460,8 @@ export class BridgeStorage {
         win.title,
         win.cwd,
         win.cwdDisplay,
+        win.projectKey ?? null,
+        win.projectName ?? null,
         win.policy,
         win.model,
         JSON.stringify(win.availableModels),
@@ -755,6 +771,8 @@ export class BridgeStorage {
       title: String(r.title),
       cwd: String(r.cwd),
       cwdDisplay: String(r.cwd_display),
+      projectKey: typeof r.project_key === 'string' && r.project_key.trim() ? r.project_key.trim() : null,
+      projectName: typeof r.project_name === 'string' && r.project_name.trim() ? r.project_name.trim() : null,
       policy: r.policy as PolicyPreset,
       model: String(r.model),
       availableModels: JSON.parse(String(r.available_models_json)) as NamedOptionDto[],
@@ -776,6 +794,8 @@ export function toWindowSummaryDto(
     windowId: row.windowId,
     title: row.title,
     cwdDisplay: row.cwdDisplay,
+    projectKey: row.projectKey ?? null,
+    projectName: row.projectName ?? null,
     model: row.model,
     availableModels: row.availableModels,
     thoughtLevel: row.thoughtLevel,

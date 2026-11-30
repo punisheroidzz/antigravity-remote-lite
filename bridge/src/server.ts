@@ -45,6 +45,12 @@ import {
   type WsE2eeChannel,
 } from './e2ee.js';
 import {
+  downloadVerifiedReleaseAsset,
+  fetchLatestPublicRelease,
+  MAX_RELEASE_APK_BYTES,
+  type ParsedGitHubReleaseInfo,
+} from './github-release-updater.js';
+import {
   LAN_RENDEZVOUS_UDP_PORT,
   LanRendezvousResponder,
   type LanRendezvousEndpoint,
@@ -195,6 +201,7 @@ export class BridgeServer {
   private pendingAdminSas: PendingAdminSas | null = null;
   private lastAdminPairCompleted = false;
   private apkDownloadToken: { token: string; filePath: string; expiresAt: number } | null = null;
+  private cachedRemoteRelease: { fetchedAt: number; info: ParsedGitHubReleaseInfo | null } | null = null;
 
   private bridgeStartedAtMs = Date.now();
   private arl2VerifyBucketTokens = 50;
@@ -1043,6 +1050,88 @@ export class BridgeServer {
     };
   }
 
+  private async resolveRemoteGitHubApkFallback(): Promise<{
+    versionName: string;
+    versionCode: number;
+    sizeBytes: number;
+    sha256: string;
+    updatedAt: number;
+    downloadUrl: string;
+    name: string;
+  } | null> {
+    if (this.options.releaseApkPath || isAutomatedTestEnvironment()) {
+      return null;
+    }
+    const now = this.nowMs();
+    if (!this.cachedRemoteRelease || now - this.cachedRemoteRelease.fetchedAt > 60_000) {
+      try {
+        const info = await fetchLatestPublicRelease();
+        this.cachedRemoteRelease = { fetchedAt: now, info };
+      } catch {
+        this.cachedRemoteRelease = { fetchedAt: now, info: null };
+      }
+    }
+    const rel = this.cachedRemoteRelease?.info;
+    if (!rel || !rel.apkAsset) return null;
+    return {
+      versionName: rel.versionName,
+      versionCode: rel.versionCode,
+      sizeBytes: rel.apkAsset.sizeBytes,
+      sha256: rel.apkAsset.sha256,
+      updatedAt: rel.updatedAt,
+      downloadUrl: rel.apkAsset.downloadUrl,
+      name: rel.apkAsset.name,
+    };
+  }
+
+  private async ensureCachedRemoteApkFile(remote: {
+    name: string;
+    sizeBytes: number;
+    sha256: string;
+    downloadUrl: string;
+  }): Promise<string> {
+    const cacheDir = path.join(this.config.dataDir, 'cache-public-apk');
+    fs.mkdirSync(cacheDir, { recursive: true });
+    const target = path.join(cacheDir, `${remote.sha256}.apk`);
+    if (fs.existsSync(target)) {
+      const existingBytes = fs.readFileSync(target);
+      const actualSha = crypto.createHash('sha256').update(existingBytes).digest('hex').toLowerCase();
+      if (actualSha === remote.sha256) {
+        return target;
+      }
+      try {
+        fs.unlinkSync(target);
+      } catch {}
+    }
+
+    const verifiedBuf = await downloadVerifiedReleaseAsset(
+      {
+        name: remote.name,
+        sizeBytes: remote.sizeBytes,
+        sha256: remote.sha256,
+        downloadUrl: remote.downloadUrl,
+      },
+      MAX_RELEASE_APK_BYTES
+    );
+    const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpPath, verifiedBuf);
+    fs.renameSync(tmpPath, target);
+
+    // Prune older cached APKs (keep at most 2)
+    try {
+      const apkFiles = fs
+        .readdirSync(cacheDir)
+        .filter((n) => n.endsWith('.apk') && n !== `${remote.sha256}.apk`);
+      for (const oldName of apkFiles) {
+        try {
+          fs.unlinkSync(path.join(cacheDir, oldName));
+        } catch {}
+      }
+    } catch {}
+
+    return target;
+  }
+
   private sendBareNotFound(res: http.ServerResponse): void {
     res.writeHead(404, {
       'Content-Length': 0,
@@ -1575,13 +1664,38 @@ export class BridgeServer {
       // GET /api/app/update-info (ARL2-authenticated in-app self-update check, zero QR!)
       if (pathname === '/api/app/update-info' && method === 'GET') {
         const apkInfo = this.resolveReleaseApkInfo();
+        if (apkInfo.available) {
+          this.sendJson(res, 200, {
+            available: true,
+            versionName: apkInfo.versionName,
+            versionCode: apkInfo.versionCode,
+            sizeBytes: apkInfo.sizeBytes,
+            sha256: apkInfo.sha256,
+            updatedAt: apkInfo.updatedAt,
+            downloadPath: '/api/app/update-apk',
+          });
+          return;
+        }
+        const remoteFallback = await this.resolveRemoteGitHubApkFallback();
+        if (remoteFallback) {
+          this.sendJson(res, 200, {
+            available: true,
+            versionName: remoteFallback.versionName,
+            versionCode: remoteFallback.versionCode,
+            sizeBytes: remoteFallback.sizeBytes,
+            sha256: remoteFallback.sha256,
+            updatedAt: remoteFallback.updatedAt,
+            downloadPath: '/api/app/update-apk',
+          });
+          return;
+        }
         this.sendJson(res, 200, {
-          available: apkInfo.available,
+          available: false,
           versionName: apkInfo.versionName,
           versionCode: apkInfo.versionCode,
-          sizeBytes: apkInfo.sizeBytes,
-          sha256: apkInfo.sha256,
-          updatedAt: apkInfo.updatedAt,
+          sizeBytes: 0,
+          sha256: '',
+          updatedAt: 0,
           downloadPath: '/api/app/update-apk',
         });
         return;
@@ -1590,33 +1704,72 @@ export class BridgeServer {
       // GET / HEAD /api/app/update-apk (ARL2-authenticated APK stream for paired phones!)
       if (pathname === '/api/app/update-apk' && (method === 'GET' || method === 'HEAD')) {
         const apkInfo = this.resolveReleaseApkInfo();
-        if (!apkInfo.available) {
+        if (apkInfo.available) {
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': apkInfo.sizeBytes,
+            'X-APK-SHA256': apkInfo.sha256,
+            'Content-Disposition': `attachment; filename="antigravity-remote-lite-v${apkInfo.versionName}.apk"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          if (method === 'HEAD') {
+            res.end();
+          } else {
+            fs.createReadStream(apkInfo.filePath).pipe(res);
+          }
+          return;
+        }
+
+        const remoteFallback = await this.resolveRemoteGitHubApkFallback();
+        if (!remoteFallback) {
           this.sendJson(res, 404, {
             code: 'APK_NOT_FOUND',
             message: 'Release APK not found on laptop.',
           });
           return;
         }
-        res.writeHead(200, {
-          'Content-Type': 'application/vnd.android.package-archive',
-          'Content-Length': apkInfo.sizeBytes,
-          'X-APK-SHA256': apkInfo.sha256,
-          'Content-Disposition': `attachment; filename="antigravity-remote-lite-v${apkInfo.versionName}.apk"`,
-          'Cache-Control': 'no-store',
-          'X-Content-Type-Options': 'nosniff',
-        });
+
         if (method === 'HEAD') {
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': remoteFallback.sizeBytes,
+            'X-APK-SHA256': remoteFallback.sha256,
+            'Content-Disposition': `attachment; filename="antigravity-remote-lite-v${remoteFallback.versionName}.apk"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
           res.end();
-        } else {
-          fs.createReadStream(apkInfo.filePath).pipe(res);
+          return;
+        }
+
+        try {
+          const cachedPath = await this.ensureCachedRemoteApkFile(remoteFallback);
+          const stat = fs.statSync(cachedPath);
+          res.writeHead(200, {
+            'Content-Type': 'application/vnd.android.package-archive',
+            'Content-Length': stat.size,
+            'X-APK-SHA256': remoteFallback.sha256,
+            'Content-Disposition': `attachment; filename="antigravity-remote-lite-v${remoteFallback.versionName}.apk"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          fs.createReadStream(cachedPath).pipe(res);
+        } catch (err) {
+          this.sendJson(res, 502, {
+            code: 'APK_FETCH_FAILED',
+            message: (err as Error).message || 'Failed to download release APK from GitHub.',
+          });
         }
         return;
       }
 
       // GET /api/workspaces
       if (pathname === '/api/workspaces' && method === 'GET') {
+        await this.acpManager.refreshDesktopProjects?.().catch(() => []);
         this.sendJson(res, 200, {
           roots: this.pathJail.listRootsForClient(),
+          projects: this.acpManager.listProjects?.() ?? [],
           windows: this.acpManager.listWindows(),
           capabilities: this.acpManager.getCapabilities(),
         });
@@ -1625,21 +1778,101 @@ export class BridgeServer {
 
       // POST /api/windows (1-tap Quick Chat resolves to PathJail-safe Documents\Antigravity-QuickChat — RT-UX-01!)
       if (pathname === '/api/windows' && method === 'POST') {
-        let body: { cwd?: unknown; title?: unknown };
+        let body: { cwd?: unknown; title?: unknown; projectKey?: unknown };
         try {
           const rawBuf = await readRawBodyAndVerifySha256(req, 16 * 1024, expectedContentSha256);
           const text = rawBuf.toString('utf8').trim();
-          body = (text ? JSON.parse(text) : {}) as { cwd?: unknown; title?: unknown };
+          body = (text ? JSON.parse(text) : {}) as {
+            cwd?: unknown;
+            title?: unknown;
+            projectKey?: unknown;
+          };
         } catch (err) {
           const e = err as Error & { code?: string };
           this.sendJson(res, 400, { code: e.code || 'INVALID_JSON', message: e.message });
           return;
         }
 
+        const rawProjectKey =
+          typeof body.projectKey === 'string' ? body.projectKey.trim().toLowerCase() : '';
         const rawCwd = typeof body.cwd === 'string' ? body.cwd.trim() : '';
+        let customTitle =
+          typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
+
+        if (rawProjectKey) {
+          if (!/^proj_[0-9a-f]{12}$/.test(rawProjectKey)) {
+            this.sendJson(res, 400, {
+              code: 'INVALID_PROJECT_KEY',
+              message: 'Invalid project key.',
+            });
+            return;
+          }
+          let matchedProj = this.acpManager.resolveDesktopProjectByKey?.(rawProjectKey) ?? null;
+          if (!matchedProj && this.acpManager.refreshDesktopProjects) {
+            await this.acpManager.refreshDesktopProjects().catch(() => []);
+            matchedProj = this.acpManager.resolveDesktopProjectByKey?.(rawProjectKey) ?? null;
+          }
+          if (!matchedProj) {
+            this.sendJson(res, 404, {
+              code: 'PROJECT_NOT_FOUND',
+              message: 'Antigravity project not found.',
+            });
+            return;
+          }
+
+          let resolvedProjectCwd: string;
+          let hasProjectFolder = false;
+          if (matchedProj.safeLocalDir) {
+            resolvedProjectCwd = matchedProj.safeLocalDir;
+            hasProjectFolder = true;
+          } else {
+            try {
+              const bridgeInstallDir = path.resolve(
+                path.dirname(fileURLToPath(import.meta.url)),
+                '..',
+                '..'
+              );
+              const repoRootDir = path.resolve(bridgeInstallDir, '..');
+              resolvedProjectCwd = resolveQuickChatDirectory(this.config.quickChatDir, {
+                extraDeniedSegments: this.config.extraDeniedSegments,
+                forbiddenDirs: [this.config.dataDir, bridgeInstallDir, repoRootDir],
+              });
+            } catch (err) {
+              if (err instanceof PathJailError) {
+                this.sendJson(res, 403, { code: err.code, message: err.message });
+                return;
+              }
+              this.sendJson(res, 403, {
+                code: 'PATH_DENIED',
+                message: 'Quick Chat directory is not allowed.',
+              });
+              return;
+            }
+          }
+
+          try {
+            const win = await this.acpManager.createWindow(
+              resolvedProjectCwd,
+              customTitle || 'Новый чат',
+              matchedProj.name,
+              {
+                workspaceFree: !hasProjectFolder,
+                desktopProjectId: matchedProj.projectId,
+                projectKey: matchedProj.projectKey,
+                projectName: matchedProj.name,
+                projectFolderUris: matchedProj.folderUris,
+              }
+            );
+            this.sendJson(res, 200, { window: win });
+          } catch (err) {
+            const msg = this.redactor.redactString((err as Error).message);
+            this.sendJson(res, 500, { code: 'WINDOW_CREATE_FAILED', message: msg });
+          }
+          return;
+        }
+
         const workspaceFree = !rawCwd;
         let resolvedCwd: string;
-        let customTitle = typeof body.title === 'string' && body.title.trim() ? body.title.trim() : undefined;
         let customCwdDisplay: string | undefined;
 
         if (workspaceFree) {
@@ -2113,6 +2346,7 @@ export class BridgeServer {
     const payload: HelloPayloadDto = {
       headSeq,
       windows: this.acpManager.listWindows(),
+      projects: this.acpManager.listProjects?.() ?? [],
       pendingPermissions: this.acpManager.getPendingPermissions(),
       activeSwarm: null,
       swarmsByWindow: compactSwarms,

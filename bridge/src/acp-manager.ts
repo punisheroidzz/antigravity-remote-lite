@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
 import { MAX_PROMPT_ATTACHMENTS, type AttachmentStore } from './attachments.js';
-import type { ArtifactPreviewStore } from './artifact-preview.js';
+import { parseFileUriToLocalPath, type ArtifactPreviewStore } from './artifact-preview.js';
 import { BRIDGE_VERSION, resolveAgyBinary } from './config.js';
 import {
   buildInteractionResponsePayload,
@@ -21,9 +21,14 @@ import {
   type ActiveStreamHandle,
   type DesktopAgentStateSnapshot,
   type DesktopConversationSummary,
+  type DesktopProjectEntry,
   type DesktopRequestedInteraction,
 } from './desktop-ls-client.js';
-import { expandLocalEnvVars, validateTargetFileInsideWindowCwd } from './path-jail.js';
+import {
+  expandLocalEnvVars,
+  hasSensitivePathSegment,
+  validateTargetFileInsideWindowCwd,
+} from './path-jail.js';
 import { normalizeWindowsToolPath, type Redactor } from './redactor.js';
 import { inspectCliDenyBaseline, type BaselineSettingsAudit } from './security.js';
 import {
@@ -43,6 +48,7 @@ import type {
   PermissionOptionDto,
   PermissionRequestDto,
   PolicyPreset,
+  ProjectSummaryDto,
   SwarmStateWireDto,
   WindowSummaryDto,
 } from './types.js';
@@ -636,14 +642,29 @@ export class AcpRpcProcess {
   }
 }
 
+export interface DesktopProjectRuntime {
+  projectId: string;
+  projectKey: string;
+  name: string;
+  folderUris: string[];
+  safeLocalDir: string | null;
+}
+
 export interface CreateWindowOptions {
   workspaceFree?: boolean;
+  desktopProjectId?: string;
+  projectKey?: string | null;
+  projectName?: string | null;
+  projectFolderUris?: string[];
 }
 
 export interface AcpManagerInterface extends EventEmitter {
   runStartupChecks(options?: { skipSandboxProbe?: boolean; probeCwd?: string; runLiveSandboxCommandProbe?: boolean }): Promise<BridgeCapabilitiesDto>;
   getCapabilities(): BridgeCapabilitiesDto;
   listWindows(): WindowSummaryDto[];
+  listProjects?(): ProjectSummaryDto[];
+  resolveDesktopProjectByKey?(projectKey: string): DesktopProjectRuntime | null;
+  refreshDesktopProjects?(): Promise<DesktopProjectRuntime[]>;
   getWindow(windowId: string): WindowSummaryDto | null;
   getWindowIdForSession(acpSessionId: string): string | null;
   getSwarmsByWindow(): Record<string, SwarmStateWireDto>;
@@ -670,11 +691,14 @@ export interface AcpManagerInterface extends EventEmitter {
 
 export class AcpManager extends EventEmitter implements AcpManagerInterface {
   private readonly agyBinary: string;
+  private readonly userProfile: string;
   private readonly desktopBrainRoot: string;
   private readonly resolvedRoots: ResolvedWorkspaceRootEntry[];
   private readonly workers = new Map<WorkerPoolKind, AcpRpcProcess>();
   private readonly windows = new Map<string, ActiveWindowRuntime>();
   private readonly acpSessionToWindowId = new Map<string, string>();
+  private readonly knownDesktopProjects = new Map<string, DesktopProjectRuntime>();
+  private readonly projectKeyToId = new Map<string, string>();
   private readonly lastSwarmSummaryByWindow = new Map<string, string>();
   private readonly pendingPermissions = new Map<string, PendingPermissionEntry>();
   private readonly pendingLsInteractionKeys = new Map<string, string>();
@@ -752,6 +776,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     this.artifactPreviews = options?.artifactPreviews ?? null;
     this.agyBinary = resolveAgyBinary(config.agyBinaryPath);
     const userProfile = process.env.USERPROFILE || os.homedir();
+    this.userProfile = userProfile;
     this.desktopBrainRoot =
       config.desktopBrainRoot || path.join(userProfile, '.gemini', 'antigravity', 'brain');
     this.resolvedRoots = resolveConfiguredWorkspaceRoots(config.workspaceRoots);
@@ -1113,6 +1138,110 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       .map((rt) => this.buildWindowSummary(rt));
   }
 
+  listProjects(): ProjectSummaryDto[] {
+    const countsByKey = new Map<string, { count: number; maxUpdatedAt: number; fallbackName: string }>();
+    for (const rt of this.windows.values()) {
+      const pKey = rt.row.projectKey?.trim();
+      if (!pKey) continue;
+      const cur = countsByKey.get(pKey) ?? {
+        count: 0,
+        maxUpdatedAt: 0,
+        fallbackName: rt.row.projectName?.trim() || 'Project',
+      };
+      cur.count += 1;
+      cur.maxUpdatedAt = Math.max(cur.maxUpdatedAt, rt.row.updatedAt, rt.lastActivityAt || 0);
+      if (rt.row.projectName?.trim()) {
+        cur.fallbackName = rt.row.projectName.trim();
+      }
+      countsByKey.set(pKey, cur);
+    }
+
+    const merged = new Map<string, { projectKey: string; name: string; chatCount: number; maxUpdatedAt: number }>();
+    for (const proj of this.knownDesktopProjects.values()) {
+      const stat = countsByKey.get(proj.projectKey);
+      merged.set(proj.projectKey, {
+        projectKey: proj.projectKey,
+        name: proj.name,
+        chatCount: stat?.count ?? 0,
+        maxUpdatedAt: stat?.maxUpdatedAt ?? 0,
+      });
+    }
+    for (const [pKey, stat] of countsByKey.entries()) {
+      if (!merged.has(pKey)) {
+        merged.set(pKey, {
+          projectKey: pKey,
+          name: stat.fallbackName,
+          chatCount: stat.count,
+          maxUpdatedAt: stat.maxUpdatedAt,
+        });
+      }
+    }
+
+    return [...merged.values()]
+      .sort((a, b) => {
+        if (b.maxUpdatedAt !== a.maxUpdatedAt) return b.maxUpdatedAt - a.maxUpdatedAt;
+        return a.name.localeCompare(b.name);
+      })
+      .map(({ projectKey, name, chatCount }) => ({ projectKey, name, chatCount }));
+  }
+
+  resolveDesktopProjectByKey(projectKey: string): DesktopProjectRuntime | null {
+    const cleanKey = projectKey.trim().toLowerCase();
+    if (!/^proj_[0-9a-f]{12}$/.test(cleanKey)) return null;
+    const pid = this.projectKeyToId.get(cleanKey);
+    if (!pid) return null;
+    return this.knownDesktopProjects.get(pid) ?? null;
+  }
+
+  async refreshDesktopProjects(): Promise<DesktopProjectRuntime[]> {
+    if (!this.desktopLs || !this.desktopLs.isConnected() || this.shuttingDown) {
+      return [...this.knownDesktopProjects.values()];
+    }
+    const entries: DesktopProjectEntry[] = await this.desktopLs.listProjects().catch(() => []);
+    // Only replace cached map when LS responded; if LS has 0 projects, clear stale entries cleanly
+    const nextMap = new Map<string, DesktopProjectRuntime>();
+    const nextKeyMap = new Map<string, string>();
+    for (const e of entries) {
+      const pKey = computeProjectKey(e.projectId);
+      const safeDir = resolveSafeProjectFolderFromUris(
+        e.folderUris,
+        this.userProfile,
+        this.config.dataDir,
+        this.config.extraDeniedSegments
+      );
+      if (safeDir) {
+        this.artifactPreviews?.addDynamicWorkspaceRoot(safeDir);
+      }
+      const rtProj: DesktopProjectRuntime = {
+        projectId: e.projectId,
+        projectKey: pKey,
+        name: e.name,
+        folderUris: e.folderUris,
+        safeLocalDir: safeDir,
+      };
+      nextMap.set(e.projectId, rtProj);
+      nextKeyMap.set(pKey, e.projectId);
+    }
+    this.knownDesktopProjects.clear();
+    this.projectKeyToId.clear();
+    for (const [k, v] of nextMap.entries()) this.knownDesktopProjects.set(k, v);
+    for (const [k, v] of nextKeyMap.entries()) this.projectKeyToId.set(k, v);
+
+    // Refresh projectName on any already-loaded window if renamed in Desktop IDE
+    for (const rt of this.windows.values()) {
+      const pKey = rt.row.projectKey?.trim();
+      if (!pKey) continue;
+      const pid = this.projectKeyToId.get(pKey);
+      const proj = pid ? this.knownDesktopProjects.get(pid) : undefined;
+      if (proj && rt.row.projectName !== proj.name) {
+        rt.row.projectName = proj.name;
+        this.storage.upsertWindow(rt.row);
+      }
+    }
+
+    return [...this.knownDesktopProjects.values()];
+  }
+
   getWindow(windowId: string): WindowSummaryDto | null {
     const rt = this.windows.get(windowId);
     return rt ? this.buildWindowSummary(rt) : null;
@@ -1313,19 +1442,30 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
 
     const workspaceFree = Boolean(options?.workspaceFree);
+    const desktopProjectId =
+      typeof options?.desktopProjectId === 'string' && options.desktopProjectId.trim()
+        ? options.desktopProjectId.trim()
+        : '';
+    const explicitProjectKey =
+      options?.projectKey?.trim() || (desktopProjectId ? computeProjectKey(desktopProjectId) : null);
+    const explicitProjectName = options?.projectName?.trim() || null;
     const defaultPolicy: PolicyPreset = 'default';
     const now = Date.now();
     const windowId = `win_${crypto.randomBytes(6).toString('hex')}`;
-    const folderBase = path.basename(resolvedCwd) || 'Workspace';
+    const folderBase = explicitProjectName || path.basename(resolvedCwd) || 'Workspace';
     const title =
       this.redactor
-        .redactString((customTitle || (workspaceFree ? 'Новый чат' : folderBase)).trim())
-        .slice(0, 64) || (workspaceFree ? 'Новый чат' : 'New Task');
+        .redactString(
+          (customTitle || (workspaceFree || desktopProjectId ? 'Новый чат' : folderBase)).trim()
+        )
+        .slice(0, 64) || (workspaceFree || desktopProjectId ? 'Новый чат' : 'New Task');
     const cwdDisplay = customCwdDisplay
       ? this.redactor.redactString(customCwdDisplay).slice(0, 120)
-      : workspaceFree
-        ? GENERAL_CHAT_CWD_DISPLAY
-        : this.redactor.redactString(normalizeWindowsToolPath(resolvedCwd));
+      : explicitProjectName
+        ? this.redactor.redactString(explicitProjectName).slice(0, 120)
+        : workspaceFree
+          ? GENERAL_CHAT_CWD_DISPLAY
+          : this.redactor.redactString(normalizeWindowsToolPath(resolvedCwd));
 
     // Live Desktop LS path: ONLY create on Desktop LS when gate.allowed === true (VAL-V5-01).
     // When !gate.allowed (e.g., Desktop TURBO with allowRemoteTurbo=false), fall straight through to
@@ -1347,7 +1487,22 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             const modelEnum = this.desktopLs.resolveModelEnum(defaultModel, 'high');
 
             let cascadeId: string;
-            if (workspaceFree) {
+            if (desktopProjectId) {
+              // Create directly inside the selected Antigravity Project (`projectId`), omitting
+              // default placeholder titles so Antigravity auto-generates `state.summary` on first prompt.
+              const created = await this.desktopLs.createConversationInProject({
+                projectId: desktopProjectId,
+                model: defaultModel,
+                title: isDefaultConversationTitle(title) ? undefined : title,
+                fallbackWorkspaceUris:
+                  options?.projectFolderUris && options.projectFolderUris.length > 0
+                    ? options.projectFolderUris
+                    : !workspaceFree
+                      ? [pathToFileUri(resolvedCwd)]
+                      : [],
+              });
+              cascadeId = created.conversationId;
+            } else if (workspaceFree) {
               // General column chat (projectId = "outside-of-project", zero folder sections);
               // omit default title so Antigravity auto-generates state.summary on first prompt.
               const created = await this.desktopLs.createGeneralConversation({
@@ -1372,6 +1527,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
               title,
               cwd: resolvedCwd,
               cwdDisplay,
+              projectKey: explicitProjectKey,
+              projectName: explicitProjectName,
               policy: initialPolicy,
               model: defaultModel,
               availableModels: uiModels.length > 0 ? uiModels : DEFAULT_ACP_MODELS,
@@ -1457,6 +1614,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       title,
       cwd: resolvedCwd,
       cwdDisplay,
+      projectKey: explicitProjectKey,
+      projectName: explicitProjectName,
       policy: defaultPolicy,
       model: updatedConfig.model,
       availableModels: updatedConfig.availableModels,
@@ -2812,20 +2971,19 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       }
     }
 
-    // Fetch initial general-column conversation summaries via Connect RPC (replaces spawning agy.exe on startup)
+    // Fetch initial general-column + Antigravity Project conversation summaries via Connect RPC
     const defaultPolicy = deriveInitialWindowPolicy(permSettings?.globalPreset, this.capabilities);
-    const summaries = await this.desktopLs
-      .listConversations(30, { projectId: GENERAL_CHAT_PROJECT_ID })
-      .catch(() => []);
-    if (summaries.length > 0) {
-      this.ingestDesktopLsSummaries(summaries, {
+    const { generalList, projectSummaries, combined } = await this.fetchAuthoritativeDesktopSummaries();
+    if (combined.length > 0) {
+      this.ingestDesktopLsSummaries(combined, {
         initial: options?.initial,
         uiModels,
         defaultPolicy,
         desktopPreset: permSettings?.globalPreset,
-        authoritativeGeneralList: true,
       });
-      await this.pruneNonGeneralOrArchivedWindows(summaries, { emitClose: !options?.initial });
+      await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
+        emitClose: !options?.initial,
+      });
     }
 
     // Subscribe to real-time sidebar summary pushes
@@ -2868,6 +3026,52 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
   }
 
+  private async fetchAuthoritativeDesktopSummaries(): Promise<{
+    generalList: DesktopConversationSummary[];
+    projectSummaries: DesktopConversationSummary[];
+    combined: DesktopConversationSummary[];
+  }> {
+    if (!this.desktopLs || !this.desktopLs.isConnected() || this.shuttingDown) {
+      return { generalList: [], projectSummaries: [], combined: [] };
+    }
+    const projects = await this.refreshDesktopProjects().catch(() => []);
+    const generalRaw = await this.desktopLs
+      .listConversations(30, { projectId: GENERAL_CHAT_PROJECT_ID })
+      .catch(() => []);
+    const generalList = generalRaw.map((s) => ({
+      ...s,
+      projectId: s.projectId || GENERAL_CHAT_PROJECT_ID,
+    }));
+
+    const projectSummaries: DesktopConversationSummary[] = [];
+    if (projects.length > 0) {
+      const perProjLists = await Promise.all(
+        projects.map((proj) =>
+          this.desktopLs!
+            .listConversations(25, { projectId: proj.projectId })
+            .then((list) =>
+              list.map((s) => ({
+                ...s,
+                projectId: s.projectId || proj.projectId,
+                workspaceUris:
+                  s.workspaceUris.length > 0 ? s.workspaceUris : proj.folderUris,
+              }))
+            )
+            .catch(() => [] as DesktopConversationSummary[])
+        )
+      );
+      for (const list of perProjLists) {
+        projectSummaries.push(...list);
+      }
+    }
+
+    return {
+      generalList,
+      projectSummaries,
+      combined: [...generalList, ...projectSummaries],
+    };
+  }
+
   private ingestDesktopLsSummaries(
     summaries: DesktopConversationSummary[],
     options?: {
@@ -2881,28 +3085,33 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     if (this.shuttingDown || summaries.length === 0) return;
 
     // Immediately prune any open window that Desktop explicitly marked as archived
+    // or moved into an unknown unregistered internal CLI stub project
     for (const s of summaries) {
       if (!s.cascadeId) continue;
       const mappedId = this.acpSessionToWindowId.get(s.cascadeId);
       if (!mappedId) continue;
       const existingRt = this.windows.get(mappedId);
       if (!existingRt || existingRt.runState === 'running') continue;
-      if (
-        s.archived ||
-        (s.projectId && s.projectId !== GENERAL_CHAT_PROJECT_ID && existingRt.isDesktopSynced)
-      ) {
+      const isAllowedProject =
+        !s.projectId ||
+        s.projectId === GENERAL_CHAT_PROJECT_ID ||
+        this.knownDesktopProjects.has(s.projectId);
+      if (s.archived || (!isAllowedProject && existingRt.isDesktopSynced)) {
         this.pruneWindowLocally(mappedId, !options?.initial);
       }
     }
 
-    const limit = Math.max(this.config.syncDesktopWindowsLimit ?? 12, 30);
+    const dynamicCap = Math.min(120, 30 + this.knownDesktopProjects.size * 20);
+    const limit = Math.max(this.config.syncDesktopWindowsLimit ?? 12, dynamicCap);
     const sorted = [...summaries]
       .filter(
         (s) =>
           s.cascadeId &&
           !s.archived &&
           !s.parentConversationId &&
-          (!s.projectId || s.projectId === GENERAL_CHAT_PROJECT_ID)
+          (!s.projectId ||
+            s.projectId === GENERAL_CHAT_PROJECT_ID ||
+            this.knownDesktopProjects.has(s.projectId))
       )
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
       .slice(0, limit);
@@ -2914,6 +3123,11 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       if (this.swarmWatcher.resolveWorkerNameByConversationId(cascadeId) !== null) {
         continue;
       }
+
+      const matchedProj =
+        item.projectId && item.projectId !== GENERAL_CHAT_PROJECT_ID
+          ? this.knownDesktopProjects.get(item.projectId) ?? null
+          : null;
 
       // Single canonical key (#15 §5): if already mapped to a mobile win_* or desk_* window, update it in-place (NEVER duplicate!)
       const existingMappedId = this.acpSessionToWindowId.get(cascadeId);
@@ -2937,7 +3151,25 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           if (options?.uiModels && options.uiModels.length > 0) {
             existingRt.row.availableModels = options.uiModels;
           }
-          if (
+          if (matchedProj) {
+            if (
+              existingRt.row.projectKey !== matchedProj.projectKey ||
+              existingRt.row.projectName !== matchedProj.name
+            ) {
+              existingRt.row.projectKey = matchedProj.projectKey;
+              existingRt.row.projectName = matchedProj.name;
+              changed = true;
+            }
+            if (matchedProj.safeLocalDir && !existingRt.workspaceMatched) {
+              existingRt.row.cwd = matchedProj.safeLocalDir;
+              existingRt.row.cwdDisplay = matchedProj.name;
+              existingRt.workspaceMatched = true;
+              changed = true;
+            } else if (isGeneralUnmatchedCwdDisplay(existingRt.row.cwdDisplay)) {
+              existingRt.row.cwdDisplay = matchedProj.name;
+              changed = true;
+            }
+          } else if (
             (item.projectId === GENERAL_CHAT_PROJECT_ID || options?.authoritativeGeneralList) &&
             isGeneralUnmatchedCwdDisplay(existingRt.row.cwdDisplay) &&
             existingRt.row.cwdDisplay !== GENERAL_CHAT_CWD_DISPLAY
@@ -2977,15 +3209,20 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
       const matchedWs = matchWorkspaceRootFromUris(item.workspaceUris, this.resolvedRoots);
       const isGeneralColumn =
-        item.projectId === GENERAL_CHAT_PROJECT_ID || Boolean(options?.authoritativeGeneralList);
-      const cwd = matchedWs?.exactDir || priorStored?.cwd || fallbackCwd;
-      const cwdDisplay = matchedWs
-        ? this.redactor.redactString(matchedWs.displayLabel).slice(0, 120)
-        : isGeneralColumn
-          ? GENERAL_CHAT_CWD_DISPLAY
-          : priorStored?.cwdDisplay
-            ? stripLegacyLaptopPrefix(priorStored.cwdDisplay)
-            : 'Desktop';
+        !matchedProj &&
+        (item.projectId === GENERAL_CHAT_PROJECT_ID || Boolean(options?.authoritativeGeneralList));
+      const cwd =
+        matchedWs?.exactDir || matchedProj?.safeLocalDir || priorStored?.cwd || fallbackCwd;
+      const cwdDisplay = matchedProj
+        ? matchedProj.name
+        : matchedWs
+          ? this.redactor.redactString(matchedWs.displayLabel).slice(0, 120)
+          : isGeneralColumn
+            ? GENERAL_CHAT_CWD_DISPLAY
+            : priorStored?.cwdDisplay
+              ? stripLegacyLaptopPrefix(priorStored.cwdDisplay)
+              : 'Desktop';
+      const hasWorkspaceFolder = Boolean(matchedWs || matchedProj?.safeLocalDir);
 
       const priorHealed = priorStored?.model
         ? this.normalizeModelAndEffort(priorStored.model)
@@ -3010,6 +3247,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         title: item.title || 'Диалог на ноутбуке',
         cwd,
         cwdDisplay,
+        projectKey: matchedProj?.projectKey ?? priorStored?.projectKey ?? null,
+        projectName: matchedProj?.name ?? priorStored?.projectName ?? null,
         policy: effectivePolicy,
         model: priorHealed?.model || 'gemini-4-neon',
         availableModels:
@@ -3035,7 +3274,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         initialPool,
         null,
         true,
-        !isGeneralUnmatchedCwdDisplay(cwdDisplay),
+        hasWorkspaceFolder || !isGeneralUnmatchedCwdDisplay(cwdDisplay),
         initialSyncMode
       );
       this.windows.set(windowId, rt);
@@ -3742,11 +3981,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         if (this.syncingDesktop) return;
         this.syncingDesktop = true;
         try {
-          const generalList = await this.desktopLs
-            .listConversations(30, { projectId: GENERAL_CHAT_PROJECT_ID })
-            .catch(() => null);
+          const { generalList, projectSummaries, combined } =
+            await this.fetchAuthoritativeDesktopSummaries();
           if (this.shuttingDown) return;
-          if (generalList && generalList.length > 0) {
+          if (combined.length > 0) {
             const [uiModels, permSettings] = await Promise.all([
               this.desktopLs.refreshAvailableModels(false).catch(() => []),
               this.desktopLs.getPermissionSettings(false).catch(() => null),
@@ -3755,14 +3993,15 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
               permSettings?.globalPreset,
               this.capabilities
             );
-            this.ingestDesktopLsSummaries(generalList, {
+            this.ingestDesktopLsSummaries(combined, {
               initial: false,
               uiModels: uiModels.length > 0 ? uiModels : undefined,
               defaultPolicy,
               desktopPreset: permSettings?.globalPreset,
-              authoritativeGeneralList: true,
             });
-            await this.pruneNonGeneralOrArchivedWindows(generalList, { emitClose: true });
+            await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
+              emitClose: true,
+            });
           }
         } finally {
           this.syncingDesktop = false;
@@ -3778,26 +4017,31 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
   /**
    * Prunes open `desk_*` (and archived/stub `win_*`) windows in Bridge memory/SQLite
-   * that were archived/deleted on Desktop or belong to old non-`outside-of-project` 0-step stubs.
-   * Only runs when `generalList` is non-empty so transient empty responses never wipe open windows.
+   * that were archived/deleted on Desktop or belong to unregistered CLI 0-step stubs.
+   * Only runs when at least one authoritative summary was returned so transient empty responses never wipe open windows.
    */
   private async pruneNonGeneralOrArchivedWindows(
     generalList: DesktopConversationSummary[],
+    projectSummaries: DesktopConversationSummary[] = [],
     options?: { emitClose?: boolean }
   ): Promise<void> {
-    if (this.shuttingDown || generalList.length === 0) return;
+    if (this.shuttingDown || (generalList.length === 0 && projectSummaries.length === 0)) return;
     const emitClose = options?.emitClose !== false;
     const now = Date.now();
-    const liveGeneralIds = new Set(generalList.map((s) => s.cascadeId));
-    const oldestGeneralUpdatedAt = Math.min(...generalList.map((s) => s.updatedAtMs));
-    const fetchedCompleteGeneralSet = generalList.length < 30;
+    const liveAuthoritativeIds = new Set<string>();
+    for (const s of generalList) liveAuthoritativeIds.add(s.cascadeId);
+    for (const s of projectSummaries) liveAuthoritativeIds.add(s.cascadeId);
+
+    const oldestGeneralUpdatedAt =
+      generalList.length > 0 ? Math.min(...generalList.map((s) => s.updatedAtMs)) : Infinity;
+    const fetchedCompleteGeneralSet = generalList.length > 0 && generalList.length < 30;
 
     for (const [windowId, rt] of [...this.windows.entries()]) {
-      if (liveGeneralIds.has(rt.row.acpSessionId)) continue;
+      if (liveAuthoritativeIds.has(rt.row.acpSessionId)) continue;
       if (rt.runState === 'running') continue;
 
       if (rt.isDesktopSynced) {
-        // Any desk_* window absent from active general-column top-30 (archived, deleted, or old folder stub)
+        // Any desk_* window absent from active general-column + known-projects top sets (archived, deleted, or old CLI stub)
         if (now - rt.row.createdAt < 5_000) continue;
         this.pruneWindowLocally(windowId, emitClose);
         continue;
@@ -3809,9 +4053,11 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       if (rt.attachedWorker !== null) continue;
 
       const isGeneralOrLegacyQuickChat =
-        !rt.workspaceMatched || isGeneralUnmatchedCwdDisplay(rt.row.cwdDisplay);
+        !rt.row.projectKey &&
+        (!rt.workspaceMatched || isGeneralUnmatchedCwdDisplay(rt.row.cwdDisplay));
       if (
         isGeneralOrLegacyQuickChat &&
+        generalList.length > 0 &&
         (fetchedCompleteGeneralSet || rt.row.updatedAt >= oldestGeneralUpdatedAt)
       ) {
         this.pruneWindowLocally(windowId, emitClose);
@@ -4811,6 +5057,83 @@ export function computeDesktopWindowId(acpSessionId: string): string {
     .digest('hex')
     .slice(0, 12);
   return `desk_${hash}`;
+}
+
+export function computeProjectKey(projectId: string): string {
+  const hash = crypto
+    .createHash('sha256')
+    .update(projectId.trim().toLowerCase(), 'utf8')
+    .digest('hex')
+    .slice(0, 12);
+  return `proj_${hash}`;
+}
+
+const PROJECT_HOME_DENIED_SEGMENTS = new Set([
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.gemini',
+  '.claude',
+  'appdata',
+  'secret',
+  'secrets',
+  'keystore',
+  'keychain',
+  'credentials',
+]);
+
+export function resolveSafeProjectFolderFromUris(
+  folderUris: string[],
+  userProfile: string,
+  bridgeDataDir?: string,
+  extraDeniedSegments?: string[]
+): string | null {
+  if (!Array.isArray(folderUris) || folderUris.length === 0) return null;
+  const normHome = path.resolve(userProfile).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const normDataDir = bridgeDataDir
+    ? path.resolve(expandLocalEnvVars(bridgeDataDir)).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    : '';
+  const denied = new Set(PROJECT_HOME_DENIED_SEGMENTS);
+  for (const seg of extraDeniedSegments ?? []) {
+    const clean = seg.trim().toLowerCase();
+    if (clean) denied.add(clean);
+  }
+
+  for (const rawUri of folderUris) {
+    const localCandidate = rawUri.toLowerCase().startsWith('file://')
+      ? parseFileUriToLocalPath(rawUri)
+      : null;
+    if (!localCandidate) continue;
+    try {
+      const lstat = fs.lstatSync(localCandidate);
+      if (lstat.isSymbolicLink() || !lstat.isDirectory()) continue;
+      const realDir = fs.realpathSync.native(localCandidate);
+      const normDir = realDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      if (!normDir || /^[a-z]:$/i.test(normDir) || normDir === '/') continue;
+      if (normDir === normHome) continue;
+      if (
+        /^[a-z]:\/(?:windows|program files|program files \(x86\)|programdata)(?:\/|$)/i.test(
+          normDir
+        )
+      ) {
+        continue;
+      }
+      if (normDataDir && (normDir === normDataDir || normDir.startsWith(`${normDataDir}/`))) {
+        continue;
+      }
+      const relToCheck = normDir.startsWith(`${normHome}/`)
+        ? normDir.slice(normHome.length + 1)
+        : normDir.replace(/^[a-z]:\//i, '');
+      if (relToCheck && hasSensitivePathSegment(relToCheck, denied)) {
+        continue;
+      }
+      return realDir;
+    } catch {
+      continue;
+    }
+  }
+  return null;
 }
 
 export function extractCleanUserTranscriptText(rawContent: string): string {

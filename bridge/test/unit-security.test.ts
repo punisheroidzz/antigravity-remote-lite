@@ -120,6 +120,12 @@ import {
   runSetupCli,
   type SetupCardDataResponse,
 } from '../src/setup-cli.js';
+import {
+  compareSemver,
+  deriveSyntheticVersionCode,
+  downloadVerifiedReleaseAsset,
+  parseGitHubLatestReleaseJson,
+} from '../src/github-release-updater.js';
 import { BUILTIN_SLASH_COMMANDS, isInternalSkillName, parseSkillFrontmatter } from '../src/slash-commands.js';
 import { BridgeStorage, EventJournal, MAX_STORED_ARTIFACT_PREVIEWS, RETENTION_MS } from '../src/storage.js';
 import {
@@ -2752,7 +2758,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       isTty: false,
       qrRenderer: async () => '██ MOCK QR ██',
     });
-    assert.ok(onceOutput.includes('v1.0.3'));
+    assert.ok(onceOutput.includes('v1.0.4'));
     assert.ok(onceOutput.includes('DemoPC'));
     assert.ok(onceOutput.includes('██ MOCK QR ██'));
     assert.equal(onceOutput.includes(sampleSetupUri), false, 'Never print plaintext ag2:// URI to stdout');
@@ -2874,5 +2880,146 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
         /port must be an integer/i
       );
     }
+  });
+
+  it('v1.0.4 readArtifactById rewrites embedded Markdown images (raw path, file://, relative) into ![alt](arl-artifact://<id>) before redaction', () => {
+    const tmp = makeTempDir('arl-v104-md-img');
+    const dataDir = path.join(tmp, 'data');
+    const brainDir = path.join(tmp, 'brain');
+    const convDir = path.join(brainDir, '11111111-2222-4333-8444-555555555555');
+    fs.mkdirSync(convDir, { recursive: true });
+
+    // Valid 1x1 PNG
+    const pngBytes = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+    const shotPath = path.join(convDir, 'mockup-shot.png');
+    const relPath = path.join(convDir, 'rel-shot.png');
+    const slidePath = path.join(convDir, 'slide-shot.png');
+    fs.writeFileSync(shotPath, pngBytes);
+    fs.writeFileSync(relPath, pngBytes);
+    fs.writeFileSync(slidePath, pngBytes);
+
+    const mdPath = path.join(convDir, 'preview-doc.md');
+    fs.writeFileSync(
+      mdPath,
+      [
+        '# Preview v1.0.4',
+        `![Abs Shot](${shotPath.replace(/\\/g, '/')})`,
+        `![Rel Shot](./rel-shot.png)`,
+        '````carousel',
+        `![Carousel Slide](${slidePath.replace(/\\/g, '/')})`,
+        '<!-- slide -->',
+        '```markdown',
+        `![Ignored In Nested Code](${shotPath.replace(/\\/g, '/')})`,
+        '```',
+        '````',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const storage = new BridgeStorage(dataDir, { skipAcl: true });
+    const redactor = new Redactor();
+    const hmacKey = crypto.randomBytes(32);
+    const store = new ArtifactPreviewStore({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        serverName: 'Test',
+        dataDir,
+        workspaceRoots: [],
+        watchAllowlist: [],
+        allowedHosts: [],
+        allowRemoteAuto: false,
+        allowRemoteTurbo: false,
+        turboTtlMs: 60_000,
+        maxActiveWorkers: 2,
+        workerIdleEvictMs: 60_000,
+        enableTls: false,
+        keepAwakeWhileActive: false,
+        brainRoots: [brainDir],
+      },
+      storage,
+      redactor,
+      hmacKey,
+      includeDocumentsRoot: false,
+    });
+
+    try {
+      const regMd = store.registerFilePath(mdPath, 'Preview');
+      assert.ok(regMd);
+      const mdDto = store.readArtifactById(regMd!.artifactId);
+      const shotId = computeArtifactId(hmacKey, fs.realpathSync.native(shotPath));
+      const relId = computeArtifactId(hmacKey, fs.realpathSync.native(relPath));
+      const slideId = computeArtifactId(hmacKey, fs.realpathSync.native(slidePath));
+      assert.ok(mdDto.textContent?.includes(`![Abs Shot](arl-artifact://${shotId})`));
+      assert.ok(mdDto.textContent?.includes(`![Rel Shot](arl-artifact://${relId})`));
+      assert.ok(mdDto.textContent?.includes(`![Carousel Slide](arl-artifact://${slideId})`));
+      assert.equal(mdDto.textContent?.includes('11111111-2222-4333-8444-555555555555'), false);
+      const imgDto = store.readArtifactById(shotId);
+      assert.equal(imgDto.kind, 'image');
+      assert.ok(imgDto.base64Data && imgDto.base64Data.length > 10);
+    } finally {
+      store.destroy();
+      storage.close();
+    }
+  });
+
+  it('v1.0.4 GitHub Releases updater parses SHA-256 digests, enforces repo URL prefix, and verifies asset checksum', async () => {
+    assert.equal(compareSemver('1.0.4', '1.0.3'), 1);
+    assert.equal(compareSemver('v1.0.4', '1.0.4'), 0);
+    assert.equal(compareSemver('1.0.3', '1.0.4'), -1);
+    assert.equal(deriveSyntheticVersionCode('1.0.4'), 15);
+    assert.equal(deriveSyntheticVersionCode('1.0.5'), 16);
+
+    const payloadBytes = Buffer.from('verified-apk-payload-bytes', 'utf8');
+    const shaHex = crypto.createHash('sha256').update(payloadBytes).digest('hex');
+
+    const parsed = parseGitHubLatestReleaseJson({
+      tag_name: 'v1.0.4',
+      draft: false,
+      prerelease: false,
+      published_at: '2026-11-30T18:30:00Z',
+      assets: [
+        {
+          name: 'antigravity-remote-lite-v1.0.4.apk',
+          size: payloadBytes.length,
+          digest: `sha256:${shaHex}`,
+          browser_download_url:
+            'https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-v1.0.4.apk',
+        },
+        {
+          name: 'antigravity-remote-lite-windows-pc-v1.0.4.zip',
+          size: 1024,
+          digest: `sha256:${'a'.repeat(64)}`,
+          browser_download_url:
+            'https://evil.example/antigravity-remote-lite-windows-pc-v1.0.4.zip',
+        },
+      ],
+    });
+    assert.ok(parsed);
+    assert.equal(parsed!.versionName, '1.0.4');
+    assert.equal(parsed!.versionCode, 15);
+    assert.ok(parsed!.apkAsset);
+    assert.equal(parsed!.apkAsset!.sha256, shaHex);
+    assert.equal(parsed!.pcZipAsset, null, 'Must reject asset outside allowed GitHub repository');
+
+    const verified = await downloadVerifiedReleaseAsset(
+      parsed!.apkAsset!,
+      1024 * 1024,
+      async () => new Response(payloadBytes, { status: 200 })
+    );
+    assert.deepEqual(verified, payloadBytes);
+
+    await assert.rejects(
+      () =>
+        downloadVerifiedReleaseAsset(
+          { ...parsed!.apkAsset!, sha256: '0'.repeat(64) },
+          1024 * 1024,
+          async () => new Response(payloadBytes, { status: 200 })
+        ),
+      /SHA-256 checksum mismatch/i
+    );
   });
 });

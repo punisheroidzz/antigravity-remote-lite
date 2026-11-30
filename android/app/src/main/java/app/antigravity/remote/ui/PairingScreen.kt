@@ -57,9 +57,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
@@ -154,24 +156,35 @@ fun PairingScreen(
     onScanResult: (String) -> Unit,
     onCancelPairing: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onSensitiveUiChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val hostContext = LocalView.current.context
     val editorial = LocalEditorialPalette.current
+    val latestOnSensitiveUiChanged by rememberUpdatedState(onSensitiveUiChanged)
     var passwordInput by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
+    var isQrScannerOpen by remember { mutableStateOf(false) }
     var enableBiometricsAfterLogin by remember(canUseBiometrics) { mutableStateOf(canUseBiometrics) }
 
     var scannerMessage by remember { mutableStateOf<String?>(null) }
 
     val (batteryExempt, hasNotifPermission) = rememberReliabilityStatus(permissionRefreshTick)
     val needsNotifPerm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotifPermission
+    val showPasswordMode = hasDiscoveryBundle && !forceQrMode
+
+    LaunchedEffect(showPasswordMode, passwordVisible, isQrScannerOpen) {
+        latestOnSensitiveUiChanged((showPasswordMode && passwordVisible) || isQrScannerOpen)
+    }
 
     // Clear all sensitive input state from composition memory on leave
     DisposableEffect(Unit) {
         onDispose {
             passwordInput = ""
+            passwordVisible = false
+            isQrScannerOpen = false
+            latestOnSensitiveUiChanged(false)
         }
     }
 
@@ -187,7 +200,6 @@ fun PairingScreen(
         }
     }
 
-    val showPasswordMode = hasDiscoveryBundle && !forceQrMode
     val clipboardEmptyMessage = stringResource(R.string.pairing_clipboard_empty)
     val scannerLoadingText = stringResource(R.string.pairing_scanner_loading)
     val scannerUnavailableText = stringResource(R.string.pairing_scanner_unavailable)
@@ -643,6 +655,7 @@ fun PairingScreen(
                                 emptyMsg = scannerEmptyText,
                                 formatError = { reason -> context.getString(R.string.pairing_scanner_error, reason) },
                                 onStatus = { scannerMessage = it },
+                                onScannerOpenChanged = { isQrScannerOpen = it },
                                 onScanned = { raw ->
                                     scannerMessage = null
                                     onScanResult(raw)
@@ -939,6 +952,7 @@ private fun launchGoogleQrScanner(
     emptyMsg: String,
     formatError: (String) -> String,
     onStatus: (String?) -> Unit,
+    onScannerOpenChanged: (Boolean) -> Unit = {},
     onScanned: (String) -> Unit
 ) {
     val options = GmsBarcodeScannerOptions.Builder()
@@ -952,7 +966,7 @@ private fun launchGoogleQrScanner(
     moduleInstallClient.areModulesAvailable(scanner)
         .addOnSuccessListener { response ->
             if (response.areModulesAvailable()) {
-                startQrScan(scanner, emptyMsg, formatError, onStatus, onScanned)
+                startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
             } else {
                 onStatus(loadingMsg)
                 val installReq = ModuleInstallRequest.newBuilder()
@@ -960,15 +974,16 @@ private fun launchGoogleQrScanner(
                     .build()
                 moduleInstallClient.installModules(installReq)
                     .addOnSuccessListener {
-                        startQrScan(scanner, emptyMsg, formatError, onStatus, onScanned)
+                        startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
                     }
                     .addOnFailureListener {
+                        onScannerOpenChanged(false)
                         onStatus(unavailableMsg)
                     }
             }
         }
         .addOnFailureListener {
-            startQrScan(scanner, emptyMsg, formatError, onStatus, onScanned)
+            startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
         }
 }
 
@@ -977,10 +992,13 @@ private fun startQrScan(
     emptyMsg: String,
     formatError: (String) -> String,
     onStatus: (String?) -> Unit,
+    onScannerOpenChanged: (Boolean) -> Unit,
     onScanned: (String) -> Unit
 ) {
+    onScannerOpenChanged(true)
     scanner.startScan()
         .addOnSuccessListener { barcode ->
+            onScannerOpenChanged(false)
             val raw = barcode.rawValue
             if (raw.isNullOrBlank()) {
                 onStatus(emptyMsg)
@@ -989,9 +1007,11 @@ private fun startQrScan(
             }
         }
         .addOnCanceledListener {
+            onScannerOpenChanged(false)
             onStatus(null)
         }
         .addOnFailureListener { err ->
+            onScannerOpenChanged(false)
             onStatus(formatError(err.localizedMessage ?: "Play Services"))
         }
 }

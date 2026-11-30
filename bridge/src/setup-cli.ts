@@ -2,10 +2,17 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import QRCode from 'qrcode';
 import { BRIDGE_VERSION, loadBridgeConfig } from './config.js';
 import { validateAccessPasswordStrength } from './e2ee.js';
+import {
+  applyPcBridgeZipUpdate,
+  compareSemver,
+  downloadVerifiedReleaseAsset,
+  fetchLatestPublicRelease,
+  MAX_RELEASE_ZIP_BYTES,
+} from './github-release-updater.js';
 import { isAutomatedTestEnvironment } from './security.js';
 
 export interface SetupCardDeviceDto {
@@ -238,6 +245,7 @@ export function formatSetupScreen(
       '[P] Set password',
       ...(data.locatorUri ? ['[L] Copy locator code'] : []),
       '[R] Refresh QR',
+      '[U] Update PC',
       '[Q] Exit',
     ];
     lines.push(`  ${actions.join('   ')}`);
@@ -484,6 +492,34 @@ export async function runSetupCli(
           render('✓ QR refreshed and enrollment window extended to 15 minutes.');
         } catch (err) {
           render(`✗ Refresh failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      if (key === 'u') {
+        try {
+          render('Checking GitHub Releases for PC Bridge updates...');
+          const rel = await fetchLatestPublicRelease(fetchImpl);
+          if (!rel || !rel.pcZipAsset) {
+            render('✗ Could not check GitHub Releases right now. Try again in a moment.');
+            return;
+          }
+          if (compareSemver(rel.versionName, BRIDGE_VERSION) <= 0) {
+            render(`✓ PC Bridge is already on the latest version (v${BRIDGE_VERSION}).`);
+            return;
+          }
+          render(`Downloading v${rel.versionName} (${Math.round(rel.pcZipAsset.sizeBytes / (1024 * 1024))} MB, verifying SHA-256)...`);
+          const zipBuf = await downloadVerifiedReleaseAsset(
+            rel.pcZipAsset,
+            MAX_RELEASE_ZIP_BYTES,
+            fetchImpl
+          );
+          const bridgeInstallDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+          const repoRootDir = path.resolve(bridgeInstallDir, '..');
+          await applyPcBridgeZipUpdate(zipBuf, repoRootDir);
+          render(`✓ Updated PC Bridge to v${rel.versionName}! Restart Start-Remote-Lite.cmd to see the new version.`);
+        } catch (err) {
+          render(`✗ Update failed: ${(err as Error).message}`);
         }
         return;
       }

@@ -65,6 +65,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -108,6 +110,13 @@ data class ConnectionUiState(
     val isDirectLan: Boolean = false,
     val rttMs: Long? = null,
     val lastError: String? = null
+)
+
+data class PublicGitHubApkRelease(
+    val versionName: String,
+    val sizeBytes: Long,
+    val sha256: String,
+    val downloadUrl: String
 )
 
 sealed class LoginV3Exception(message: String) : IOException(message) {
@@ -1877,13 +1886,21 @@ class BridgeClient(
         }
     }
 
-    suspend fun createWindow(cwd: String = "", title: String? = null): Result<CreateWindowResponseDto> =
+    suspend fun createWindow(
+        cwd: String = "",
+        title: String? = null,
+        projectKey: String? = null
+    ): Result<CreateWindowResponseDto> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val (baseUrl, cfg) = requireActiveEndpoint()
                 val json = WireJson.encodeToString(
                     CreateWindowRequestDto.serializer(),
-                    CreateWindowRequestDto(cwd = cwd, title = title)
+                    CreateWindowRequestDto(
+                        cwd = cwd,
+                        title = title,
+                        projectKey = projectKey?.trim()?.takeIf { it.isNotEmpty() }
+                    )
                 )
                 val (code, bodyStr) = executeAuthenticatedRest(
                     baseUrl = baseUrl,
@@ -2526,6 +2543,95 @@ class BridgeClient(
         }
     }
 
+    suspend fun fetchPublicGitHubApkRelease(): Result<PublicGitHubApkRelease> = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = remoteClient.newBuilder()
+                .connectTimeout(8L, TimeUnit.SECONDS)
+                .readTimeout(12L, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(PUBLIC_GITHUB_RELEASES_API_URL)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "AntigravityRemoteLiteAndroid")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw IOException("GitHub Releases HTTP ${resp.code}")
+                }
+                val raw = resp.body?.string().orEmpty()
+                parsePublicGitHubReleaseApk(raw)
+                    ?: throw IOException("Public APK asset not found in latest release")
+            }
+        }
+    }
+
+    suspend fun downloadPublicGitHubApk(
+        downloadUrl: String,
+        targetFile: File,
+        expectedSha256: String
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val expectedNorm = normalizeRequiredApkSha256(expectedSha256)
+                ?: throw IOException("Missing valid SHA-256 digest for release APK")
+            if (!downloadUrl.startsWith(ALLOWED_PUBLIC_GITHUB_DOWNLOAD_PREFIX)) {
+                throw IOException("Rejected untrusted APK download URL")
+            }
+            val dlClient = remoteClient.newBuilder()
+                .connectTimeout(12L, TimeUnit.SECONDS)
+                .readTimeout(90L, TimeUnit.SECONDS)
+                .followRedirects(true)
+                .followSslRedirects(true)
+                .build()
+            targetFile.parentFile?.mkdirs()
+            val tmpFile = File(targetFile.parentFile, "${targetFile.name}.part")
+            try {
+                val req = Request.Builder()
+                    .url(downloadUrl)
+                    .header("User-Agent", "AntigravityRemoteLiteAndroid")
+                    .get()
+                    .build()
+                dlClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        throw IOException("HTTP ${resp.code}")
+                    }
+                    val body = resp.body ?: throw IOException("Empty APK response")
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buf = ByteArray(16_384)
+                            var totalBytes = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalBytes += read
+                                if (totalBytes > MAX_APK_UPDATE_BYTES) {
+                                    throw IOException("APK update exceeds 50 MB limit")
+                                }
+                                digest.update(buf, 0, read)
+                                output.write(buf, 0, read)
+                            }
+                        }
+                    }
+                    val actualSha = E2eeCrypto.toLowerHex(digest.digest())
+                    if (actualSha != expectedNorm) {
+                        tmpFile.delete()
+                        throw IOException("APK SHA-256 checksum mismatch")
+                    }
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!tmpFile.renameTo(targetFile)) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                }
+                targetFile
+            } catch (err: Throwable) {
+                runCatching { tmpFile.delete() }
+                throw err
+            }
+        }
+    }
+
     suspend fun downloadAppUpdateApk(targetFile: File, expectedSha256: String?): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -2641,6 +2747,62 @@ class BridgeClient(
         private const val MAX_WS_TEXT_BYTES = 393_216       // 384 KiB outer wire frame cap (#14 §3)
         private const val MAX_WS_PLAINTEXT_BYTES = 262_144  // 256 KiB decrypted envelope cap
         private const val MAX_APK_UPDATE_BYTES = 50L * 1024L * 1024L // 50 MiB RT-V3-P4-01 cap
+        internal const val PUBLIC_GITHUB_RELEASES_API_URL =
+            "https://api.github.com/repos/punisheroidzz/antigravity-remote-lite/releases/latest"
+        internal const val ALLOWED_PUBLIC_GITHUB_DOWNLOAD_PREFIX =
+            "https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/"
+
+        internal fun compareSemverVersions(remote: String, local: String): Int {
+            fun parseParts(raw: String): List<Int>? {
+                val clean = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-').trim()
+                if (!clean.matches(Regex("^\\d+(?:\\.\\d+){1,3}$"))) return null
+                return clean.split('.').map { it.toIntOrNull() ?: return null }
+            }
+            val pa = parseParts(remote) ?: return 0
+            val pb = parseParts(local) ?: return 0
+            val len = maxOf(pa.size, pb.size)
+            for (i in 0 until len) {
+                val va = pa.getOrElse(i) { 0 }
+                val vb = pb.getOrElse(i) { 0 }
+                if (va != vb) return if (va > vb) 1 else -1
+            }
+            return 0
+        }
+
+        internal fun parsePublicGitHubReleaseApk(rawJson: String): PublicGitHubApkRelease? {
+            if (rawJson.isBlank()) return null
+            val root = runCatching { WireJson.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
+            if (root["draft"]?.jsonPrimitive?.booleanOrNull == true) return null
+            if (root["prerelease"]?.jsonPrimitive?.booleanOrNull == true) return null
+            val rawTag = root["tag_name"]?.jsonPrimitive?.content?.trim().orEmpty()
+            val versionName = rawTag.removePrefix("v").removePrefix("V").trim()
+            if (!versionName.matches(Regex("^\\d+(?:\\.\\d+){1,3}$"))) return null
+
+            val assets = root["assets"]?.jsonArray ?: return null
+            for (el in assets) {
+                val obj = runCatching { el.jsonObject }.getOrNull() ?: continue
+                val name = obj["name"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (!name.endsWith(".apk", ignoreCase = true)) continue
+                val dlUrl = obj["browser_download_url"]?.jsonPrimitive?.content?.trim().orEmpty()
+                if (!dlUrl.startsWith(ALLOWED_PUBLIC_GITHUB_DOWNLOAD_PREFIX)) continue
+                val size = obj["size"]?.jsonPrimitive?.longOrNull ?: 0L
+                if (size !in 1L..MAX_APK_UPDATE_BYTES) continue
+                val rawDigest = obj["digest"]?.jsonPrimitive?.content?.trim().orEmpty()
+                val shaCandidate = if (rawDigest.startsWith("sha256:", ignoreCase = true)) {
+                    rawDigest.substring(7)
+                } else {
+                    ""
+                }
+                val validSha = normalizeRequiredApkSha256(shaCandidate) ?: continue
+                return PublicGitHubApkRelease(
+                    versionName = versionName,
+                    sizeBytes = size,
+                    sha256 = validSha,
+                    downloadUrl = dlUrl
+                )
+            }
+            return null
+        }
         internal const val MAX_ARTIFACT_RESPONSE_BYTES = 8 * 1024 * 1024 // 8 MiB Artifact Preview streaming cap
         private const val LAN_RACE_CONNECT_TIMEOUT_MS = 2_200L
         private const val HAPPY_EYEBALLS_STAGGER_MS = 450L

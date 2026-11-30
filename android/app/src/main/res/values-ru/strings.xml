@@ -261,4 +261,22 @@
     <string name="settings_section_chat">Чат и отправка</string>
     <string name="settings_hold_queued_title">Ожидание в окошке (как в Antigravity)</string>
     <string name="settings_hold_queued_sub">Когда агент занят, держать сообщение над полем ввода с кнопкой «Отправить сейчас» и автоотправкой после ответа</string>
+    <string name="drawer_filter_all">Все</string>
+    <string name="drawer_filter_general">Общие</string>
+    <string name="dialog_session_title">Новая сессия</string>
+    <string name="dialog_session_sub">Выберите проект Antigravity на компьютере или начните общий чат вне проектов:</string>
+    <string name="dialog_session_project_badge">Проект · %1$d</string>
+    <string name="dialog_session_project_sub">Создать диалог прямо внутри проекта %1$s</string>
+    <string name="dialog_session_general_title">Общий чат (вне проекта)</string>
+    <string name="dialog_session_general_sub">Обычный диалог в общей колонке Antigravity без папки</string>
+    <string name="notif_channel_replies">Ответы агента</string>
+    <string name="notif_reply_hidden_preview">Агент завершил ответ — нажмите, чтобы прочитать</string>
+    <string name="settings_section_notifications">Уведомления</string>
+    <string name="settings_notif_replies_title">Ответы агента в шторке</string>
+    <string name="settings_notif_replies_sub">Присылать уведомление с заголовком чата и началом ответа, когда агент закончил мысль</string>
+    <string name="settings_notif_preview_title">Показывать превью текста</string>
+    <string name="settings_notif_preview_sub">Отображать первые строки ответа (секреты автоматически скрыты мостом)</string>
+    <string name="chat_lightbox_counter">%1$d из %2$d</string>
+    <string name="chat_cd_prev_photo">Предыдущее фото</string>
+    <string name="chat_cd_next_photo">Следующее фото</string>
 </resources>

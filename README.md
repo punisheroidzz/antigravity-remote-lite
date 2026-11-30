@@ -1,4 +1,4 @@
-# Antigravity Remote Lite v1.0.3
+# Antigravity Remote Lite v1.0.4
 
 [![Build Android APK](https://github.com/punisheroidzz/antigravity-remote-lite/actions/workflows/build-apk.yml/badge.svg)](https://github.com/punisheroidzz/antigravity-remote-lite/actions/workflows/build-apk.yml)
 [![Latest Release](https://img.shields.io/github/v/release/punisheroidzz/antigravity-remote-lite?label=release&color=e07a5f)](https://github.com/punisheroidzz/antigravity-remote-lite/releases/latest)
@@ -16,12 +16,12 @@ Lightweight, end-to-end encrypted Android remote client and local Windows Bridge
 
 ![Antigravity Remote Lite Showcase](./docs/screenshots/hero-en.png)
 
-### Direct Downloads (v1.0.3 — Zero Extra Programs Needed)
+### Direct Downloads (v1.0.4 — Zero Extra Programs Needed)
 
 | Platform | Ready-to-Run Package | What It Does |
 | :--- | :--- | :--- |
-| **1. Windows 10 / 11 PC** | [**`antigravity-remote-lite-windows-pc-v1.0.3.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-windows-pc-v1.0.3.zip) | Self-contained Windows Bridge (**portable `node.exe` + `cloudflared.exe` included**) + 1-click QR wizard (`Start-Remote-Lite.cmd`) |
-| **2. Android 8.0+ Phone** | [**`antigravity-remote-lite-v1.0.3.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-v1.0.3.apk) | Signed Android client with E2EE chat, Antigravity-style queued message box, biometric login & Living Swarm Hive |
+| **1. Windows 10 / 11 PC** | [**`antigravity-remote-lite-windows-pc-v1.0.4.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-windows-pc-v1.0.4.zip) | Self-contained Windows Bridge (**portable `node.exe` + `cloudflared.exe` included**) + 1-click QR wizard (`Start-Remote-Lite.cmd`) |
+| **2. Android 8.0+ Phone** | [**`antigravity-remote-lite-v1.0.4.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-v1.0.4.apk) | Signed Android client with Antigravity Projects sync, reply notifications, swipe photo gallery, biometric login & Living Swarm Hive |
 
 ---
 
@@ -32,7 +32,7 @@ Lightweight, end-to-end encrypted Android remote client and local Windows Bridge
 - **No external runtimes to install:** portable `node.exe` and `cloudflared.exe` are bundled inside `bridge/bin/` in the Windows PC `.zip`.
 
 #### Step 1 — Start the Bridge on Your Windows PC
-1. Download [**`antigravity-remote-lite-windows-pc-v1.0.3.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-windows-pc-v1.0.3.zip) from **Releases** and extract it to any folder (for example, `C:\Tools\Antigravity-Remote-Lite-PC`).
+1. Download [**`antigravity-remote-lite-windows-pc-v1.0.4.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-windows-pc-v1.0.4.zip) from **Releases** and extract it to any folder (for example, `C:\Tools\Antigravity-Remote-Lite-PC`).
 2. Double-click **`Start-Remote-Lite.cmd`**.
 
 The launcher automatically:
@@ -43,17 +43,21 @@ The launcher automatically:
    - `[P]` Set or update an optional personal access password (PBKDF2-SHA256 600,000 iterations + Windows DPAPI)
    - `[L]` Copy encrypted discovery locator (`arl-loc://…`) for password & biometric login
    - `[R]` Refresh QR and extend the 15-minute enrollment window
+   - `[U]` Check and install PC Bridge updates directly from GitHub Releases
    - `[Q]` Close the wizard (Bridge keeps running silently in the background)
 
 #### Step 2 — Install the APK & Scan QR on Android
-1. Download and install [**`antigravity-remote-lite-v1.0.3.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-v1.0.3.apk) on your Android phone.
+1. Download and install [**`antigravity-remote-lite-v1.0.4.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-v1.0.4.apk) on your Android phone.
 2. Open the app and tap **Scan QR from PC** (or **Paste key from clipboard**).
 3. Your phone pairs over an ephemeral X25519 + ECDSA P-256 handshake and connects immediately (across local Wi-Fi, different router subnets, VPNs, or mobile data).
 
 ---
 
-### What's Included in v1.0.3
+### What's Included in v1.0.4
 
+- **Antigravity Projects Sync & Picker:** Automatically syncs conversations across all Desktop Antigravity Projects (`📁`) alongside General chats, with compact project filter pills and project selection when creating a new session.
+- **Messenger-Style Agent Reply Notifications:** Expandable Android notifications with conversation title, project header, and scrubbed reply preview when a turn completes in the background — configurable under **Settings -> Notifications**.
+- **Swipeable Multi-Photo Gallery & Live Markdown Images:** Smooth `HorizontalPager` swiping across multi-photo messages (with zoom-aware gesture lock and thumbnail strip) plus live inline image rendering inside `.md` artifact previews.
 - **Self-Contained Zero-Dependency PC Bundle:** Release `.zip` includes portable `node.exe` + `cloudflared.exe`, live QR auto-refresh as soon as Quick Tunnel comes online, physical Wi-Fi/Ethernet prioritization, and automatic Private LAN Firewall setup when run as Administrator.
 - **Antigravity-Style Queued Message Box & Sticky Scroll:** Hold mid-turn messages above the input bar with **Send now ↑** (immediate mid-turn steer), **Edit**, or automatic dispatch when the active turn completes — configurable via a toggle in **Settings -> Chat & sending**. Reading earlier messages never snaps back while thoughts stream.
 - **End-to-End Encryption (E2EE):** Every WebSocket session establishes forward-secret ephemeral X25519 keys authenticated by ECDSA P-256 device and server identities (`ARL2`), deriving directional AES-256-GCM frame keys via HKDF-SHA256 with strict monotonic frame counters. Direct local Wi-Fi traffic additionally uses TLS with SPKI pinning.
@@ -86,12 +90,12 @@ Released under the **MIT License** — see [LICENSE](./LICENSE).
 
 ![Витрина Antigravity Remote Lite](./docs/screenshots/hero-ru.png)
 
-### Скачать готовые файлы (v1.0.3 — без установки лишних программ)
+### Скачать готовые файлы (v1.0.4 — без установки лишних программ)
 
 | Устройство | Готовый файл | Назначение |
 | :--- | :--- | :--- |
-| **1. Компьютер (Windows 10 / 11)** | [**`antigravity-remote-lite-windows-pc-v1.0.3.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-windows-pc-v1.0.3.zip) | Полностью автономный мост для ПК (**портативные `node.exe` и `cloudflared.exe` уже внутри**) + мастер QR в 1 клик (`Start-Remote-Lite.cmd`) |
-| **2. Телефон (Android 8.0+)** | [**`antigravity-remote-lite-v1.0.3.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-v1.0.3.apk) | Подписанный Android-клиент с E2EE-чатом, окошком очереди сообщений как в Antigravity, биометрией и «Живым ульем» |
+| **1. Компьютер (Windows 10 / 11)** | [**`antigravity-remote-lite-windows-pc-v1.0.4.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-windows-pc-v1.0.4.zip) | Полностью автономный мост для ПК (**портативные `node.exe` и `cloudflared.exe` уже внутри**) + мастер QR в 1 клик (`Start-Remote-Lite.cmd`) |
+| **2. Телефон (Android 8.0+)** | [**`antigravity-remote-lite-v1.0.4.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-v1.0.4.apk) | Подписанный Android-клиент с проектами Antigravity, шторкой ответов агента, свайп-галереей фото, биометрией и «Живым ульем» |
 
 ---
 
@@ -102,7 +106,7 @@ Released under the **MIT License** — see [LICENSE](./LICENSE).
 - **Никаких дополнительных программ ставить не нужно:** портативные `node.exe` и `cloudflared.exe` уже упакованы внутри `bridge/bin/` в архиве для ПК.
 
 #### Шаг 1 — Запустите мост на компьютере Windows
-1. Скачайте архив [**`antigravity-remote-lite-windows-pc-v1.0.3.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-windows-pc-v1.0.3.zip) из раздела **Releases** и распакуйте его в любую удобную папку (например, `C:\Tools\Antigravity-Remote-Lite-PC`).
+1. Скачайте архив [**`antigravity-remote-lite-windows-pc-v1.0.4.zip`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-windows-pc-v1.0.4.zip) из раздела **Releases** и распакуйте его в любую удобную папку (например, `C:\Tools\Antigravity-Remote-Lite-PC`).
 2. Дважды нажмите на **`Start-Remote-Lite.cmd`**.
 
 Лаунчер автоматически выполнит всё необходимое:
@@ -113,17 +117,21 @@ Released under the **MIT License** — see [LICENSE](./LICENSE).
    - `[P]` Задать или изменить личный пароль доступа (PBKDF2-SHA256 600 000 итераций + Windows DPAPI)
    - `[L]` Скопировать код-локатор (`arl-loc://…`) для входа по паролю и отпечатку пальца
    - `[R]` Обновить QR-код и продлить окно подключения на 15 минут
+   - `[U]` Проверить и установить обновление моста ПК с GitHub Releases
    - `[Q]` Закрыть окно мастера (мост продолжит незаметно работать в фоне)
 
 #### Шаг 2 — Установите APK и отсканируйте QR на Android
-1. Скачайте и установите [**`antigravity-remote-lite-v1.0.3.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.3/antigravity-remote-lite-v1.0.3.apk) на смартфон.
+1. Скачайте и установите [**`antigravity-remote-lite-v1.0.4.apk`**](https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/v1.0.4/antigravity-remote-lite-v1.0.4.apk) на смартфон.
 2. Откройте приложение и нажмите **«Сканировать QR с экрана ПК»** (или **«Вставить ключ из буфера»**).
 3. Телефон выполнит защищённую привязку (X25519 + ECDSA P-256) и сразу подключится к компьютеру — по домашнему Wi-Fi, из другой подсети роутера, при включённом VPN или через мобильный интернет.
 
 ---
 
-### Основные возможности v1.0.3
+### Основные возможности v1.0.4
 
+- **Проекты Antigravity и выбор папки сессии:** синхронизация всех чатов внутри проектов Antigravity (`📁`) наравне с общими диалогами, полоска фильтрации в меню «Чаты» и выбор проекта при нажатии «+ Новая сессия».
+- **Уведомления с ответом агента как в мессенджере:** раскрываемые пуш-уведомления в шторке Android с названием чата, проектом и первыми строками ответа при работе в фоне (с переходом сразу в нужный чат и тумблерами в **Настройках -> Уведомления**).
+- **Свайп-галерея фото и живые картинки в `.md`-превью:** плавное перелистывание нескольких фото свайпом (`HorizontalPager` с защитой при зуме и лентой миниатюр) и живая отрисовка встроенных картинок внутри Markdown-документов.
 - **Автономный пакет для ПК без сторонних установок:** архив для Windows уже включает портативные `node.exe` и `cloudflared.exe`, живое автообновление QR при старте туннеля, приоритет физических адаптеров `Wi-Fi`/`Ethernet` и автонастройку правила Windows Firewall при запуске от администратора.
 - **Окошко очереди сообщений (как в Antigravity) и свободная прокрутка:** сообщения, отправленные во время ответа агента, ждут в окошке над вводом с выбором **«Отправить сейчас ↑»**, **«Изменить»** или автоотправкой после завершения шага (управляется тумблером в **Настройках -> Чат и отправка**). Чтение истории вверх во время размышлений агента больше не сбрасывает прокрутку.
 - **Сквозное шифрование (E2EE):** каждая WebSocket-сессия согласует одноразовые ключи X25519 с взаимной проверкой ECDSA P-256 (`ARL2`), выводит направленные ключи AES-256-GCM через HKDF-SHA256 и проверяет строгий счётчик кадров. В локальной Wi-Fi сети дополнительно применяется TLS со SPKI-пиннингом.
