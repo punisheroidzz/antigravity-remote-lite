@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.6 — Setup Wizard
+title Antigravity Remote Lite v1.0.7 — Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
@@ -15,7 +15,7 @@ set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.6 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.7 — Windows PC Launcher
 echo ========================================================================
 echo.
 
@@ -94,16 +94,17 @@ if errorlevel 1 (
   call :spawn_bridge_fallback
 )
 
-:: Wait up to 30 seconds (60 x 500ms) for Bridge readiness; if Scheduled Task lags after a recent stop, kick fallback at 3s
+:: Wait up to 30 seconds (60 x 500ms) for Bridge readiness; if Scheduled Task lags after a recent stop, kick fallback at 6s only if no live node.exe is already booting
 set "WAIT_COUNT=0"
 :wait_loop
 call :probe_bridge
 if not errorlevel 1 goto :launch_wizard
-set /a WAIT_COUNT+=1
-if "%WAIT_COUNT%"=="6" (
-  if not exist "%ADMIN_JSON%" call :spawn_bridge_fallback
-)
 if %WAIT_COUNT% GEQ 60 goto :wait_timeout
+set /a WAIT_COUNT+=1
+if "%WAIT_COUNT%"=="12" (
+  call :is_bridge_booting
+  if errorlevel 1 call :spawn_bridge_fallback
+)
 node -e "setTimeout(()=>{},500)"
 goto :wait_loop
 
@@ -120,6 +121,13 @@ exit /b %WIZARD_EXIT%
 :probe_bridge
 if not exist "%ADMIN_JSON%" exit /b 1
 node -e "const fs=require('fs'),p=require('path');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const bDir=p.resolve(process.argv[2]);const pkgVer=JSON.parse(fs.readFileSync(p.join(bDir,'package.json'),'utf8')).version;if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);if(!r.ok)process.exit(1);const st=await r.json();const sameVer=st&&st.version===pkgVer;const sameDir=!st||!st.bridgeDir||p.resolve(String(st.bridgeDir)).toLowerCase()===bDir.toLowerCase();process.exit((sameVer&&sameDir)?0:2);}catch{process.exit(1);}})();" "%ADMIN_JSON%" "%BRIDGE_DIR%" >nul 2>&1
+exit /b %ERRORLEVEL%
+
+:is_bridge_booting
+if not exist "%ADMIN_JSON%" if not exist "%BRIDGE_PID%" exit /b 1
+set "ARL_CHECK_ADMIN=%ADMIN_JSON%"
+set "ARL_CHECK_PID=%BRIDGE_PID%"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "foreach ($p in @($env:ARL_CHECK_ADMIN, $env:ARL_CHECK_PID)) { if ($p -and (Test-Path -LiteralPath $p)) { try { $m = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json; $id = [int]$m.pid; if ($id -gt 0) { $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction SilentlyContinue; if ($proc -and $proc.Name -ieq 'node.exe' -and $proc.CommandLine -match 'dist[/\\]src[/\\]index\.js') { exit 0 } } } catch {} } }; exit 1" >nul 2>&1
 exit /b %ERRORLEVEL%
 
 :spawn_bridge_fallback

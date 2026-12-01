@@ -302,8 +302,8 @@ async function main(): Promise<void> {
         }
       },
     });
-    server.setEnsureTunnelHealthyHook(async () => {
-      await tunnelSupervisor?.ensureHealthyNow().catch(() => {});
+    server.setEnsureTunnelHealthyHook(async (opts) => {
+      await tunnelSupervisor?.ensureHealthyNow(opts).catch(() => {});
     });
     server.setOnLanIpChangedHook(() => {
       tunnelSupervisor?.notifyNetworkChanged();

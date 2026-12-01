@@ -474,16 +474,39 @@ export interface EnrollFinishPlainResponse {
   discoverySeq: number;
 }
 
+const ENROLL_FINISH_IDEMPOTENCY_TTL_MS = 15_000;
+const ENROLL_FINISH_IDEMPOTENCY_MAX_ENTRIES = 32;
+
 export interface EnrollFinishEncryptedResponse {
   iv: string;
   ct: string;
   deviceId: string;
   deviceName: string;
+  evictedDeviceId: string | null;
+  evictedDeviceIds: string[];
   legacyRevokedCount: number;
+}
+
+interface CompletedEnrollFinishEntry {
+  reqDigest: Buffer;
+  response: EnrollFinishEncryptedResponse;
+  expiresAt: number;
+}
+
+interface InFlightEnrollFinishEntry {
+  reqDigest: Buffer;
+  epoch: number;
+  promise: Promise<
+    | { ok: true; data: EnrollFinishEncryptedResponse }
+    | { ok: false; status: number; code: string; message: string }
+  >;
 }
 
 export class EnrollmentManager {
   private readonly pendingChallenges = new Map<string, PendingEnrollChallenge>();
+  private readonly completedFinishCache = new Map<string, CompletedEnrollFinishEntry>();
+  private readonly inFlightFinishes = new Map<string, InFlightEnrollFinishEntry>();
+  private finishCacheEpoch = 0;
   private readonly seenInitNonces = new Map<string, number>();
   private readonly initFailByIp = new Map<string, { fails: number; lockedUntil: number }>();
   private bucketTokens = ENROLL_TOKEN_BUCKET_PER_SEC;
@@ -542,15 +565,52 @@ export class EnrollmentManager {
     return false;
   }
 
-  openEnrollmentWindow(durationMs = 15 * 60 * 1000, now = Date.now()): number {
+  openEnrollmentWindow(
+    durationMs = 15 * 60 * 1000,
+    now = Date.now(),
+    options?: { silent?: boolean }
+  ): number {
     const clamped = Math.max(30_000, Math.min(durationMs, 60 * 60 * 1000));
     this.enrollmentWindowExpiresAt = now + clamped;
-    this.storage.appendAudit('enroll.window_opened', 'operator', `ttlMs=${clamped}`);
+    if (!options?.silent) {
+      this.storage.appendAudit('enroll.window_opened', 'operator', `ttlMs=${clamped}`);
+    }
     return this.enrollmentWindowExpiresAt;
+  }
+
+  /**
+   * Silently extends an already-opened, still-active enrollment window while Setup Wizard stays open
+   * without writing `enroll.window_opened` rows to SQLite `audit_log` every 2.5s poll,
+   * without overriding an explicit lock (`enrollmentWindowExpiresAt === 0`, e.g. RT-AUTH-02 auto-lock),
+   * and without resurrecting naturally-expired windows (`enrollmentWindowExpiresAt <= now`, RT-V107-02).
+   */
+  keepAliveEnrollmentWindow(
+    durationMs = 15 * 60 * 1000,
+    renewThresholdMs = 10 * 60 * 1000,
+    now = Date.now()
+  ): number {
+    if (this.enrollmentWindowExpiresAt <= 0 || this.enrollmentWindowExpiresAt <= now) {
+      this.enrollmentWindowExpiresAt = 0;
+      return 0;
+    }
+    if (this.enrollmentWindowExpiresAt - now < renewThresholdMs) {
+      return this.openEnrollmentWindow(durationMs, now, { silent: true });
+    }
+    return this.enrollmentWindowExpiresAt;
+  }
+
+  private zeroizeAndClearPendingChallenges(): void {
+    for (const ch of this.pendingChallenges.values()) {
+      ch.kC2S.fill(0);
+      ch.kWrap.fill(0);
+    }
+    this.pendingChallenges.clear();
   }
 
   lockEnrollmentWindow(): void {
     this.enrollmentWindowExpiresAt = 0;
+    // RT-V107-01: Invalidate pre-issued unfinished challenges immediately on explicit operator lock
+    this.zeroizeAndClearPendingChallenges();
   }
 
   setKeepAlwaysOpen(enabled: boolean): void {
@@ -564,11 +624,10 @@ export class EnrollmentManager {
   }
 
   clearPendingChallenges(): void {
-    for (const ch of this.pendingChallenges.values()) {
-      ch.kC2S.fill(0);
-      ch.kWrap.fill(0);
-    }
-    this.pendingChallenges.clear();
+    this.zeroizeAndClearPendingChallenges();
+    // RT-V107-04: Bump epoch so any mid-flight finish from a prior Master Key never populates completedFinishCache
+    this.finishCacheEpoch += 1;
+    this.completedFinishCache.clear();
   }
 
   private consumeGlobalCpuToken(now: number): boolean {
@@ -630,15 +689,6 @@ export class EnrollmentManager {
         status: 403,
         code: 'ENROLLMENT_DISABLED',
         message: 'Enrollment is locked. Open the Setup Card on the laptop to pair a new device.',
-      };
-    }
-
-    if (this.storage.countActiveV2Devices() >= this.maxPairedDevices) {
-      return {
-        ok: false,
-        status: 403,
-        code: 'DEVICE_LIMIT',
-        message: `Maximum paired devices (${this.maxPairedDevices}) reached. Revoke an old device first.`,
       };
     }
 
@@ -758,6 +808,18 @@ export class EnrollmentManager {
     };
   }
 
+  private computeEnrollFinishRequestDigest(
+    challengeId: string,
+    iv: string,
+    ct: string,
+    clientProof: string
+  ): Buffer {
+    return crypto
+      .createHash('sha256')
+      .update(JSON.stringify([challengeId, iv, ct, clientProof]), 'utf8')
+      .digest();
+  }
+
   async handleEnrollFinish(
     body: {
       challengeId?: unknown;
@@ -769,6 +831,7 @@ export class EnrollmentManager {
       lanUrl: string | null;
       lanSpkiSha256: string | null;
       syncDiscovery: () => Promise<{ discoveryUrl: string | null; discoverySeq: number }>;
+      onDeviceEvicted?: (deviceId: string) => void;
       onLegacyRevoked: () => void;
     },
     now = Date.now()
@@ -785,11 +848,65 @@ export class EnrollmentManager {
       return { ok: false, status: 400, code: 'INVALID_REQUEST', message: 'Malformed enrollment finish request.' };
     }
 
+    this.sweepCompletedFinishCache(now);
+    const reqDigest = this.computeEnrollFinishRequestDigest(
+      body.challengeId,
+      body.iv,
+      body.ct,
+      body.clientProof
+    );
+
     const ch = this.pendingChallenges.get(body.challengeId);
     // Strictly single-use: delete immediately regardless of outcome!
     this.pendingChallenges.delete(body.challengeId);
 
     if (!ch) {
+      const inFlight = this.inFlightFinishes.get(body.challengeId);
+      if (
+        inFlight &&
+        inFlight.epoch === this.finishCacheEpoch &&
+        reqDigest.length === inFlight.reqDigest.length &&
+        crypto.timingSafeEqual(reqDigest, inFlight.reqDigest)
+      ) {
+        try {
+          const res = await inFlight.promise;
+          if (
+            inFlight.epoch === this.finishCacheEpoch &&
+            res.ok &&
+            this.storage.isDeviceActive(res.data.deviceId)
+          ) {
+            return {
+              ok: true,
+              data: {
+                ...res.data,
+                evictedDeviceIds: [...res.data.evictedDeviceIds],
+              },
+            };
+          }
+        } catch {
+          // Fall through to 404 CHALLENGE_NOT_FOUND
+        }
+        return { ok: false, status: 404, code: 'CHALLENGE_NOT_FOUND', message: 'Enrollment challenge expired or unknown.' };
+      }
+
+      const cached = this.completedFinishCache.get(body.challengeId);
+      if (cached && now <= cached.expiresAt) {
+        if (
+          reqDigest.length === cached.reqDigest.length &&
+          crypto.timingSafeEqual(reqDigest, cached.reqDigest)
+        ) {
+          if (this.storage.isDeviceActive(cached.response.deviceId)) {
+            return {
+              ok: true,
+              data: {
+                ...cached.response,
+                evictedDeviceIds: [...cached.response.evictedDeviceIds],
+              },
+            };
+          }
+          this.completedFinishCache.delete(body.challengeId);
+        }
+      }
       return { ok: false, status: 404, code: 'CHALLENGE_NOT_FOUND', message: 'Enrollment challenge expired or unknown.' };
     }
 
@@ -798,12 +915,14 @@ export class EnrollmentManager {
         return { ok: false, status: 404, code: 'CHALLENGE_EXPIRED', message: 'Enrollment challenge expired.' };
       }
 
-      if (this.storage.countActiveV2Devices() >= this.maxPairedDevices) {
+      // RT-V107-01: Re-check enrollment window on fresh challenges so pre-issued challenges
+      // cannot bypass RT-AUTH-02 auto-lock, explicit operator lock, or natural window expiry.
+      if (!this.isEnrollmentOpen(now)) {
         return {
           ok: false,
           status: 403,
-          code: 'DEVICE_LIMIT',
-          message: `Maximum paired devices (${this.maxPairedDevices}) reached.`,
+          code: 'ENROLLMENT_DISABLED',
+          message: 'Enrollment is locked. Open the Setup Card on the laptop to pair a new device.',
         };
       }
 
@@ -850,73 +969,150 @@ export class EnrollmentManager {
       );
       const deviceId = `dev_${crypto.randomBytes(8).toString('hex')}`;
       const deviceDiscKeyRaw = crypto.randomBytes(32);
-      const discKeyDpapi = this.identity.protectDeviceDiscKey(deviceId, deviceDiscKeyRaw);
+      try {
+        const discKeyDpapi = this.identity.protectDeviceDiscKey(deviceId, deviceDiscKeyRaw);
 
-      const rec: PairedDeviceRecord = {
-        deviceId,
-        deviceName,
-        tokenHash: hashBearerToken(`v2:${deviceId}:${cleanPubB64}`),
-        authScheme: 'ecdsa_p256_v2',
-        devicePubKey: cleanPubB64,
-        discKeyDpapi,
-        createdAt: now,
-        revokedAt: null,
-      };
-      this.storage.saveDevice(rec);
-      this.storage.appendAudit('enroll.v2_completed', 'remote', `deviceId=${deviceId} name=${deviceName}`);
-
-      // RT-AUTH-02: Auto-lock enrollment after pairing unless owner opted into keepEnrollmentAlwaysOpen
-      if (this.autoLockAfterPair && !this.keepAlwaysOpen) {
-        this.enrollmentWindowExpiresAt = 0;
-      }
-
-      // RT-AUTH-02: Sunset legacy bearer_v1 devices automatically upon first v2 enrollment
-      let legacyRevokedCount = 0;
-      if (!this.allowLegacyBearerV1) {
-        legacyRevokedCount = this.storage.revokeLegacyBearerDevices();
-        if (legacyRevokedCount > 0) {
-          this.storage.appendAudit('auth.v1_sunset', 'system', `revokedLegacyCount=${legacyRevokedCount}`);
-          ctx.onLegacyRevoked();
-        }
-      }
-
-      const synced = await ctx.syncDiscovery();
-
-      const respPlain: EnrollFinishPlainResponse = {
-        deviceId,
-        serverName: this.serverName,
-        serverIdPub: this.identity.getServerIdPubSpkiB64(),
-        discoveryUrl: synced.discoveryUrl,
-        deviceDiscKey: deviceDiscKeyRaw.toString('base64url'),
-        lanUrl: ctx.lanUrl,
-        lanSpkiSha256: ctx.lanSpkiSha256,
-        discoverySeq: synced.discoverySeq,
-      };
-      deviceDiscKeyRaw.fill(0);
-
-      const encryptedResp = encryptAes256GcmB64Url(
-        ch.kWrap,
-        JSON.stringify(respPlain),
-        `arl-enroll-resp-v2|${ch.challengeId}`
-      );
-
-      if (this.enableToast) {
-        fireWindowsEnrollmentToast(deviceName);
-      }
-
-      return {
-        ok: true,
-        data: {
-          iv: encryptedResp.iv,
-          ct: encryptedResp.ct,
+        const rec: PairedDeviceRecord = {
           deviceId,
           deviceName,
-          legacyRevokedCount,
-        },
-      };
+          tokenHash: hashBearerToken(`v2:${deviceId}:${cleanPubB64}`),
+          authScheme: 'ecdsa_p256_v2',
+          devicePubKey: cleanPubB64,
+          discKeyDpapi,
+          createdAt: now,
+          revokedAt: null,
+        };
+
+        // v1.0.7: Atomically evict oldest active v2 device(s) when at maxPairedDevices strictly AFTER
+        // MK HMAC + clientProof + AES-GCM decrypt + ECDSA P-256 validation + DPAPI protect succeed.
+        const evictedDevices: PairedDeviceRecord[] = [];
+        this.storage.runInTransaction(() => {
+          while (this.storage.countActiveV2Devices() >= this.maxPairedDevices) {
+            const oldest = this.storage.findOldestActiveV2Device();
+            if (!oldest) break;
+            const revoked = this.storage.revokeDevice(oldest.deviceId);
+            if (!revoked) break;
+            evictedDevices.push(oldest);
+            this.storage.appendAudit(
+              'enroll.v2_lru_evicted',
+              'remote',
+              `evicted=${oldest.deviceId} name=${oldest.deviceName}`
+            );
+          }
+          this.storage.saveDevice(rec);
+          this.storage.appendAudit('enroll.v2_completed', 'remote', `deviceId=${deviceId} name=${deviceName}`);
+        });
+
+        for (const oldest of evictedDevices) {
+          this.identity.evictDeviceDiscKeyCache(oldest.deviceId);
+          ctx.onDeviceEvicted?.(oldest.deviceId);
+          if (this.enableToast) {
+            fireWindowsSecurityToast(
+              `Заменено старое устройство (${normalizePairingDeviceName(oldest.deviceName)}) при привязке нового телефона по QR.`
+            );
+          }
+        }
+
+        // RT-AUTH-02 / RT-V107-01: Auto-lock enrollment after pairing and zeroize/clear any
+        // pre-issued sibling challenges (keeping completedFinishCache intact for 15s finish retry).
+        if (this.autoLockAfterPair && !this.keepAlwaysOpen) {
+          this.enrollmentWindowExpiresAt = 0;
+          this.zeroizeAndClearPendingChallenges();
+        }
+
+        // RT-AUTH-02: Sunset legacy bearer_v1 devices automatically upon first v2 enrollment
+        let legacyRevokedCount = 0;
+        if (!this.allowLegacyBearerV1) {
+          legacyRevokedCount = this.storage.revokeLegacyBearerDevices();
+          if (legacyRevokedCount > 0) {
+            this.storage.appendAudit('auth.v1_sunset', 'system', `revokedLegacyCount=${legacyRevokedCount}`);
+            ctx.onLegacyRevoked();
+          }
+        }
+
+        // RT-V107-04: Capture epoch before awaiting syncDiscovery so mid-flight setup-key rotation
+        // cannot be bypassed by a late completedFinishCache.set().
+        const epoch = this.finishCacheEpoch;
+        const finalizePromise = (async (): Promise<
+          | { ok: true; data: EnrollFinishEncryptedResponse }
+          | { ok: false; status: number; code: string; message: string }
+        > => {
+          const synced = await ctx.syncDiscovery();
+
+          const respPlain: EnrollFinishPlainResponse = {
+            deviceId,
+            serverName: this.serverName,
+            serverIdPub: this.identity.getServerIdPubSpkiB64(),
+            discoveryUrl: synced.discoveryUrl,
+            deviceDiscKey: deviceDiscKeyRaw.toString('base64url'),
+            lanUrl: ctx.lanUrl,
+            lanSpkiSha256: ctx.lanSpkiSha256,
+            discoverySeq: synced.discoverySeq,
+          };
+
+          const encryptedResp = encryptAes256GcmB64Url(
+            ch.kWrap,
+            JSON.stringify(respPlain),
+            `arl-enroll-resp-v2|${ch.challengeId}`
+          );
+
+          if (this.enableToast) {
+            fireWindowsEnrollmentToast(deviceName);
+          }
+
+          const responseData: EnrollFinishEncryptedResponse = {
+            iv: encryptedResp.iv,
+            ct: encryptedResp.ct,
+            deviceId,
+            deviceName,
+            evictedDeviceId: evictedDevices[0]?.deviceId ?? null,
+            evictedDeviceIds: evictedDevices.map((d) => d.deviceId),
+            legacyRevokedCount,
+          };
+
+          if (epoch === this.finishCacheEpoch && this.storage.isDeviceActive(deviceId)) {
+            this.sweepCompletedFinishCache(now);
+            while (this.completedFinishCache.size >= ENROLL_FINISH_IDEMPOTENCY_MAX_ENTRIES) {
+              const oldestId = this.completedFinishCache.keys().next().value;
+              if (oldestId === undefined) break;
+              this.completedFinishCache.delete(oldestId);
+            }
+            this.completedFinishCache.set(ch.challengeId, {
+              reqDigest,
+              response: responseData,
+              expiresAt: now + ENROLL_FINISH_IDEMPOTENCY_TTL_MS,
+            });
+          }
+
+          return {
+            ok: true,
+            data: {
+              ...responseData,
+              evictedDeviceIds: [...responseData.evictedDeviceIds],
+            },
+          };
+        })();
+
+        this.inFlightFinishes.set(ch.challengeId, { reqDigest, epoch, promise: finalizePromise });
+        try {
+          return await finalizePromise;
+        } finally {
+          this.inFlightFinishes.delete(ch.challengeId);
+        }
+      } finally {
+        deviceDiscKeyRaw.fill(0);
+      }
     } finally {
       ch.kC2S.fill(0);
       ch.kWrap.fill(0);
+    }
+  }
+
+  private sweepCompletedFinishCache(now: number): void {
+    for (const [id, entry] of this.completedFinishCache) {
+      if (now > entry.expiresAt) {
+        this.completedFinishCache.delete(id);
+      }
     }
   }
 

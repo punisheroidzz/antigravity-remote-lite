@@ -9,10 +9,18 @@ import { isAutomatedTestEnvironment } from './security.js';
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 const TRYCLOUDFLARE_URL_REGEX = /https:\/\/([a-z0-9-]+\.trycloudflare\.com)\b/i;
+const STRICT_MULTI_LABEL_HOSTNAME_REGEX =
+  /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const NUMERIC_IPV4_OR_TLD_REGEX = /^(?:\d+(?:\.\d+){3}|.*\.\d+)$/;
 export const TUNNEL_PROBE_HEADER = 'x-arl-tunnel-probe';
+export const TUNNEL_ENSURE_HEALTHY_THROTTLE_MS = 25_000;
+export const TUNNEL_STARTUP_GRACE_MS = 45_000;
+const STARTUP_INITIAL_DNS_SETTLE_MS = 1_500;
 const CONNECTIVITY_PROBE_TIMEOUT_MS = 2_500;
 const WAKE_CONNECTIVITY_MAX_WAIT_MS = 10_000;
 const WAKE_CONNECTIVITY_POLL_MS = 2_000;
+
+export type TunnelHealthProbeStatus = 'alive' | 'dead' | 'inconclusive';
 
 export interface StartedTunnel {
   url: string;
@@ -52,24 +60,38 @@ export async function checkInternetConnectivity(
 }
 
 /**
- * Verifies public DoH DNS existence (`Status === 0` on 8.8.8.8 with 1.1.1.1 fallback,
- * catching overnight sleep NXDOMAIN) and HTTPS reachability of the Quick Tunnel.
+ * Probes Quick Tunnel health using positive-evidence-only death detection (v1.0.7 DPI-safe).
  *
- * DPI-safe (v0.5.1): If DoH confirms Cloudflare's edge DNS record is alive (`Status === 0`
- * and `Answer.length > 0`), an outbound network timeout/reset on direct `fetch()` from the
- * laptop (common under ISP DPI against `*.trycloudflare.com`) is treated as healthy
- * as long as `cloudflared.exe` remains alive, while explicit HTTP `530`/`404`/`502` or
- * DoH `NXDOMAIN`/empty `Answer` still returns `false`.
+ * - Returns `'dead'` ONLY on positive evidence of tunnel death:
+ *   (a) valid HTTP 200 DoH JSON with `Status === 3` (NXDOMAIN) or `Status === 0` with empty `Answer`
+ *       (after cross-checking the secondary DoH resolver against stale negative cache), OR
+ *   (b) TLS-verified HTTPS response from Cloudflare edge returning `530` or `404` on `/api/health`.
+ * - Returns `'alive'` when direct HTTPS reaches the Bridge (`< 500`, not `404`) or DoH confirms
+ *   `Status === 0` with non-empty `Answer` while direct HTTPS is reset/timed out by ISP DPI.
+ * - Returns `'inconclusive'` when BOTH DoH and direct HTTPS fail with network/TLS/timeout errors
+ *   (e.g. ISP DPI blocking PC-side probes), DoH returns `SERVFAIL`/`REFUSED`/non-DNS JSON,
+ *   or direct HTTPS returns transient `502`/`503`/`504`/`52x`.
  */
-export async function isQuickTunnelHealthy(
+export async function probeQuickTunnelHealth(
   hostname: string,
   fetchImpl: typeof fetch = fetch,
   probeToken?: string
-): Promise<boolean> {
-  const cleanHost = hostname.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
-  if (!cleanHost) return false;
+): Promise<TunnelHealthProbeStatus> {
+  // RT-V107-03: Strict multi-label DNS hostname validation (rejects @, ?, #, :, /, \, numeric IPs)
+  const trimmed = hostname.trim().toLowerCase();
+  const withoutScheme = trimmed.replace(/^https?:\/\//, '');
+  const cleanHost = withoutScheme.endsWith('/') ? withoutScheme.slice(0, -1) : withoutScheme;
+  if (
+    !cleanHost ||
+    cleanHost.length > 253 ||
+    !STRICT_MULTI_LABEL_HOSTNAME_REGEX.test(cleanHost) ||
+    NUMERIC_IPV4_OR_TLD_REGEX.test(cleanHost)
+  ) {
+    return 'dead';
+  }
 
   let dohConfirmedAlive = false;
+  let dohReportedDead = false;
   const dohEndpoints = [
     `https://8.8.8.8/resolve?name=${encodeURIComponent(cleanHost)}&type=A`,
     `https://1.1.1.1/dns-query?name=${encodeURIComponent(cleanHost)}&type=A`,
@@ -79,38 +101,67 @@ export async function isQuickTunnelHealthy(
     try {
       const dohResp = await fetchImpl(dohUrl, {
         headers: { Accept: 'application/dns-json' },
+        redirect: 'manual',
         signal: AbortSignal.timeout(4_000),
       });
       if (dohResp.ok) {
-        const data = (await dohResp.json()) as { Status?: number; Answer?: Array<{ type?: number }> };
-        // Status 3 = NXDOMAIN -> Cloudflare garbage-collected this Quick Tunnel (e.g. during Windows sleep)
-        if (data.Status === 3 || !Array.isArray(data.Answer) || data.Answer.length === 0) {
-          return false;
+        const data = (await dohResp.json()) as { Status?: unknown; Answer?: unknown };
+        if (typeof data?.Status !== 'number') {
+          continue;
         }
-        if (data.Status === 0 && data.Answer.length > 0) {
+        if (data.Status === 0 && Array.isArray(data.Answer) && data.Answer.length > 0) {
           dohConfirmedAlive = true;
+          dohReportedDead = false;
           break;
         }
+        if (
+          data.Status === 3 ||
+          (data.Status === 0 && (!Array.isArray(data.Answer) || data.Answer.length === 0))
+        ) {
+          dohReportedDead = true;
+          // Cross-check secondary DoH resolver in case the first holds a stale negative cache
+        }
+        // Status 2 (SERVFAIL) / 5 (REFUSED) are transient resolver errors, not tunnel death
       }
     } catch {
-      // Try next DoH resolver or fall through to direct HTTPS probe below
+      // Network error / timeout / TLS reset (common under ISP DPI) — inconclusive
     }
+  }
+
+  if (dohReportedDead && !dohConfirmedAlive) {
+    return 'dead';
   }
 
   try {
     const probe = await fetchImpl(`https://${cleanHost}/api/health`, {
       ...(probeToken ? { headers: { [TUNNEL_PROBE_HEADER]: probeToken } } : {}),
+      redirect: 'manual',
       signal: AbortSignal.timeout(5_000),
     });
-    if (probe.status === 530 || probe.status === 404 || probe.status === 502) {
-      return false;
+    if (probe.status === 530 || probe.status === 404) {
+      return 'dead';
     }
-    return probe.status > 0 && probe.status < 502;
+    if (probe.status >= 300 && probe.status < 400) {
+      // RT-V107-03: Never follow redirects (prevents X-ARL-Tunnel-Probe exfiltration) and never treat 3xx as alive
+      return 'inconclusive';
+    }
+    if (probe.status > 0 && probe.status < 500) {
+      return 'alive';
+    }
+    // Transient 500/502/503/504/52x is NOT positive evidence of Quick Tunnel death
+    return 'inconclusive';
   } catch {
-    // Outbound ISP DPI throttling/reset on *.trycloudflare.com MUST NOT trigger tunnel self-sabotage
-    // when DoH already confirmed Cloudflare's edge DNS record is live.
-    return dohConfirmedAlive;
+    // Outbound ISP DPI throttling/reset on *.trycloudflare.com MUST NOT kill a live cloudflared.exe
+    return dohConfirmedAlive ? 'alive' : 'inconclusive';
   }
+}
+
+export async function isQuickTunnelHealthy(
+  hostname: string,
+  fetchImpl: typeof fetch = fetch,
+  probeToken?: string
+): Promise<boolean> {
+  return (await probeQuickTunnelHealth(hostname, fetchImpl, probeToken)) !== 'dead';
 }
 
 function killProcessTree(child: ChildProcess | null): void {
@@ -257,10 +308,14 @@ export async function startCloudflareQuickTunnel(
       verifyingDns = true;
       const host = detectedHostname;
       void (async () => {
-        // Wait until both public DoH DNS (8.8.8.8) and Cloudflare HTTPS edge answer cleanly
-        const deadline = Date.now() + 20_000;
+        // Brief settle pause before first DoH query to avoid poisoning recursive negative NXDOMAIN cache
+        await new Promise((r) => setTimeout(r, STARTUP_INITIAL_DNS_SETTLE_MS));
+        if (settled) return;
+        const deadline = Date.now() + 15_000;
         while (!settled && Date.now() < deadline) {
-          if (await isQuickTunnelHealthy(host, fetch, options?.probeToken)) break;
+          const status = await probeQuickTunnelHealth(host, fetch, options?.probeToken);
+          // Break on 'alive' OR 'inconclusive' (PC-side DPI blocks probes even though cloudflared registered)
+          if (status !== 'dead') break;
           await new Promise((r) => setTimeout(r, 1000));
         }
         if (settled) return;
@@ -330,6 +385,8 @@ export interface ManagedQuickTunnelOptions {
   sleepFn?: (ms: number) => Promise<void>;
   nowMs?: () => number;
   watchdogIntervalMs?: number;
+  ensureHealthyThrottleMs?: number;
+  startupGraceMs?: number;
 }
 
 export class ManagedQuickTunnelSupervisor {
@@ -347,9 +404,12 @@ export class ManagedQuickTunnelSupervisor {
   private readonly sleepFn: (ms: number) => Promise<void>;
   private readonly nowMs: () => number;
   private readonly watchdogIntervalMs: number;
+  private readonly ensureHealthyThrottleMs: number;
+  private readonly startupGraceMs: number;
   private lastWatchdogTickAt: number;
   private lastSleepClockAt: number;
   private lastHealthProbeAt: number;
+  private currentTunnelStartedAt = 0;
   private lastKnownLanIpSig: string;
   private consecutiveFailures = 0;
   private retryAttempt = 0;
@@ -374,6 +434,8 @@ export class ManagedQuickTunnelSupervisor {
     this.sleepFn = options.sleepFn ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.nowMs = options.nowMs ?? (() => Date.now());
     this.watchdogIntervalMs = options.watchdogIntervalMs ?? 15_000;
+    this.ensureHealthyThrottleMs = options.ensureHealthyThrottleMs ?? TUNNEL_ENSURE_HEALTHY_THROTTLE_MS;
+    this.startupGraceMs = options.startupGraceMs ?? TUNNEL_STARTUP_GRACE_MS;
     const now = this.nowMs();
     this.lastWatchdogTickAt = now;
     this.lastSleepClockAt = now;
@@ -508,11 +570,14 @@ export class ManagedQuickTunnelSupervisor {
   }
 
   /**
-   * Guarantees the tunnel is genuinely alive right now (used before issuing a pairing QR
-   * or immediately after laptop wake-from-sleep). Automatically rotates if dead!
+   * Guarantees the tunnel is genuinely alive right now (used before issuing a pairing QR,
+   * on manual operator `[R]` refresh, or immediately after laptop wake-from-sleep).
+   * Non-forced calls honor `startupGraceMs` (45s), `ensureHealthyThrottleMs` (25s), and retry backoff.
    */
-  async ensureHealthyNow(opts?: { fromWake?: boolean }): Promise<StartedTunnel> {
+  async ensureHealthyNow(opts?: { fromWake?: boolean; force?: boolean }): Promise<StartedTunnel> {
     if (this.rotatingPromise) return this.rotatingPromise;
+    const now = this.nowMs();
+
     if (opts?.fromWake) {
       const online = await this.waitForConnectivityOnWake();
       if (!online) {
@@ -523,16 +588,47 @@ export class ManagedQuickTunnelSupervisor {
         throw new Error('Internet connectivity not yet ready after wake.');
       }
     }
+
     if (this.current && this.current.isProcessAlive()) {
+      // v1.0.7: Throttle non-forced on-demand checks (>= 25s) and respect startup DNS grace period
+      if (!opts?.force && !opts?.fromWake) {
+        if (
+          this.currentTunnelStartedAt > 0 &&
+          now - this.currentTunnelStartedAt < this.startupGraceMs
+        ) {
+          return this.current;
+        }
+        if (
+          this.lastHealthProbeAt > 0 &&
+          now - this.lastHealthProbeAt < this.ensureHealthyThrottleMs
+        ) {
+          return this.current;
+        }
+      }
       const ok = await this.isHealthyFn(this.current.hostname);
       this.lastHealthProbeAt = this.nowMs();
       if (ok) {
         this.consecutiveFailures = 0;
         return this.current;
       }
+      if (!opts?.force && !opts?.fromWake && this.nowMs() < this.nextRetryAt) {
+        return this.current;
+      }
+    } else if (!opts?.force && !opts?.fromWake && now < this.nextRetryAt) {
+      // Do not bypass exponential retry backoff on non-forced callers while tunnel is absent
+      throw new Error('Quick Tunnel retry backoff active.');
     }
+
+    if (opts?.force) {
+      this.nextRetryAt = 0;
+    }
+
     return this.rotateNow(
-      opts?.fromWake ? 'laptop woke from sleep with expired tunnel' : 'on-demand health check failed',
+      opts?.fromWake
+        ? 'laptop woke from sleep with expired tunnel'
+        : opts?.force
+          ? 'manual operator refresh health check failed'
+          : 'on-demand health check failed',
       { fromWake: opts?.fromWake, connectivityAlreadyVerified: Boolean(opts?.fromWake) }
     );
   }
@@ -556,6 +652,18 @@ export class ManagedQuickTunnelSupervisor {
       }
       const reason = this.current ? 'cloudflared process exited' : 'backoff retry';
       await this.rotateNow(reason, { fromWake: wokeFromSleep }).catch(() => {});
+      return;
+    }
+
+    // v1.0.7: Never kill a newly spawned live cloudflared.exe during initial DNS propagation grace period
+    if (
+      !wokeFromSleep &&
+      this.currentTunnelStartedAt > 0 &&
+      now - this.currentTunnelStartedAt < this.startupGraceMs
+    ) {
+      if (now < this.nextRetryAt) {
+        await this.checkEarlyBackoffWakeup();
+      }
       return;
     }
 
@@ -639,13 +747,15 @@ export class ManagedQuickTunnelSupervisor {
           await next.stop().catch(() => {});
           throw new Error('Tunnel supervisor stopped during provisioning.');
         }
+        const readyNow = this.nowMs();
         this.current = next;
+        this.currentTunnelStartedAt = readyNow;
         this.consecutiveFailures = 0;
         this.retryAttempt = 0;
         this.nextRetryAt = 0;
         this.wasOfflineDuringBackoff = false;
         this.lastKnownLanIpSig = this.detectLanIpsFn().join(',');
-        this.lastHealthProbeAt = this.nowMs();
+        this.lastHealthProbeAt = readyNow;
         try {
           await this.options.onTunnelReady(next);
         } finally {

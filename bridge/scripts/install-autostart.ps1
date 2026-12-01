@@ -4,7 +4,7 @@
 
 $ErrorActionPreference = 'Stop'
 $TaskName = 'AntigravityRemoteLiteBridge'
-$BridgeDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$BridgeDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $BundledBin = Join-Path $BridgeDir 'bin'
 $BundledNode = Join-Path $BundledBin 'node.exe'
 $NodeExe = if (Test-Path -LiteralPath $BundledNode) { $BundledNode } else { 'node' }
@@ -38,11 +38,12 @@ $RunnerPs1 = Join-Path $DataDir 'run-bridge-daemon.ps1'
 $RunnerVbs = Join-Path $DataDir 'run-bridge-hidden.vbs'
 $LogFile = Join-Path $DataDir 'bridge-daemon.log'
 $AdminJson = Join-Path $DataDir 'admin.json'
+$BridgePidJson = Join-Path $DataDir 'bridge.pid'
 
 # RT-P2-05 / RT-AUTH-05: Scrub any plaintext tunnel URLs/ports/tokens/auth_v3 fields in existing bridge-daemon.log
-if (Test-Path $LogFile) {
+if (Test-Path -LiteralPath $LogFile) {
   try {
-    $rawLines = Get-Content -Path $LogFile -Encoding UTF8 -ErrorAction Stop
+    $rawLines = Get-Content -LiteralPath $LogFile -Encoding UTF8 -ErrorAction Stop
     $scrubbed = foreach ($ln in $rawLines) {
       $s = [string]$ln
       $s = $s -replace 'https?://[a-z0-9-]+\.trycloudflare\.com\S*', '<redacted-tunnel-url>'
@@ -55,7 +56,7 @@ if (Test-Path $LogFile) {
       $s = $s -replace '(127\.0\.0\.1|localhost|\[::1\]):\d{4,5}', '$1:<redacted-port>'
       $s
     }
-    Set-Content -Path $LogFile -Value $scrubbed -Encoding UTF8
+    Set-Content -LiteralPath $LogFile -Value $scrubbed -Encoding UTF8
   } catch {}
 }
 
@@ -63,20 +64,27 @@ if (Test-Path $LogFile) {
 $Ps1Content = @"
 `$ErrorActionPreference = 'Continue'
 `$adminPath = '$($AdminJson.Replace("'", "''"))'
-if (Test-Path `$adminPath) {
-  try {
-    `$adm = Get-Content `$adminPath -Raw | ConvertFrom-Json
-    if (`$adm.pid -and (Get-Process -Id `$adm.pid -ErrorAction SilentlyContinue)) {
-      exit 0
-    }
-  } catch {}
+`$pidPath = '$($BridgePidJson.Replace("'", "''"))'
+foreach (`$markerPath in @(`$adminPath, `$pidPath)) {
+  if (Test-Path -LiteralPath `$markerPath) {
+    try {
+      `$marker = Get-Content -LiteralPath `$markerPath -Raw | ConvertFrom-Json
+      `$markerPid = [int]`$marker.pid
+      if (`$markerPid -gt 0) {
+        `$proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + `$markerPid) -ErrorAction SilentlyContinue
+        if (`$proc -and `$proc.Name -ieq 'node.exe' -and `$proc.CommandLine -match 'dist[/\\]src[/\\]index\.js') {
+          exit 0
+        }
+      }
+    } catch {}
+  }
 }
-Set-Location '$($BridgeDir.Replace("'", "''"))'
-if (Test-Path '$($BundledBin.Replace("'", "''"))') {
+Set-Location -LiteralPath '$($BridgeDir.Replace("'", "''"))'
+if (Test-Path -LiteralPath '$($BundledBin.Replace("'", "''"))') {
   `$env:PATH = '$($BundledBin.Replace("'", "''"));' + `$env:PATH
 }
 while (`$true) {
-  `"[`$(Get-Date -Format o)] Starting Antigravity Remote Lite Bridge (--tunnel)...`" | Out-File -FilePath '$($LogFile.Replace("'", "''"))' -Append -Encoding utf8
+  `"[`$(Get-Date -Format o)] Starting Antigravity Remote Lite Bridge (--tunnel)...`" | Out-File -LiteralPath '$($LogFile.Replace("'", "''"))' -Append -Encoding utf8
   & '$($NodeExe.Replace("'", "''"))' dist/src/index.js --tunnel 2>&1 | ForEach-Object {
     `$line = [string]`$_
     `$line = `$line -replace 'https?://[a-z0-9-]+\.trycloudflare\.com\S*', '<redacted-tunnel-url>'
@@ -88,18 +96,18 @@ while (`$true) {
     `$line = `$line -replace '(?i)"(kLoc|pwdProof|pwdKey)"\s*:\s*"[^"]+"', '"`$1":"<redacted-secret>"'
     `$line = `$line -replace '(127\.0\.0\.1|localhost|\[::1\]):\d{4,5}', '`$1:<redacted-port>'
     `$line
-  } | Out-File -FilePath '$($LogFile.Replace("'", "''"))' -Append -Encoding utf8
+  } | Out-File -LiteralPath '$($LogFile.Replace("'", "''"))' -Append -Encoding utf8
   Start-Sleep -Seconds 5
 }
 "@
-Set-Content -Path $RunnerPs1 -Value $Ps1Content -Encoding UTF8
+Set-Content -LiteralPath $RunnerPs1 -Value $Ps1Content -Encoding UTF8
 
 # Write VBS launcher in Unicode (UTF-16LE) so non-ASCII Windows paths are always preserved cleanly!
 $VbsContent = @"
 Set sh = CreateObject("WScript.Shell")
 sh.Run "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$RunnerPs1""", 0, False
 "@
-Set-Content -Path $RunnerVbs -Value $VbsContent -Encoding Unicode
+Set-Content -LiteralPath $RunnerVbs -Value $VbsContent -Encoding Unicode
 
 $Action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //NoLogo `"$RunnerVbs`""
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
@@ -118,4 +126,4 @@ try {
   }
 } catch {}
 
-Write-Host "[autostart] Installed silent logon task '$TaskName' -> $RunnerVbs (v1.0.6)"
+Write-Host "[autostart] Installed silent logon task '$TaskName' -> $RunnerVbs (v1.0.7)"

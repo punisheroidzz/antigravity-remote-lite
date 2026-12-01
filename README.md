@@ -1,4 +1,4 @@
-# Antigravity Remote Lite v1.0.6
+# Antigravity Remote Lite v1.0.7
 
 **[English](#english) · [Русский](#русский)**
 
@@ -25,22 +25,24 @@ The launcher automatically:
 2. Creates a safe local `bridge/bridge.config.local.json` from `bridge/bridge.config.example.json` (git-ignored).
 3. Installs and starts the hidden `AntigravityRemoteLiteBridge` background service.
 4. Opens the interactive terminal Setup Wizard with a crisp QR code and single-key actions:
-   - `[C]` Copy pairing key (`ag2://…`) directly to clipboard via stdin pipe (never written to disk)
+   - `[C]` Copy pairing link (`ag2://…`) directly to clipboard via stdin pipe (never written to disk)
+   - `[R]` Refresh QR and extend the 15-minute enrollment window
+   - `[D]` Unpair all paired devices immediately (revokes all devices, closes active sessions, and refreshes the QR card)
    - `[P]` Set or update an optional personal access password (PBKDF2-SHA256 600,000 iterations + Windows DPAPI)
    - `[L]` Copy encrypted discovery locator (`arl-loc://…`) for public APK password login
-   - `[R]` Refresh QR and extend the 15-minute enrollment window
    - `[U]` Check and install PC Bridge updates directly from GitHub Releases
-   - `[Q]` Close the wizard (Bridge keeps running silently in the background; double-click `Stop-Remote-Lite.cmd` anytime to cleanly stop the background service and tunnel)
+   - `[Q]` Close the wizard window (Bridge keeps running silently in the background; double-click `Stop-Remote-Lite.cmd` anytime to cleanly stop the background service and tunnel)
 
 #### Step 2 — Install the APK & Scan QR on Android
-1. Download `Antigravity Remote Lite v1.0.6` APK from **GitHub Releases** (or build your own via the repository's **GitHub Actions** workflow).
+1. Download `Antigravity Remote Lite v1.0.7` APK from **GitHub Releases** (or build your own via the repository's **GitHub Actions** workflow).
 2. Open the app on your Android phone and tap **Scan QR from PC** (or **Paste key from clipboard**).
 3. Your phone pairs over an ephemeral X25519 + ECDSA P-256 handshake and connects immediately.
 
 ---
 
-### What's Included in v1.0.6
+### What's Included in v1.0.7
 
+- **DPI-Safe Quick Tunnel & Rock-Solid QR Pairing:** Positive-evidence-only tunnel health probing (never kills a live `cloudflared` process on PC-side DPI/DoH timeouts or transient `502`/`503`/`504`), silent 2.5s Setup Wizard polling with zero tunnel churn or audit-log spam, fast Android `enroll/init` & `enroll/finish` retries with 15-second server-side finish idempotency, atomic post-auth LRU device eviction at `3/3` paired devices, and 1-key `[D] Unpair devices` in the Setup Wizard.
 - **Antigravity 2.36+ & High-Volume Chat Sync:** Dual-mode `JetboxSubscribeToSummaries` streaming + paginated `ListConversations` (`500+` chats across projects), on-demand lazy trajectory streams (`window.select`), virtualized Android drawer `LazyColumn`, and clean 1-click `Stop-Remote-Lite.cmd` daemon shutdown.
 - **Seamless PC + Phone Self-Updates & Android 12–15 Stability:** Coupled 1-tap Phone + PC auto-updates with SHA-256 verification and atomic rollback, Android 12–15 foreground service crash fix, and resilient Quick Tunnel HTTP 403 reconnect handling.
 
@@ -102,22 +104,24 @@ Released under the **MIT License** — see [LICENSE](./LICENSE).
 2. Создаст безопасный локальный `bridge/bridge.config.local.json` из `bridge/bridge.config.example.json` (файл исключён из Git).
 3. Установит и запустит скрытую фоновую службу `AntigravityRemoteLiteBridge`.
 4. Откроет интерактивный консольный мастер с QR-кодом и горячими клавишами:
-   - `[C]` Скопировать ключ привязки (`ag2://…`) в буфер обмена через stdin-канал (без записи на диск)
+   - `[C]` Скопировать ссылку привязки (`ag2://…`) в буфер обмена через stdin-канал (без записи на диск)
+   - `[R]` Обновить QR-код и продлить окно подключения на 15 минут
+   - `[D]` Отвязать все устройства (мгновенно отзывает старые устройства, закрывает активные сессии и обновляет карточку QR)
    - `[P]` Задать или изменить личный пароль доступа (PBKDF2-SHA256 600 000 итераций + Windows DPAPI)
    - `[L]` Скопировать код-локатор (`arl-loc://…`) для входа по паролю в публичном APK
-   - `[R]` Обновить QR-код и продлить окно подключения на 15 минут
    - `[U]` Проверить и установить обновление моста ПК с GitHub Releases
-   - `[Q]` Закрыть мастер (мост продолжит незаметно работать в фоне; чтобы полностью остановить службу и туннель, запустите `Stop-Remote-Lite.cmd`)
+   - `[Q]` Закрыть окно мастера (мост продолжит незаметно работать в фоне; чтобы полностью остановить службу и туннель, запустите `Stop-Remote-Lite.cmd`)
 
 #### Шаг 2 — Установите APK и отсканируйте QR на Android
-1. Скачайте `Antigravity Remote Lite v1.0.6` APK из **GitHub Releases** (или соберите свой APK в облаке через **GitHub Actions**).
+1. Скачайте `Antigravity Remote Lite v1.0.7` APK из **GitHub Releases** (или соберите свой APK в облаке через **GitHub Actions**).
 2. Откройте приложение на смартфоне и нажмите **«Сканировать QR с экрана ПК»** (или **«Вставить ключ из буфера»**).
 3. Телефон выполнит защищённую привязку (X25519 + ECDSA P-256) и сразу подключится к ноутбуку.
 
 ---
 
-### Основные возможности v1.0.6
+### Основные возможности v1.0.7
 
+- **Устойчивый Quick Tunnel и надёжная QR-привязка:** проверка живости туннеля только по положительным признакам отказа (живой `cloudflared` больше не перезапускается из-за таймаутов DoH/DPI или временных `502`/`503`/`504`), тихий 2,5-секундный опрос мастера без лишнего спама в аудит-лог и без срыва QR, быстрые повторы `enroll/init` и `enroll/finish` на Android с 15-секундной идемпотентностью на стороне моста, автоматическое атомарное замещение самого старого устройства при заполнении `3/3` после криптопроверки и клавиша `[D]` для мгновенной отвязки всех устройств.
 - **Поддержка Antigravity 2.36+ и сотен чатов:** потоковая синхронизация `JetboxSubscribeToSummaries` и пагинация `ListConversations` (`500+` диалогов по проектам), ленивая подгрузка выбранных чатов (`window.select`), виртуализированный список в Android-шторке и скрипт чистой остановки `Stop-Remote-Lite.cmd`.
 - **Автообновление ПК + телефона и стабильность Android 12–15:** совместное обновление телефона и ПК с проверкой SHA-256 и атомарным откатом, защита от краша фоновой службы на Android 12–15 и устойчивое переподключение при смене Quick Tunnel.
 

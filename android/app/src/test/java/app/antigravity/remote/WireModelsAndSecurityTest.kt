@@ -3098,4 +3098,23 @@ class WireModelsAndSecurityTest {
         )
         assertEquals(listOf("desk_dup_001", "desk_other_002"), dedupFiltered.map { it.windowId })
     }
+
+    @Test
+    fun v107EnrollTransientHttpRetryContract() {
+        assertEquals(2, BridgeClient.ENROLL_TRANSIENT_MAX_RETRIES)
+        assertEquals(1_200L, BridgeClient.ENROLL_TRANSIENT_RETRY_DELAY_MS)
+
+        for (transientCode in listOf(502, 503, 504, 530)) {
+            assertTrue(
+                "Expected HTTP $transientCode to be classified as transient enrollment retry status",
+                BridgeClient.isTransientEnrollHttpStatus(transientCode)
+            )
+        }
+        for (nonTransientCode in listOf(200, 204, 400, 401, 403, 404, 409, 429, 500)) {
+            assertFalse(
+                "Expected HTTP $nonTransientCode NOT to be classified as transient enrollment retry status",
+                BridgeClient.isTransientEnrollHttpStatus(nonTransientCode)
+            )
+        }
+    }
 }

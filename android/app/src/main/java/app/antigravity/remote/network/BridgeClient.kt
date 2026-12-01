@@ -48,6 +48,7 @@ import app.antigravity.remote.i18n.LanguagePreference
 import app.antigravity.remote.security.E2eeCrypto
 import app.antigravity.remote.security.SecuritySanitizer
 import app.antigravity.remote.security.TunnelDiscovery
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -1606,6 +1607,7 @@ class BridgeClient(
                         generatedKeyAlias = null
                     }
                     lastErr = enrollAttempt.exceptionOrNull()
+                    if (lastErr is CancellationException) throw lastErr
                     // Stop trying alternate URLs on explicit server policy rejections (403 locked / 409 cap / 429)
                     if (lastErr is EnrollmentTerminalException) {
                         return@withContext Result.failure(lastErr)
@@ -1634,7 +1636,7 @@ class BridgeClient(
 
     private class EnrollmentTerminalException(message: String) : IOException(message)
 
-    private fun performEnrollHandshakeOnEndpoint(
+    private suspend fun performEnrollHandshakeOnEndpoint(
         baseUrl: String,
         lanPin: String?,
         isRemote: Boolean,
@@ -1660,11 +1662,17 @@ class BridgeClient(
 
         try {
             val cPubB64 = E2eeCrypto.b64UrlEncode(E2eeCrypto.x25519PublicFromPrivate(cPriv))
-            val clientNonce = E2eeCrypto.b64UrlEncode(E2eeCrypto.randomBytes(16))
 
-            // Round 1: POST /api/auth/enroll/init (with 1 bounded skew retry on 401 + Date)
+            // Round 1: POST /api/auth/enroll/init
+            // - Up to 2 fast retries (1200ms delay) on transient Cloudflare/proxy HTTP 502/503/504/530
+            //   using a fresh clientNonce per attempt (prevents false 401 NONCE_REPLAY if edge dropped response).
+            // - Independent 1 bounded clock-skew retry on 401 + Date header.
             var initResp: EnrollInitResponseDto? = null
-            for (attempt in 0..1) {
+            var winningClientNonce = ""
+            var initTransientRetries = 0
+            var initSkewRetried = false
+            while (initResp == null) {
+                val clientNonce = E2eeCrypto.b64UrlEncode(E2eeCrypto.randomBytes(16))
                 val tsMs = currentAdjustedTimeMs()
                 val initTag = E2eeCrypto.computeEnrollInitTag(kAuth, keyId, cPubB64, clientNonce, tsMs)
                 val initBodyStr = WireJson.encodeToString(
@@ -1686,17 +1694,28 @@ class BridgeClient(
                     .post(initBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
                     .build()
 
+                var shouldDelayRetry = false
                 client.newCall(initReq).execute().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
+                        winningClientNonce = clientNonce
                         initResp = WireJson.decodeFromString(EnrollInitResponseDto.serializer(), bodyStr)
-                    } else if (resp.code == 401 && attempt == 0 && applyClampedDateSkewFrom401(resp)) {
+                    } else if (resp.code == 401 && !initSkewRetried && applyClampedDateSkewFrom401(resp)) {
                         // Retry once with clamped clock offset
+                        initSkewRetried = true
+                    } else if (
+                        isTransientEnrollHttpStatus(resp.code) &&
+                        initTransientRetries < ENROLL_TRANSIENT_MAX_RETRIES
+                    ) {
+                        initTransientRetries++
+                        shouldDelayRetry = true
                     } else {
                         throw mapEnrollmentHttpError(resp.code, bodyStr)
                     }
                 }
-                if (initResp != null) break
+                if (shouldDelayRetry) {
+                    delay(ENROLL_TRANSIENT_RETRY_DELAY_MS)
+                }
             }
 
             val r1 = initResp ?: throw IOException("Сервер не ответил на шаг инициализации")
@@ -1707,7 +1726,7 @@ class BridgeClient(
                 keyId = keyId,
                 cPubB64Url = cPubB64,
                 sPubB64Url = r1.sPub,
-                clientNonceB64Url = clientNonce,
+                clientNonceB64Url = winningClientNonce,
                 serverNonceB64Url = r1.serverNonce
             )
             enrollKeys = E2eeCrypto.deriveEnrollKeys(dh, mk, transcript)
@@ -1742,7 +1761,8 @@ class BridgeClient(
                 ctB64Url = reqCtB64u
             )
 
-            // Round 2: POST /api/auth/enroll/finish
+            // Round 2: POST /api/auth/enroll/finish (with up to 2 fast 1200ms retries on transient 502/503/504/530;
+            // pairs with Bridge's 15s finish idempotency cache so edge-dropped 200 responses still succeed cleanly)
             val finishBodyStr = WireJson.encodeToString(
                 EnrollFinishRequestDto.serializer(),
                 EnrollFinishRequestDto(
@@ -1760,19 +1780,39 @@ class BridgeClient(
                 .post(finishBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            val encryptedResp = client.newCall(finishReq).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw mapEnrollmentHttpError(resp.code, bodyStr)
+            var encryptedResp: EnrollFinishEncryptedResponseDto? = null
+            var finishTransientRetries = 0
+            while (encryptedResp == null) {
+                var shouldDelayRetry = false
+                client.newCall(finishReq).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful) {
+                        encryptedResp = WireJson.decodeFromString(
+                            EnrollFinishEncryptedResponseDto.serializer(),
+                            bodyStr
+                        )
+                    } else if (
+                        isTransientEnrollHttpStatus(resp.code) &&
+                        finishTransientRetries < ENROLL_TRANSIENT_MAX_RETRIES
+                    ) {
+                        finishTransientRetries++
+                        shouldDelayRetry = true
+                    } else {
+                        throw mapEnrollmentHttpError(resp.code, bodyStr)
+                    }
                 }
-                WireJson.decodeFromString(EnrollFinishEncryptedResponseDto.serializer(), bodyStr)
+                if (shouldDelayRetry) {
+                    delay(ENROLL_TRANSIENT_RETRY_DELAY_MS)
+                }
             }
+            val finalEncryptedResp = encryptedResp
+                ?: throw IOException("Сервер не ответил на шаг завершения регистрации")
 
             val decryptedJson = E2eeCrypto.decryptEnrollResponse(
                 kWrap = enrollKeys.kWrap,
                 challengeId = r1.challengeId,
-                ivB64Url = encryptedResp.iv,
-                ctB64Url = encryptedResp.ct
+                ivB64Url = finalEncryptedResp.iv,
+                ctB64Url = finalEncryptedResp.ct
             )
             val finishData = WireJson.decodeFromString(EnrollFinishPlainResponseDto.serializer(), decryptedJson)
             require(finishData.deviceId.isNotBlank() && finishData.serverIdPub.isNotBlank()) {
@@ -2761,10 +2801,15 @@ class BridgeClient(
         private const val MAX_WS_TEXT_BYTES = 393_216       // 384 KiB outer wire frame cap (#14 §3)
         private const val MAX_WS_PLAINTEXT_BYTES = 262_144  // 256 KiB decrypted envelope cap
         private const val MAX_APK_UPDATE_BYTES = 50L * 1024L * 1024L // 50 MiB RT-V3-P4-01 cap
+        internal const val ENROLL_TRANSIENT_MAX_RETRIES = 2
+        internal const val ENROLL_TRANSIENT_RETRY_DELAY_MS = 1_200L
         internal const val PUBLIC_GITHUB_RELEASES_API_URL =
             "https://api.github.com/repos/punisheroidzz/antigravity-remote-lite/releases/latest"
         internal const val ALLOWED_PUBLIC_GITHUB_DOWNLOAD_PREFIX =
             "https://github.com/punisheroidzz/antigravity-remote-lite/releases/download/"
+
+        internal fun isTransientEnrollHttpStatus(code: Int): Boolean =
+            code == 502 || code == 503 || code == 504 || code == 530
 
         internal fun compareSemverVersions(remote: String, local: String): Int {
             fun parseParts(raw: String): List<Int>? {

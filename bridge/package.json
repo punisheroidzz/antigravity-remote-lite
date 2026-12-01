@@ -1,6 +1,6 @@
 {
   "name": "antigravity-remote-lite-bridge",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "private": true,
   "type": "module",
   "description": "Local Windows Node.js ACP & Swarm bridge for Antigravity Remote Lite",

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
@@ -6,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import {
   AcpManager,
   buildThoughtGroupSummary,
@@ -58,6 +60,7 @@ import {
   EMPTY_SHA256_HEX,
   encryptAes256GcmB64Url,
   exportX25519PublicKeyRaw,
+  generateX25519Keypair,
   importX25519PrivateKeyRaw,
   parseLocatorUriV3,
   parseSetupUri,
@@ -104,6 +107,7 @@ import { normalizeWindowsToolPath, Redactor } from '../src/redactor.js';
 import {
   computeDeterministicSasCode,
   constantTimeEqualString,
+  EnrollmentManager,
   ensureLanTlsCert,
   fireWindowsEnrollmentToast,
   fireWindowsSecurityToast,
@@ -2758,7 +2762,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       isTty: false,
       qrRenderer: async () => '██ MOCK QR ██',
     });
-    assert.ok(onceOutput.includes('v1.0.6'));
+    assert.ok(onceOutput.includes('v1.0.7'));
     assert.ok(onceOutput.includes('DemoPC'));
     assert.ok(onceOutput.includes('██ MOCK QR ██'));
     assert.equal(onceOutput.includes(sampleSetupUri), false, 'Never print plaintext ag2:// URI to stdout');
@@ -2973,6 +2977,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     assert.equal(deriveSyntheticVersionCode('1.0.4'), 15);
     assert.equal(deriveSyntheticVersionCode('1.0.5'), 16);
     assert.equal(deriveSyntheticVersionCode('1.0.6'), 17);
+    assert.equal(deriveSyntheticVersionCode('1.0.7'), 18);
 
     const payloadBytes = Buffer.from('verified-apk-payload-bytes', 'utf8');
     const shaHex = crypto.createHash('sha256').update(payloadBytes).digest('hex');
@@ -3022,5 +3027,672 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
         ),
       /SHA-256 checksum mismatch/i
     );
+  });
+
+  it('v1.0.7 setup-cli uses ?poll=1 on background ticks, ?refresh=1 on [R], and [D] Unpair devices with updated footer', async () => {
+    const tmpDir = makeTempDir('setup-cli-v107');
+    const secret = 'test-admin-secret-v107-abcdef';
+    fs.writeFileSync(path.join(tmpDir, 'admin.json'), JSON.stringify({ port: 43219, secret }), 'utf8');
+
+    const sampleSetupUri = 'ag2://0123456789abcdef0123456789abcdef/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+    const sampleLocatorUri = 'arl-loc://v3/0123456789abcdef0123456789abcdef/alice/BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB/CCCC';
+    let activeV2Count = 3;
+    const seenUrls: string[] = [];
+    let revokeAllCalls = 0;
+    let revokeSecretHeader = '';
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      seenUrls.push(url);
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      if (url.includes('/admin/setup-card/data')) {
+        return new Response(
+          JSON.stringify({
+            setupUri: sampleSetupUri,
+            keyId: '1122334455667788',
+            serverName: 'TestPC-v107',
+            enrollmentOpen: true,
+            keepEnrollmentAlwaysOpen: false,
+            enrollmentWindowExpiresAt: activeV2Count === 0 ? 0 : Date.now() + 900_000,
+            maxPairedDevices: 3,
+            activeV2Count,
+            hasPassword: true,
+            lanReady: true,
+            tunnelReady: true,
+            locatorUri: sampleLocatorUri,
+            devices: [],
+          } satisfies SetupCardDataResponse),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.includes('/admin/devices/revoke') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { all?: boolean };
+        assert.equal(body.all, true);
+        revokeSecretHeader = headers['X-Bridge-Admin'] ?? '';
+        revokeAllCalls += 1;
+        const prev = activeV2Count;
+        activeV2Count = 0;
+        return new Response(
+          JSON.stringify({ ok: true, revokedCount: prev, disconnectedSockets: prev > 0 ? 1 : 0 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      return new Response('Not found', { status: 404 });
+    };
+
+    const fakeStdin = Object.assign(new EventEmitter(), {
+      isTTY: true,
+      isRaw: false,
+      setRawMode(v: boolean) {
+        this.isRaw = v;
+        return this;
+      },
+      resume() {
+        return this;
+      },
+      pause() {
+        return this;
+      },
+    }) as unknown as NodeJS.ReadStream;
+
+    let ttyOutput = '';
+    const cliPromise = runSetupCli(['--data-dir', tmpDir], {
+      fetchImpl: mockFetch,
+      stdin: fakeStdin,
+      stdout: { write: (s: string) => { ttyOutput += s; return true; } },
+      isTty: true,
+      qrRenderer: async () => '██ QR ██',
+      pollIntervalMs: 35,
+    });
+
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    await sleep(95); // allow >= 1 background ?poll=1 tick
+    fakeStdin.emit('data', Buffer.from('d'));
+    await sleep(45);
+    fakeStdin.emit('data', Buffer.from('r'));
+    await sleep(45);
+    fakeStdin.emit('data', Buffer.from('q'));
+    await cliPromise;
+
+    assert.equal(seenUrls[0], 'http://127.0.0.1:43219/admin/setup-card/data', 'Initial open uses bare endpoint');
+    assert.ok(
+      seenUrls.some((u) => u.endsWith('/admin/setup-card/data?poll=1')),
+      `Background poll and [D] refresh must use ?poll=1 (seen: ${seenUrls.join(', ')})`
+    );
+    assert.ok(
+      seenUrls.some((u) => u.endsWith('/admin/setup-card/data?refresh=1')),
+      'Pressing [R] must call ?refresh=1'
+    );
+    assert.equal(revokeAllCalls, 1);
+    assert.equal(revokeSecretHeader, secret);
+    assert.ok(ttyOutput.includes('Unpaired 3 devices (disconnected 1 active session)'));
+    assert.ok(ttyOutput.includes('Paired devices  : 0 / 3'));
+    assert.ok(ttyOutput.includes('[C] Copy pairing link'));
+    assert.ok(ttyOutput.includes('[R] Refresh QR'));
+    assert.ok(ttyOutput.includes('[D] Unpair devices'));
+    assert.ok(ttyOutput.includes('[P] Set password'));
+    assert.ok(ttyOutput.includes('[L] Copy locator code'));
+    assert.ok(ttyOutput.includes('[U] Check updates'));
+    assert.ok(ttyOutput.includes('[Q] Close window'));
+    assert.equal(/\bvpn\b/i.test(ttyOutput), false, 'Never render word VPN in setup CLI');
+  });
+
+  it('v1.0.7 EnrollmentManager keepAliveEnrollmentWindow (0 audit spam, respects auto-lock) & 15s handleEnrollFinish idempotency cache', async () => {
+    const tmpDir = makeTempDir('enroll-v107-idemp');
+    const storage = new BridgeStorage(tmpDir, { skipAcl: true });
+    const identity = new BridgeIdentityStore(tmpDir, { skipDpapi: true });
+    const mgr = new EnrollmentManager(storage, identity, 'IdempPC', {
+      maxPairedDevices: 3,
+      autoLockAfterPair: true,
+      enableToast: false,
+    });
+
+    const countAudit = (eventType: string): number => {
+      const db = new DatabaseSync(storage.dbPath, { readOnly: true });
+      try {
+        const row = db
+          .prepare('SELECT COUNT(*) AS cnt FROM audit_log WHERE event_type = ?')
+          .get(eventType) as { cnt?: number };
+        return Number(row?.cnt ?? 0);
+      } finally {
+        db.close();
+      }
+    };
+
+    try {
+      const t0 = 1_800_000_000_000;
+
+      // 1. keepAliveEnrollmentWindow respects explicit locked state (expiresAt === 0)
+      assert.equal(mgr.getEnrollmentWindowExpiresAt(), 0);
+      assert.equal(mgr.keepAliveEnrollmentWindow(15 * 60_000, 10 * 60_000, t0), 0);
+      assert.equal(countAudit('enroll.window_opened'), 0);
+
+      // 2. Open once (1 audit row), poll at +2.5s (no change), poll at +6m (silently extends to +21m, 0 new audit rows!)
+      const openedAt = mgr.openEnrollmentWindow(15 * 60_000, t0);
+      assert.equal(openedAt, t0 + 15 * 60_000);
+      assert.equal(countAudit('enroll.window_opened'), 1);
+
+      assert.equal(mgr.keepAliveEnrollmentWindow(15 * 60_000, 10 * 60_000, t0 + 2_500), openedAt);
+      const extended = mgr.keepAliveEnrollmentWindow(15 * 60_000, 10 * 60_000, t0 + 6 * 60_000);
+      assert.equal(extended, t0 + 21 * 60_000);
+      assert.equal(countAudit('enroll.window_opened'), 1, 'Silent keepAlive MUST write 0 new enroll.window_opened rows');
+
+      // Active wizard polling regularly (<10m remaining) stays open >15m silently with 0 audit rows
+      const extended2 = mgr.keepAliveEnrollmentWindow(15 * 60_000, 10 * 60_000, t0 + 12 * 60_000);
+      assert.equal(extended2, t0 + 27 * 60_000);
+      assert.equal(countAudit('enroll.window_opened'), 1);
+
+      // RT-V107-02: Naturally expired window (now >= expiresAt) MUST NOT be silently resurrected!
+      assert.equal(mgr.keepAliveEnrollmentWindow(15 * 60_000, 10 * 60_000, t0 + 27 * 60_000), 0);
+      assert.equal(mgr.getEnrollmentWindowExpiresAt(), 0);
+      assert.equal(countAudit('enroll.window_opened'), 1);
+      // Re-open explicitly for subsequent enrollment steps
+      mgr.openEnrollmentWindow(15 * 60_000, t0, { silent: true });
+
+      // Helper to build a valid signed enroll/init + enroll/finish pair
+      const mk = identity.getMasterKey();
+      const keyId = deriveMasterKeyId(mk);
+      const kAuth = deriveEnrollAuthKey(mk, keyId);
+      const buildFinishRequest = (deviceName: string, nowMs: number) => {
+        const cEph = generateX25519Keypair();
+        const clientNonce = crypto.randomBytes(16).toString('base64url');
+        const initTag = computeEnrollInitTag(kAuth, keyId, cEph.pubB64Url, clientNonce, nowMs);
+        const initRes = mgr.handleEnrollInit(
+          { v: 2, keyId, cPub: cEph.pubB64Url, clientNonce, ts: nowMs, initTag },
+          '127.0.0.1',
+          t0 - 10_000,
+          nowMs
+        );
+        assert.equal(initRes.ok, true);
+        if (!initRes.ok) throw new Error('init failed');
+        const dh = computeX25519SharedSecret(cEph.priv, Buffer.from(initRes.data.sPub, 'base64url'));
+        const transcript = buildEnrollTranscript({
+          keyId,
+          cPub: cEph.pubB64Url,
+          sPub: initRes.data.sPub,
+          clientNonce,
+          serverNonce: initRes.data.serverNonce,
+        });
+        const sess = deriveEnrollSessionKeys(dh, mk, transcript);
+        const devEc = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+        const devPubB64 = devEc.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+        const enc = encryptAes256GcmB64Url(
+          sess.kWrap,
+          JSON.stringify({ deviceName, devicePubKey: devPubB64, authScheme: 'ecdsa_p256_v2' }),
+          `arl-enroll-req-v2|${initRes.data.challengeId}`
+        );
+        const clientProof = computeEnrollClientProof(sess.kC2S, transcript, enc.iv, enc.ct);
+        return {
+          body: { challengeId: initRes.data.challengeId, iv: enc.iv, ct: enc.ct, clientProof },
+          kWrap: sess.kWrap,
+        };
+      };
+
+      // 3. In-flight deduplication + 15s idempotency cache hit + tamper rejection + 15s TTL expiry
+      let syncCalls = 0;
+      let releaseSync!: () => void;
+      const syncGate = new Promise<void>((resolve) => {
+        releaseSync = resolve;
+      });
+      const req1 = buildFinishRequest('RetryPhone-1', t0 + 100);
+
+      const p1 = mgr.handleEnrollFinish(
+        req1.body,
+        {
+          lanUrl: 'https://192.168.1.50:8788',
+          lanSpkiSha256: 'sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+          syncDiscovery: async () => {
+            syncCalls += 1;
+            await syncGate;
+            return { discoveryUrl: 'https://api.github.com/gists/0123456789abcdef0123456789abcdef', discoverySeq: 7 };
+          },
+          onLegacyRevoked: () => {},
+        },
+        t0 + 100
+      );
+      // Concurrent retry arrives while syncDiscovery() is still awaiting!
+      const p2 = mgr.handleEnrollFinish(
+        req1.body,
+        {
+          lanUrl: null,
+          lanSpkiSha256: null,
+          syncDiscovery: async () => {
+            syncCalls += 1;
+            return { discoveryUrl: null, discoverySeq: 0 };
+          },
+          onLegacyRevoked: () => {},
+        },
+        t0 + 500
+      );
+      releaseSync();
+      const [res1, res2] = await Promise.all([p1, p2]);
+      assert.equal(res1.ok, true);
+      assert.equal(res2.ok, true);
+      if (!res1.ok || !res2.ok) throw new Error('expected ok');
+      assert.equal(syncCalls, 1, 'In-flight retry must share syncDiscovery and not run twice');
+      assert.equal(res2.data.deviceId, res1.data.deviceId);
+      assert.equal(res2.data.iv, res1.data.iv);
+      assert.equal(res2.data.ct, res1.data.ct);
+      assert.equal(storage.countActiveV2Devices(), 1, 'Retry must NOT create a second device');
+
+      // RT-AUTH-02 autoLockAfterPair locked window -> keepAliveEnrollmentWindow MUST stay 0!
+      assert.equal(mgr.getEnrollmentWindowExpiresAt(), 0);
+      assert.equal(mgr.keepAliveEnrollmentWindow(15 * 60_000, 10 * 60_000, t0 + 1_000), 0);
+
+      // Exact post-commit retry within 15s (e.g. +1.2s after Cloudflare 502/504) -> cached 200!
+      const res3 = await mgr.handleEnrollFinish(
+        req1.body,
+        {
+          lanUrl: null,
+          lanSpkiSha256: null,
+          syncDiscovery: async () => {
+            syncCalls += 1;
+            return { discoveryUrl: null, discoverySeq: 0 };
+          },
+          onLegacyRevoked: () => {},
+        },
+        t0 + 1_300
+      );
+      assert.equal(res3.ok, true);
+      if (!res3.ok) throw new Error('expected cached ok');
+      assert.equal(syncCalls, 1);
+      assert.equal(res3.data.deviceId, res1.data.deviceId);
+      assert.equal(res3.data.ct, res1.data.ct);
+      assert.equal(storage.countActiveV2Devices(), 1);
+      // Verify cached response still decrypts cleanly with original kWrap
+      const plain3 = JSON.parse(
+        decryptAes256GcmB64Url(req1.kWrap, res3.data.iv, res3.data.ct, `arl-enroll-resp-v2|${req1.body.challengeId}`)
+      ) as { deviceId: string; discoverySeq: number };
+      assert.equal(plain3.deviceId, res1.data.deviceId);
+      assert.equal(plain3.discoverySeq, 7);
+
+      // Mismatched clientProof / ct for completed challengeId -> 404 CHALLENGE_NOT_FOUND
+      const tampered = await mgr.handleEnrollFinish(
+        { ...req1.body, clientProof: `${req1.body.clientProof}x` },
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 0 }), onLegacyRevoked: () => {} },
+        t0 + 2_000
+      );
+      assert.equal(tampered.ok, false);
+      if (!tampered.ok) {
+        assert.equal(tampered.status, 404);
+        assert.equal(tampered.code, 'CHALLENGE_NOT_FOUND');
+      }
+
+      // Expired (>15_000ms) -> purged on access -> 404 CHALLENGE_NOT_FOUND
+      const expired = await mgr.handleEnrollFinish(
+        req1.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 0 }), onLegacyRevoked: () => {} },
+        t0 + 100 + 15_001
+      );
+      assert.equal(expired.ok, false);
+      if (!expired.ok) {
+        assert.equal(expired.status, 404);
+        assert.equal(expired.code, 'CHALLENGE_NOT_FOUND');
+      }
+
+      // 4. Revoking a freshly enrolled device invalidates its 15s idempotency entry immediately
+      mgr.openEnrollmentWindow(15 * 60_000, t0 + 20_000);
+      const req2 = buildFinishRequest('RevokedPhone', t0 + 20_100);
+      const revFirst = await mgr.handleEnrollFinish(
+        req2.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 1 }), onLegacyRevoked: () => {} },
+        t0 + 20_100
+      );
+      assert.equal(revFirst.ok, true);
+      if (!revFirst.ok) throw new Error('expected ok');
+      storage.revokeDevice(revFirst.data.deviceId);
+      const revRetry = await mgr.handleEnrollFinish(
+        req2.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 1 }), onLegacyRevoked: () => {} },
+        t0 + 21_000
+      );
+      assert.equal(revRetry.ok, false);
+      if (!revRetry.ok) {
+        assert.equal(revRetry.status, 404);
+        assert.equal(revRetry.code, 'CHALLENGE_NOT_FOUND');
+      }
+
+      // 5. RT-V107-01: Pre-issued sibling challenges cannot bypass autoLockAfterPair, explicit lock, or natural expiry
+      const rt1Time = t0 + 25_000;
+      mgr.openEnrollmentWindow(60_000, rt1Time, { silent: true });
+      const sibA = buildFinishRequest('Sibling-A', rt1Time + 100);
+      const sibB = buildFinishRequest('Sibling-B', rt1Time + 200);
+      const sibARes = await mgr.handleEnrollFinish(
+        sibA.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 2 }), onLegacyRevoked: () => {} },
+        rt1Time + 300
+      );
+      assert.equal(sibARes.ok, true);
+      // Sibling-B was invalidated when Sibling-A triggered autoLockAfterPair
+      const sibBRes = await mgr.handleEnrollFinish(
+        sibB.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 3 }), onLegacyRevoked: () => {} },
+        rt1Time + 400
+      );
+      assert.equal(sibBRes.ok, false);
+      if (!sibBRes.ok) {
+        assert.ok(sibBRes.status === 403 || sibBRes.status === 404);
+      }
+      // Sibling-A's own 15s idempotent retry STILL succeeds cleanly after autoLockAfterPair!
+      const sibARetry = await mgr.handleEnrollFinish(
+        sibA.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 99 }), onLegacyRevoked: () => {} },
+        rt1Time + 1_500
+      );
+      assert.equal(sibARetry.ok, true);
+
+      // Explicit lockEnrollmentWindow() clears pre-issued challenge
+      mgr.openEnrollmentWindow(60_000, rt1Time + 2_000, { silent: true });
+      const lockedCh = buildFinishRequest('LockedOutPhone', rt1Time + 2_100);
+      mgr.lockEnrollmentWindow();
+      const lockedRes = await mgr.handleEnrollFinish(
+        lockedCh.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 4 }), onLegacyRevoked: () => {} },
+        rt1Time + 2_200
+      );
+      assert.equal(lockedRes.ok, false);
+
+      // Natural expiry between init and finish (challenge still inside 30s TTL, window expired at +30s) -> 403 ENROLLMENT_DISABLED
+      mgr.openEnrollmentWindow(30_000, rt1Time + 3_000, { silent: true });
+      const expWinReq = buildFinishRequest('ExpiredWinPhone', rt1Time + 32_000);
+      const expWinRes = await mgr.handleEnrollFinish(
+        expWinReq.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 5 }), onLegacyRevoked: () => {} },
+        rt1Time + 33_500 // 1.5s after init (<30s challenge TTL), but 500ms past window expiry!
+      );
+      assert.equal(expWinRes.ok, false);
+      if (!expWinRes.ok) {
+        assert.equal(expWinRes.status, 403);
+        assert.equal(expWinRes.code, 'ENROLLMENT_DISABLED');
+      }
+
+      // 6. RT-V107-04: Mid-flight clearPendingChallenges() (setup-key rotation) prevents caching & rejects waiters/replays
+      const rt4Time = t0 + 70_000;
+      mgr.openEnrollmentWindow(60_000, rt4Time, { silent: true });
+      const rotReq = buildFinishRequest('MidFlightRotatePhone', rt4Time + 100);
+      let releaseRotSync!: () => void;
+      const rotGate = new Promise<void>((resolve) => {
+        releaseRotSync = resolve;
+      });
+      const rotPrimary = mgr.handleEnrollFinish(
+        rotReq.body,
+        {
+          lanUrl: null,
+          lanSpkiSha256: null,
+          syncDiscovery: async () => {
+            await rotGate;
+            return { discoveryUrl: null, discoverySeq: 6 };
+          },
+          onLegacyRevoked: () => {},
+        },
+        rt4Time + 100
+      );
+      const rotWaiter = mgr.handleEnrollFinish(
+        rotReq.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 6 }), onLegacyRevoked: () => {} },
+        rt4Time + 200
+      );
+      mgr.clearPendingChallenges(); // simulates POST /admin/setup-key/rotate mid-flight
+      releaseRotSync();
+      const [rotPrimaryRes, rotWaiterRes] = await Promise.all([rotPrimary, rotWaiter]);
+      assert.equal(rotPrimaryRes.ok, true);
+      assert.equal(rotWaiterRes.ok, false, 'Concurrent waiter must fail after mid-flight setup-key rotation');
+      const rotPostReplay = await mgr.handleEnrollFinish(
+        rotReq.body,
+        { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 6 }), onLegacyRevoked: () => {} },
+        rt4Time + 500
+      );
+      assert.equal(rotPostReplay.ok, false, 'Post-rotation replay must return 404 (not cached across epoch bump)');
+      if (!rotPostReplay.ok) {
+        assert.equal(rotPostReplay.status, 404);
+        assert.equal(rotPostReplay.code, 'CHALLENGE_NOT_FOUND');
+      }
+
+      // 7. Bounded cache cap (max 32 entries): 33rd completion evicts oldest entry even while all 33 devices remain active
+      const capTmpDir = makeTempDir('enroll-v107-cap32');
+      const capStorage = new BridgeStorage(capTmpDir, { skipAcl: true });
+      const capIdentity = new BridgeIdentityStore(capTmpDir, { skipDpapi: true });
+      const capMgr = new EnrollmentManager(capStorage, capIdentity, 'Cap32PC', {
+        maxPairedDevices: 40,
+        autoLockAfterPair: false,
+        enableToast: false,
+      });
+      try {
+        const capMk = capIdentity.getMasterKey();
+        const capKeyId = deriveMasterKeyId(capMk);
+        const capKAuth = deriveEnrollAuthKey(capMk, capKeyId);
+        const capReqs: Array<{ challengeId: string; iv: string; ct: string; clientProof: string }> = [];
+        const capStart = t0 + 40_000;
+        capMgr.openEnrollmentWindow(15 * 60_000, capStart);
+        for (let i = 0; i < 33; i++) {
+          const ts = capStart + i * 100; // 10 req/s (< 20 req/s CPU bucket), total 3.3s (< 15s TTL)
+          const cEph = generateX25519Keypair();
+          const clientNonce = crypto.randomBytes(16).toString('base64url');
+          const initTag = computeEnrollInitTag(capKAuth, capKeyId, cEph.pubB64Url, clientNonce, ts);
+          const initRes = capMgr.handleEnrollInit(
+            { v: 2, keyId: capKeyId, cPub: cEph.pubB64Url, clientNonce, ts, initTag },
+            '127.0.0.1',
+            t0 - 10_000,
+            ts
+          );
+          assert.equal(initRes.ok, true);
+          if (!initRes.ok) throw new Error('cap init failed');
+          const dh = computeX25519SharedSecret(cEph.priv, Buffer.from(initRes.data.sPub, 'base64url'));
+          const transcript = buildEnrollTranscript({
+            keyId: capKeyId,
+            cPub: cEph.pubB64Url,
+            sPub: initRes.data.sPub,
+            clientNonce,
+            serverNonce: initRes.data.serverNonce,
+          });
+          const sess = deriveEnrollSessionKeys(dh, capMk, transcript);
+          const devEc = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+          const devPubB64 = devEc.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+          const enc = encryptAes256GcmB64Url(
+            sess.kWrap,
+            JSON.stringify({ deviceName: `CapPhone-${i}`, devicePubKey: devPubB64, authScheme: 'ecdsa_p256_v2' }),
+            `arl-enroll-req-v2|${initRes.data.challengeId}`
+          );
+          const clientProof = computeEnrollClientProof(sess.kC2S, transcript, enc.iv, enc.ct);
+          const body = { challengeId: initRes.data.challengeId, iv: enc.iv, ct: enc.ct, clientProof };
+          const fin = await capMgr.handleEnrollFinish(
+            body,
+            { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: i }), onLegacyRevoked: () => {} },
+            ts
+          );
+          assert.equal(fin.ok, true);
+          capReqs.push(body);
+        }
+        assert.equal(capStorage.countActiveV2Devices(), 33, 'All 33 devices must stay active to isolate 32-entry cache cap');
+        const checkTs = capStart + 4_000;
+        const evictedFirst = await capMgr.handleEnrollFinish(
+          capReqs[0],
+          { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 0 }), onLegacyRevoked: () => {} },
+          checkTs
+        );
+        assert.equal(evictedFirst.ok, false, 'Oldest entry (#0) must be evicted once cache exceeds 32 entries');
+        const keptSecond = await capMgr.handleEnrollFinish(
+          capReqs[1],
+          { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 0 }), onLegacyRevoked: () => {} },
+          checkTs
+        );
+        assert.equal(keptSecond.ok, true, 'Entry #1 must still be cached (32 entries retained)');
+        const newestHit = await capMgr.handleEnrollFinish(
+          capReqs[32],
+          { lanUrl: null, lanSpkiSha256: null, syncDiscovery: async () => ({ discoveryUrl: null, discoverySeq: 0 }), onLegacyRevoked: () => {} },
+          checkTs
+        );
+        assert.equal(newestHit.ok, true, 'Newest entry (#32) must still be cached');
+      } finally {
+        capStorage.close();
+      }
+    } finally {
+      storage.close();
+    }
+  });
+
+  it('v1.0.7 Start-Remote-Lite.cmd 30s startup wait & install-autostart.ps1 bridge.pid duplicate-spawn guard', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+    const launcherPath = path.join(repoRoot, 'Start-Remote-Lite.cmd');
+    const autostartPath = path.join(repoRoot, 'bridge', 'scripts', 'install-autostart.ps1');
+
+    const launcher = fs.readFileSync(launcherPath, 'utf8');
+    const autostart = fs.readFileSync(autostartPath, 'utf8');
+
+    // 1. Start-Remote-Lite.cmd invariants: v1.0.7, full 30s wait (60 x 500ms), 6s (WAIT_COUNT==12) fallback gated by :is_bridge_booting
+    assert.ok(launcher.includes('v1.0.7'), 'Start-Remote-Lite.cmd must carry v1.0.7');
+    assert.ok(launcher.includes('if %WAIT_COUNT% GEQ 60 goto :wait_timeout'), 'Must wait full 60 x 500ms = 30s');
+    assert.ok(launcher.includes('within 30 seconds'), 'Timeout error message must report 30 seconds');
+    assert.equal(launcher.includes('within 15 seconds'), false, 'No 15-second startup timeout may remain');
+    assert.equal(launcher.includes('"%WAIT_COUNT%"=="6"'), false, 'Must not kick fallback prematurely at 3s (WAIT_COUNT==6)');
+    assert.ok(launcher.includes('"%WAIT_COUNT%"=="12"'), 'Fallback kick must occur at 6s (WAIT_COUNT==12)');
+    assert.ok(launcher.includes('call :is_bridge_booting'), 'Fallback kick must check :is_bridge_booting');
+    assert.ok(
+      launcher.includes(':is_bridge_booting') &&
+        launcher.includes('ARL_CHECK_ADMIN') &&
+        launcher.includes('ARL_CHECK_PID') &&
+        launcher.includes('Get-CimInstance Win32_Process') &&
+        launcher.includes("Name -ieq 'node.exe'") &&
+        launcher.includes("CommandLine -match 'dist[/\\\\]src[/\\\\]index\\.js'"),
+      ':is_bridge_booting must verify live Bridge node.exe (dist/src/index.js) across both admin.json and bridge.pid'
+    );
+
+    // 2. install-autostart.ps1 invariants: v1.0.7, RT-V107-05 Win32_Process CommandLine check, RT-V107-06 -LiteralPath
+    assert.ok(autostart.includes('(v1.0.7)'), 'install-autostart.ps1 must carry (v1.0.7)');
+    assert.ok(autostart.includes("Join-Path $DataDir 'bridge.pid'"), 'install-autostart.ps1 must define $BridgePidJson');
+    assert.ok(
+      autostart.includes('foreach (`$markerPath in @(`$adminPath, `$pidPath))') &&
+        autostart.includes('Get-CimInstance Win32_Process') &&
+        autostart.includes("Name -ieq 'node.exe'") &&
+        autostart.includes("CommandLine -match 'dist[/\\\\]src[/\\\\]index\\.js'"),
+      'Generated run-bridge-daemon.ps1 must guard against duplicate spawn using Win32_Process CommandLine on both admin.json and bridge.pid'
+    );
+    assert.ok(
+      autostart.includes('Set-Location -LiteralPath') &&
+        autostart.includes('Out-File -LiteralPath') &&
+        autostart.includes('Set-Content -LiteralPath') &&
+        autostart.includes('Get-Content -LiteralPath'),
+      'install-autostart.ps1 must use -LiteralPath for wildcard-safe paths containing [ or ] (RT-V107-06)'
+    );
+
+    // 3. On Windows: validate PowerShell AST syntax, exercise exact guard predicate (RT-V107-05), and verify [ ] paths (RT-V107-06)
+    if (process.platform === 'win32') {
+      const parseScript = [
+        '$errs = $null;',
+        '$null = [System.Management.Automation.Language.Parser]::ParseFile($env:ARL_TEST_PS1, [ref]$null, [ref]$errs);',
+        'if ($errs -and $errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }',
+      ].join(' ');
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', parseScript],
+        {
+          env: { ...process.env, ARL_TEST_PS1: autostartPath },
+          stdio: 'pipe',
+          windowsHide: true,
+        }
+      );
+
+      // Extract the exact PowerShell guard snippet from Start-Remote-Lite.cmd :is_bridge_booting and verify all 6 cases!
+      const cmdMatch = launcher.match(
+        /:is_bridge_booting[\s\S]*?powershell\.exe[^\r\n]*-Command\s+"([^"]+)"/i
+      );
+      assert.ok(cmdMatch, 'Expected PowerShell guard command in :is_bridge_booting');
+      const guardCmd = cmdMatch![1];
+
+      const runGuard = (adminFile: string, pidFile: string): number => {
+        try {
+          execFileSync(
+            'powershell.exe',
+            ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', guardCmd],
+            {
+              env: { ...process.env, ARL_CHECK_ADMIN: adminFile, ARL_CHECK_PID: pidFile },
+              stdio: 'pipe',
+              windowsHide: true,
+            }
+          );
+          return 0;
+        } catch (err) {
+          return Number((err as { status?: number }).status ?? 1);
+        }
+      };
+
+      const isoDir = makeTempDir('startup-guard-[v107]');
+      const isoAdmin = path.join(isoDir, 'admin.json');
+      const isoPid = path.join(isoDir, 'bridge.pid');
+
+      // Case A: neither file exists -> exit 1 (allow fallback)
+      assert.equal(runGuard(isoAdmin, isoPid), 1);
+
+      // Case B (RT-V107-05): Unrelated live node.exe (`node -e ...`) MUST exit 1 (no PID-recycle lockout!)
+      const unrelatedNode = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      try {
+        assert.ok(unrelatedNode.pid && unrelatedNode.pid > 0);
+        fs.writeFileSync(isoPid, JSON.stringify({ pid: unrelatedNode.pid, startedAt: Date.now() }), 'utf8');
+        assert.equal(runGuard(isoAdmin, isoPid), 1, 'Unrelated node -e PID must NOT suppress Bridge startup');
+      } finally {
+        unrelatedNode.kill();
+      }
+
+      // Case C: Genuine Bridge-like node.exe (`dist/src/index.js`) in bridge.pid & admin.json -> exit 0 (block duplicate spawn!)
+      const fakeDistSrc = path.join(isoDir, 'dist', 'src');
+      fs.mkdirSync(fakeDistSrc, { recursive: true });
+      const fakeIndexJs = path.join(fakeDistSrc, 'index.js');
+      fs.writeFileSync(fakeIndexJs, 'setTimeout(() => {}, 10000);\n', 'utf8');
+      const bridgeLikeNode = spawn(process.execPath, [fakeIndexJs, '--tunnel'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      try {
+        assert.ok(bridgeLikeNode.pid && bridgeLikeNode.pid > 0);
+        fs.writeFileSync(isoPid, JSON.stringify({ pid: bridgeLikeNode.pid, startedAt: Date.now() }), 'utf8');
+        assert.equal(runGuard(isoAdmin, isoPid), 0, 'Booting dist/src/index.js node.exe in bridge.pid must exit 0');
+
+        fs.unlinkSync(isoPid);
+        fs.writeFileSync(isoAdmin, JSON.stringify({ port: 49999, secret: 'x', pid: bridgeLikeNode.pid }), 'utf8');
+        assert.equal(runGuard(isoAdmin, isoPid), 0, 'Live dist/src/index.js node.exe in admin.json must exit 0');
+      } finally {
+        bridgeLikeNode.kill();
+      }
+
+      // Case D: stale bridge.pid with dead PID -> exit 1 (allow fallback)
+      fs.unlinkSync(isoAdmin);
+      fs.writeFileSync(isoPid, JSON.stringify({ pid: 9999999, startedAt: Date.now() }), 'utf8');
+      assert.equal(runGuard(isoAdmin, isoPid), 1);
+
+      // Case E: live non-node process MUST exit 1!
+      const nonNodeChild = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 10'],
+        { stdio: 'ignore', windowsHide: true }
+      );
+      try {
+        assert.ok(nonNodeChild.pid && nonNodeChild.pid > 0);
+        fs.writeFileSync(isoPid, JSON.stringify({ pid: nonNodeChild.pid, startedAt: Date.now() }), 'utf8');
+        assert.equal(runGuard(isoAdmin, isoPid), 1, 'Recycled non-node PID must NOT suppress fallback spawn');
+      } finally {
+        nonNodeChild.kill();
+      }
+
+      // Case F (RT-V107-06): Bracketed folder path (`[v107]`) works cleanly with Set-Location / Out-File -LiteralPath
+      const bracketLog = path.join(isoDir, 'bridge-daemon.log');
+      const psLiteralCheck = [
+        'Set-Location -LiteralPath $env:ARL_BRACKET_DIR;',
+        "'ok-line' | Out-File -LiteralPath $env:ARL_BRACKET_LOG -Append -Encoding utf8;",
+        'if (-not (Test-Path -LiteralPath $env:ARL_BRACKET_LOG)) { exit 1 }',
+      ].join(' ');
+      execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psLiteralCheck],
+        {
+          env: { ...process.env, ARL_BRACKET_DIR: isoDir, ARL_BRACKET_LOG: bracketLog },
+          stdio: 'pipe',
+          windowsHide: true,
+        }
+      );
+      assert.ok(fs.readFileSync(bracketLog, 'utf8').includes('ok-line'));
+    }
   });
 });

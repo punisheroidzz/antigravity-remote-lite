@@ -244,15 +244,19 @@ export function formatSetupScreen(
   ];
 
   if (options?.interactive) {
-    const actions = [
-      '[C] Copy pairing key',
+    const primaryActions = [
+      '[C] Copy pairing link',
+      '[R] Refresh QR',
+      '[D] Unpair devices',
+    ];
+    const secondaryActions = [
       '[P] Set password',
       ...(data.locatorUri ? ['[L] Copy locator code'] : []),
-      '[R] Refresh QR',
-      '[U] Update PC',
-      '[Q] Exit',
+      '[U] Check updates',
+      '[Q] Close window',
     ];
-    lines.push(`  ${actions.join('   ')}`);
+    lines.push(`  ${primaryActions.join('   ')}`);
+    lines.push(`  ${secondaryActions.join('   ')}`);
   } else {
     lines.push('  Run `npm run setup` or `Start-Remote-Lite.cmd` in a terminal for hotkeys.');
   }
@@ -270,9 +274,9 @@ async function fetchSetupCard(
   fetchImpl: typeof fetch,
   baseUrl: string,
   secret: string,
-  refresh = false
+  mode: 'open' | 'poll' | 'refresh' = 'open'
 ): Promise<SetupCardDataResponse> {
-  const qs = refresh ? '?refresh=1' : '';
+  const qs = mode === 'refresh' ? '?refresh=1' : mode === 'poll' ? '?poll=1' : '';
   const resp = await fetchImpl(`${baseUrl}/admin/setup-card/data${qs}`, {
     method: 'GET',
     headers: {
@@ -283,6 +287,40 @@ async function fetchSetupCard(
     throw new Error(`Bridge admin API returned HTTP ${resp.status}.`);
   }
   return (await resp.json()) as SetupCardDataResponse;
+}
+
+async function postRevokeAllDevices(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  secret: string
+): Promise<{ ok: boolean; revokedCount: number; disconnectedSockets: number; error?: string }> {
+  const resp = await fetchImpl(`${baseUrl}/admin/devices/revoke`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Admin': secret,
+    },
+    body: JSON.stringify({ all: true }),
+  });
+  const body = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean;
+    revokedCount?: number;
+    disconnectedSockets?: number;
+    error?: string;
+  };
+  if (!resp.ok || !body.ok) {
+    return {
+      ok: false,
+      revokedCount: 0,
+      disconnectedSockets: 0,
+      error: body.error || `HTTP ${resp.status}`,
+    };
+  }
+  return {
+    ok: true,
+    revokedCount: typeof body.revokedCount === 'number' ? body.revokedCount : 0,
+    disconnectedSockets: typeof body.disconnectedSockets === 'number' ? body.disconnectedSockets : 0,
+  };
 }
 
 async function postSetPassword(
@@ -360,7 +398,7 @@ export async function runSetupCli(
   const baseUrl = `http://127.0.0.1:${admin.port}`;
   const adminSecret = admin.secret;
 
-  let currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, false);
+  let currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'open');
   let currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
 
   const render = (notice?: string) => {
@@ -403,7 +441,7 @@ export async function runSetupCli(
         pollInFlight = true;
         void (async () => {
           try {
-            const next = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, false);
+            const next = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
             if (busy || finished) return;
             const changed =
               next.lanReady !== currentData.lanReady ||
@@ -411,6 +449,7 @@ export async function runSetupCli(
               next.activeV2Count !== currentData.activeV2Count ||
               next.hasPassword !== currentData.hasPassword ||
               next.enrollmentOpen !== currentData.enrollmentOpen ||
+              next.locatorUri !== currentData.locatorUri ||
               next.setupUri !== currentData.setupUri;
             if (changed) {
               const becameReady = !currentData.tunnelReady && next.tunnelReady;
@@ -491,11 +530,37 @@ export async function runSetupCli(
 
       if (key === 'r') {
         try {
-          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, true);
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'refresh');
           currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
           render('✓ QR refreshed and enrollment window extended to 15 minutes.');
         } catch (err) {
           render(`✗ Refresh failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      if (key === 'd') {
+        try {
+          const res = await postRevokeAllDevices(fetchImpl, baseUrl, adminSecret);
+          if (!res.ok) {
+            render(`✗ Failed to unpair devices: ${res.error ?? 'Unknown error'}`);
+            return;
+          }
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
+          currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+          if (res.revokedCount > 0) {
+            const wsInfo =
+              res.disconnectedSockets > 0
+                ? ` (disconnected ${res.disconnectedSockets} active session${res.disconnectedSockets === 1 ? '' : 's'})`
+                : '';
+            render(
+              `✓ Unpaired ${res.revokedCount} device${res.revokedCount === 1 ? '' : 's'}${wsInfo}. Scan QR to pair a phone.`
+            );
+          } else {
+            render('✓ No paired devices to unpair. Scan QR to pair a phone.');
+          }
+        } catch (err) {
+          render(`✗ Unpair failed: ${(err as Error).message}`);
         }
         return;
       }
@@ -588,7 +653,7 @@ export async function runSetupCli(
             render(`✗ Failed to save password: ${res.error ?? 'Unknown error'}`);
             return;
           }
-          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, false);
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
           currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
           const hint = currentData.locatorUri
             ? ' Press [L] to copy your locator code for public APK password login.'

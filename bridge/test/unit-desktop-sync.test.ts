@@ -38,8 +38,11 @@ import {
   EARLY_WAKEUP_BACKOFF_THRESHOLD_MS,
   isQuickTunnelHealthy,
   ManagedQuickTunnelSupervisor,
+  probeQuickTunnelHealth,
+  TUNNEL_ENSURE_HEALTHY_THROTTLE_MS,
   TUNNEL_PROBE_HEADER,
   TUNNEL_RETRY_BACKOFF_MS,
+  TUNNEL_STARTUP_GRACE_MS,
 } from '../src/tunnel.js';
 import type { BridgeConfig, ChatMessageDto, PermissionRequestDto, WindowSummaryDto } from '../src/types.js';
 import { makeSolidPng } from './helpers.js';
@@ -2883,12 +2886,15 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       await mbbSupervisor.start();
       assert.equal(mbbSupervisor.getCurrent()?.hostname, 'prev-alive.trycloudflare.com');
       healthyFlag = false;
+      // Advance past v1.0.7 45s startupGraceMs & 25s ensureHealthyThrottleMs before non-forced check
+      fakeNow += 50_000;
       // Rotation attempt fails -> prev MUST NOT be stopped and remains current!
       await assert.rejects(() => mbbSupervisor.ensureHealthyNow(), /429/);
       assert.equal(prevStopped, false, 'Make-Before-Break MUST preserve alive prev on 429 rotation failure');
       assert.equal(mbbSupervisor.getCurrent()?.hostname, 'prev-alive.trycloudflare.com');
 
-      // Next rotation succeeds -> switches to next AND stops prev after onTunnelReady!
+      // Advance past 25s throttle & 3s backoff -> next rotation succeeds and stops prev after onTunnelReady!
+      fakeNow += 30_000;
       const fresh = await mbbSupervisor.ensureHealthyNow();
       assert.equal(fresh.hostname, 'next-fresh.trycloudflare.com');
       assert.equal(prevStopped, true, 'Old prev MUST be stopped once fresh tunnel is ready');
@@ -4949,6 +4955,229 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       storage.close();
       await fakeLs.close();
       cleanupTempDir(tmp);
+    }
+  });
+
+  it('v1.0.7 DPI-safe probeQuickTunnelHealth (positive-evidence death only), 25s ensureHealthyNow throttle, force bypass, and 45s startupGraceMs', async () => {
+    assert.equal(TUNNEL_ENSURE_HEALTHY_THROTTLE_MS, 25_000);
+    assert.equal(TUNNEL_STARTUP_GRACE_MS, 45_000);
+
+    // 1. Both DoH (8.8.8.8 & 1.1.1.1) AND direct HTTPS throw under full PC-side ISP DPI -> 'inconclusive' / healthy=true
+    const fullDpiFetch = (async () => {
+      throw new Error('ECONNRESET by ISP DPI');
+    }) as typeof fetch;
+    assert.equal(await probeQuickTunnelHealth('dpi-all-blocked.trycloudflare.com', fullDpiFetch), 'inconclusive');
+    assert.equal(await isQuickTunnelHealthy('dpi-all-blocked.trycloudflare.com', fullDpiFetch), true);
+
+    // 2. Direct HTTPS transient 502 / 503 / 504 / 522 -> 'inconclusive' / healthy=true (never kills live cloudflared)
+    for (const transientStatus of [502, 503, 504, 522]) {
+      const transientFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes('8.8.8.8') || u.includes('1.1.1.1')) {
+          throw new Error('DoH blocked');
+        }
+        return new Response('Transient upstream error', { status: transientStatus });
+      }) as typeof fetch;
+      assert.equal(
+        await probeQuickTunnelHealth(`transient-${transientStatus}.trycloudflare.com`, transientFetch),
+        'inconclusive',
+        `HTTP ${transientStatus} must be inconclusive`
+      );
+      assert.equal(
+        await isQuickTunnelHealthy(`transient-${transientStatus}.trycloudflare.com`, transientFetch),
+        true
+      );
+    }
+
+    // 3. DoH SERVFAIL (Status 2), REFUSED (Status 5), or malformed non-DNS JSON + DPI HTTPS error -> 'inconclusive' / true
+    for (const dohPayload of [{ Status: 2 }, { Status: 5 }, { error: 'captive portal html' }]) {
+      const badDohFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes('8.8.8.8') || u.includes('1.1.1.1')) {
+          return new Response(JSON.stringify(dohPayload), { status: 200 });
+        }
+        throw new Error('TLS reset');
+      }) as typeof fetch;
+      assert.equal(await probeQuickTunnelHealth('doh-err.trycloudflare.com', badDohFetch), 'inconclusive');
+      assert.equal(await isQuickTunnelHealthy('doh-err.trycloudflare.com', badDohFetch), true);
+    }
+
+    // 4. Stale negative cache on 8.8.8.8 (NXDOMAIN) overridden by 1.1.1.1 confirming Status 0 + Answer -> 'alive' / true
+    const crossCheckFetch = (async (url: string | URL | Request) => {
+      const u = String(url);
+      if (u.includes('8.8.8.8')) {
+        return new Response(JSON.stringify({ Status: 3, Answer: [] }), { status: 200 });
+      }
+      if (u.includes('1.1.1.1')) {
+        return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '198.51.100.7' }] }), {
+          status: 200,
+        });
+      }
+      throw new Error('ISP DPI reset on trycloudflare');
+    }) as typeof fetch;
+    assert.equal(await probeQuickTunnelHealth('stale-neg.trycloudflare.com', crossCheckFetch), 'alive');
+    assert.equal(await isQuickTunnelHealthy('stale-neg.trycloudflare.com', crossCheckFetch), true);
+
+    // 5. Positive death proof: both DoH return Status 3 (NXDOMAIN) or Status 0 with Answer: [] -> 'dead' / false
+    for (const deadDoh of [
+      { Status: 3, Answer: [] },
+      { Status: 0, Answer: [] },
+    ]) {
+      let dohCalls = 0;
+      const deadDohFetch = (async () => {
+        dohCalls += 1;
+        return new Response(JSON.stringify(deadDoh), { status: 200 });
+      }) as typeof fetch;
+      assert.equal(await probeQuickTunnelHealth('dead-dns.trycloudflare.com', deadDohFetch), 'dead');
+      assert.equal(dohCalls, 2, 'Must cross-check secondary DoH resolver before declaring dead');
+      assert.equal(await isQuickTunnelHealthy('dead-dns.trycloudflare.com', deadDohFetch), false);
+    }
+
+    // 6. Positive death proof: TLS-verified Cloudflare edge 530 or 404 on /api/health -> 'dead' / false
+    for (const deadStatus of [530, 404]) {
+      const deadEdgeFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes('8.8.8.8') || u.includes('1.1.1.1')) {
+          throw new Error('DoH blocked');
+        }
+        return new Response('Dead tunnel', { status: deadStatus });
+      }) as typeof fetch;
+      assert.equal(await probeQuickTunnelHealth(`dead-${deadStatus}.trycloudflare.com`, deadEdgeFetch), 'dead');
+      assert.equal(await isQuickTunnelHealthy(`dead-${deadStatus}.trycloudflare.com`, deadEdgeFetch), false);
+    }
+
+    // 6b. RT-V107-03: Strict hostname validation (0 fetches on injection/IPs) & redirect:'manual' (3xx -> 'inconclusive')
+    for (const badHost of [
+      'legit.trycloudflare.com@attacker.invalid',
+      'attacker.invalid?x=1',
+      '127.0.0.1:443#frag',
+      '127.0.0.1',
+      '192.168.1.50',
+      'legit.trycloudflare.com/evil',
+      'legit.trycloudflare.com\\evil',
+      'localhost',
+      '   ',
+    ]) {
+      let fetchCount = 0;
+      const countingFetch = (async () => {
+        fetchCount += 1;
+        return new Response(null, { status: 204 });
+      }) as typeof fetch;
+      assert.equal(
+        await probeQuickTunnelHealth(badHost, countingFetch, 'secret-probe-token'),
+        'dead',
+        `Malformed host ${JSON.stringify(badHost)} must immediately return 'dead'`
+      );
+      assert.equal(fetchCount, 0, `Malformed host ${JSON.stringify(badHost)} must issue 0 fetches`);
+    }
+
+    for (const redirStatus of [301, 302, 307, 308]) {
+      const seenRedirects: Array<RequestInit['redirect']> = [];
+      const redirFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        seenRedirects.push(init?.redirect);
+        const u = String(url);
+        if (u.includes('8.8.8.8') || u.includes('1.1.1.1')) {
+          return new Response(JSON.stringify({ Status: 0, Answer: [{ type: 1, data: '198.51.100.9' }] }), {
+            status: 200,
+          });
+        }
+        return new Response(null, {
+          status: redirStatus,
+          headers: { Location: 'https://third-party.invalid/exfil' },
+        });
+      }) as typeof fetch;
+      assert.equal(
+        await probeQuickTunnelHealth('redir-demo.trycloudflare.com', redirFetch, 'secret-probe-token'),
+        'inconclusive',
+        `HTTP ${redirStatus} redirect must be treated as inconclusive, never alive`
+      );
+      assert.ok(seenRedirects.length >= 2);
+      assert.ok(
+        seenRedirects.every((r) => r === 'manual'),
+        `Every fetch in probeQuickTunnelHealth must pass redirect:'manual' (got ${JSON.stringify(seenRedirects)})`
+      );
+    }
+
+    // 7. ManagedQuickTunnelSupervisor: 45s startupGraceMs + 25s throttle + force:true bypass + backoff guard
+    let fakeNow = 10_000_000;
+    let probeCalls = 0;
+    let startCalls = 0;
+    let healthyNow = false;
+    let killCurrentTunnel = () => {};
+
+    const sup = new ManagedQuickTunnelSupervisor('http://127.0.0.1:0', {
+      nowMs: () => fakeNow,
+      watchdogIntervalMs: 60_000,
+      isHealthyFn: async () => {
+        probeCalls += 1;
+        return healthyNow;
+      },
+      onTunnelReady: async () => {},
+      startTunnelFn: async () => {
+        startCalls += 1;
+        let alive = true;
+        killCurrentTunnel = () => {
+          alive = false;
+        };
+        return {
+          url: `https://v107-tun-${startCalls}.trycloudflare.com`,
+          hostname: `v107-tun-${startCalls}.trycloudflare.com`,
+          isProcessAlive: () => alive,
+          stop: async () => {
+            alive = false;
+          },
+        };
+      },
+    });
+
+    try {
+      await sup.start();
+      assert.equal(startCalls, 1);
+      assert.equal(probeCalls, 0);
+
+      // Within 45s startupGraceMs: runWatchdogCheck() and non-forced ensureHealthyNow() MUST NOT probe or rotate!
+      fakeNow += 35_000;
+      await sup.runWatchdogCheck();
+      await sup.runWatchdogCheck();
+      const keptDuringGrace = await sup.ensureHealthyNow();
+      assert.equal(keptDuringGrace.hostname, 'v107-tun-1.trycloudflare.com');
+      assert.equal(probeCalls, 0, 'Startup grace must skip health probes on freshly started live tunnel');
+      assert.equal(startCalls, 1);
+
+      // Once past 45s startupGraceMs: healthy probe sets lastHealthProbeAt; within 25s throttle returns current with 0 probes
+      healthyNow = true;
+      fakeNow += 15_000; // total +50s since start
+      const probed = await sup.ensureHealthyNow();
+      assert.equal(probed.hostname, 'v107-tun-1.trycloudflare.com');
+      assert.equal(probeCalls, 1);
+
+      fakeNow += 24_999; // still inside 25s throttle window
+      healthyNow = false;
+      const throttled = await sup.ensureHealthyNow();
+      assert.equal(throttled.hostname, 'v107-tun-1.trycloudflare.com');
+      assert.equal(probeCalls, 1, 'ensureHealthyNow within 25s throttle must NOT probe again');
+      assert.equal(startCalls, 1);
+
+      // Explicit force:true ([R]) bypasses 25s throttle immediately and rotates when positively dead!
+      const forced = await sup.ensureHealthyNow({ force: true });
+      assert.equal(probeCalls, 2);
+      assert.equal(startCalls, 2);
+      assert.equal(forced.hostname, 'v107-tun-2.trycloudflare.com');
+
+      // Explicit force:true also bypasses 45s startupGraceMs (rotates if dead, keeps if alive)
+      healthyNow = true;
+      const forcedHealthy = await sup.ensureHealthyNow({ force: true });
+      assert.equal(probeCalls, 3);
+      assert.equal(startCalls, 2, 'force:true must NOT rotate a live healthy tunnel');
+      assert.equal(forcedHealthy.hostname, 'v107-tun-2.trycloudflare.com');
+
+      // Dead cloudflared process (!isProcessAlive) rotates IMMEDIATELY even inside 45s startupGraceMs
+      killCurrentTunnel();
+      await sup.runWatchdogCheck();
+      assert.equal(startCalls, 3);
+      assert.equal(sup.getCurrent()?.hostname, 'v107-tun-3.trycloudflare.com');
+    } finally {
+      await sup.stop();
     }
   });
 });

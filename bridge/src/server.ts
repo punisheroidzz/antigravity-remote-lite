@@ -254,7 +254,7 @@ export class BridgeServer {
   private remoteTunnelUrl: string | null = null;
   private remoteTunnelHostname: string | null = null;
   private discoveryUrl: string | null = null;
-  private ensureTunnelHealthyHook: (() => Promise<void>) | null = null;
+  private ensureTunnelHealthyHook: ((opts?: { force?: boolean }) => Promise<void>) | null = null;
   private onLanIpChangedHook: (() => void) | null = null;
   private readonly tunnelProbeToken = crypto.randomBytes(32).toString('base64url');
   private readonly options: BridgeServerOptions;
@@ -543,7 +543,7 @@ export class BridgeServer {
     return this.bridgeStartedAtMs;
   }
 
-  setEnsureTunnelHealthyHook(hook: (() => Promise<void>) | null): void {
+  setEnsureTunnelHealthyHook(hook: ((opts?: { force?: boolean }) => Promise<void>) | null): void {
     this.ensureTunnelHealthyHook = hook;
   }
 
@@ -1904,6 +1904,9 @@ export class BridgeServer {
               discoveryUrl,
               discoverySeq: this.storage.getCurrentDiscoverySeq(),
             };
+          },
+          onDeviceEvicted: (evictedId) => {
+            this.revokeConnectedClients(evictedId);
           },
           onLegacyRevoked: () => {
             this.revokeConnectedClients(undefined, true);
@@ -3452,20 +3455,32 @@ export class BridgeServer {
 
       // Native WinForms Setup Card JSON API (zero browser DOM, zero HTML on disk!)
       if (pathname === '/admin/setup-card/data' && method === 'GET') {
-        const forceRefresh = new URL(req.url || '/', 'http://127.0.0.1').searchParams.get('refresh') === '1';
+        const searchParams = new URL(req.url || '/', 'http://127.0.0.1').searchParams;
+        const forceRefresh = searchParams.get('refresh') === '1';
+        const isPoll = searchParams.get('poll') === '1' && !forceRefresh;
         const needsInitialGist =
           Boolean(this.discoveryPublisher) &&
           !this.discoveryPublisher?.getGistId() &&
           Boolean(this.remoteTunnelUrl);
 
-        if (forceRefresh || needsInitialGist) {
+        if (forceRefresh) {
+          if (this.ensureTunnelHealthyHook) {
+            await this.ensureTunnelHealthyHook({ force: true }).catch(() => {});
+          }
+          await this.syncDiscoveryGist().catch(() => {});
+        } else if (isPoll) {
+          // v1.0.7: Background 2.5s TUI poll MUST NOT probe/disturb live cloudflared or hammer Gist API.
+          if (needsInitialGist) {
+            void this.syncDiscoveryGist().catch(() => {});
+          }
+        } else if (needsInitialGist) {
           if (this.ensureTunnelHealthyHook) {
             await this.ensureTunnelHealthyHook().catch(() => {});
           }
           await this.syncDiscoveryGist().catch(() => {});
         } else {
           // Respond in <30ms so the native Windows Setup Card appears instantaneously,
-          // while verifying tunnel health & refreshing Gist in the background!
+          // while verifying tunnel health (throttled) & refreshing Gist in the background!
           void (async () => {
             if (this.ensureTunnelHealthyHook) {
               await this.ensureTunnelHealthyHook().catch(() => {});
@@ -3473,8 +3488,15 @@ export class BridgeServer {
             await this.syncDiscoveryGist().catch(() => {});
           })();
         }
-        // Opening the native Setup Card opens a generous 15-min non-panicky enrollment window
-        this.enrollmentManager.openEnrollmentWindow(15 * 60 * 1000);
+
+        if (isPoll) {
+          // Silently extend an already-open wizard window (<10m remaining -> 15m) with 0 audit rows,
+          // while strictly preserving explicit auto-lock (enrollmentWindowExpiresAt === 0, RT-AUTH-02).
+          this.enrollmentManager.keepAliveEnrollmentWindow(15 * 60 * 1000, 10 * 60 * 1000);
+        } else {
+          // Opening/refreshing the Setup Card opens a generous 15-min non-panicky enrollment window
+          this.enrollmentManager.openEnrollmentWindow(15 * 60 * 1000);
+        }
         const payload = await this.buildSetupCardDataPayload();
         this.sendJson(res, 200, payload);
         return;
@@ -3660,6 +3682,11 @@ export class BridgeServer {
           const revokedCount = this.storage.revokeAllDevices();
           this.identity.evictDeviceDiscKeyCache();
           const disconnectedSockets = this.revokeConnectedClients();
+          this.storage.appendAudit(
+            'devices.revoked_all',
+            'operator',
+            `revokedCount=${revokedCount} disconnectedSockets=${disconnectedSockets}`
+          );
           void this.syncDiscoveryGist();
           this.sendJson(res, 200, { ok: true, revokedCount, disconnectedSockets });
           return;

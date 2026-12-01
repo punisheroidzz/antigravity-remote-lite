@@ -7,6 +7,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { after, describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { AcpManager, type AcpManagerInterface, type CreateWindowOptions } from '../src/acp-manager.js';
@@ -492,7 +493,7 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         allowRemoteTurbo: boolean;
       };
       assert.equal(health.ok, true);
-      assert.equal(health.version, '1.0.6');
+      assert.equal(health.version, '1.0.7');
       assert.equal(health.allowRemoteAuto, false);
       assert.equal(health.allowRemoteTurbo, false);
 
@@ -1998,7 +1999,7 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         headers: { Host: lanHost, Authorization: lanHealthAuth.authorization },
       });
       assert.equal(lanHealthRes.status, 200);
-      assert.equal((JSON.parse(lanHealthRes.body) as { version: string }).version, '1.0.6');
+      assert.equal((JSON.parse(lanHealthRes.body) as { version: string }).version, '1.0.7');
 
       // OkHttp MultipartBody.FORM JPEG upload over secondary LAN HTTPS TLS with ARL2 + X-Content-SHA256
       const sampleJpeg = Buffer.from([
@@ -3548,6 +3549,478 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
       } finally {
         ws.close();
       }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('v1.0.7 E2E: silent ?poll=1 hygiene, ?refresh=1 force check, post-auth QR LRU eviction (WS 4001 + 403 revoked), 15s finish retry idempotency, and POST /admin/devices/revoke {all:true}', async () => {
+    const tmp = makeTempDir('v107-e2e-');
+    const dataDir = path.join(tmp, 'data');
+    const wsDir = path.join(tmp, 'workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const server = new BridgeServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        serverName: 'V107-Test-PC',
+        dataDir,
+        workspaceRoots: [{ id: 'ws', label: 'Workspace', path: wsDir }],
+        watchAllowlist: [],
+        allowedHosts: [],
+        allowRemoteAuto: false,
+        allowRemoteTurbo: false,
+        turboTtlMs: 300_000,
+        maxActiveWorkers: 2,
+        workerIdleEvictMs: 60_000,
+        enableTls: false,
+        keepAwakeWhileActive: false,
+        allowLegacyBearerV1: false,
+        enableGistDiscovery: false,
+        enableLanListener: false,
+        enableLanRendezvous: false,
+        maxPairedDevices: 2,
+      },
+      acpManager: new FakeAcpManager(),
+      skipStartupSandboxProbe: true,
+      skipAcl: true,
+      skipDpapi: true,
+      allowHiddenTestSubtree: true,
+    });
+
+    const hookCalls: Array<{ force?: boolean }> = [];
+    server.setEnsureTunnelHealthyHook(async (opts) => {
+      hookCalls.push({ force: opts?.force });
+    });
+
+    const countAudit = (eventType: string): number => {
+      const db = new DatabaseSync(server.getStorage().dbPath, { readOnly: true });
+      try {
+        const row = db
+          .prepare('SELECT COUNT(*) AS cnt FROM audit_log WHERE event_type = ?')
+          .get(eventType) as { cnt?: number };
+        return Number(row?.cnt ?? 0);
+      } finally {
+        db.close();
+      }
+    };
+
+    try {
+      const info = await server.start();
+      const hostHeader = `127.0.0.1:${info.port}`;
+      const adminJson = JSON.parse(fs.readFileSync(path.join(dataDir, 'admin.json'), 'utf8')) as {
+        port: number;
+        secret: string;
+      };
+      const adminHeaders = {
+        Host: `127.0.0.1:${adminJson.port}`,
+        'X-Bridge-Admin': adminJson.secret,
+      };
+
+      // 1. Initial open -> opens 15m window (1 audit row) and schedules 1 non-forced hook call
+      const openRes = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'GET',
+        path: '/admin/setup-card/data',
+        headers: adminHeaders,
+      });
+      assert.equal(openRes.status, 200);
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(hookCalls.length, 1);
+      assert.equal(hookCalls[0].force, undefined);
+      assert.equal(countAudit('enroll.window_opened'), 1);
+
+      // 2. Repeated ?poll=1 calls: 0 hook calls, 0 new audit rows, silent keep-alive when TTL < 10m!
+      server.getEnrollmentManager().openEnrollmentWindow(5 * 60 * 1000, Date.now(), { silent: true });
+      const beforeKeepAlive = server.getEnrollmentManager().getEnrollmentWindowExpiresAt();
+      for (let i = 0; i < 4; i++) {
+        const pollRes = await rawHttpRequest({
+          port: adminJson.port,
+          method: 'GET',
+          path: '/admin/setup-card/data?poll=1',
+          headers: adminHeaders,
+        });
+        assert.equal(pollRes.status, 200);
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(hookCalls.length, 1, '?poll=1 MUST NOT invoke ensureTunnelHealthyHook');
+      assert.equal(countAudit('enroll.window_opened'), 1, '?poll=1 MUST NOT spam enroll.window_opened');
+      const afterKeepAlive = server.getEnrollmentManager().getEnrollmentWindowExpiresAt();
+      assert.ok(
+        afterKeepAlive > beforeKeepAlive + 8 * 60 * 1000,
+        'Expected ?poll=1 keepAliveEnrollmentWindow to silently extend remaining <10m TTL to ~15m'
+      );
+
+      // Helper for full 2-RTT v2 QR enrollment over real HTTP
+      const mk = server.getIdentityStore().getMasterKey();
+      const keyId = deriveMasterKeyId(mk);
+      const kAuth = deriveEnrollAuthKey(mk, keyId);
+      const enrollDevice = async (name: string) => {
+        const cEph = generateX25519Keypair();
+        const clientNonce = crypto.randomBytes(16).toString('base64url');
+        const ts = Date.now();
+        const initTag = computeEnrollInitTag(kAuth, keyId, cEph.pubB64Url, clientNonce, ts);
+        const initRes = await rawHttpRequest({
+          port: info.port,
+          method: 'POST',
+          path: '/api/auth/enroll/init',
+          headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ v: 2, keyId, cPub: cEph.pubB64Url, clientNonce, ts, initTag }),
+        });
+        assert.equal(initRes.status, 200, `enroll/init failed for ${name}: ${initRes.status} ${initRes.body}`);
+        const initData = JSON.parse(initRes.body) as {
+          challengeId: string;
+          sPub: string;
+          serverNonce: string;
+          serverProof: string;
+        };
+        const dh = computeX25519SharedSecret(cEph.priv, Buffer.from(initData.sPub, 'base64url'));
+        const transcript = buildEnrollTranscript({
+          keyId,
+          cPub: cEph.pubB64Url,
+          sPub: initData.sPub,
+          clientNonce,
+          serverNonce: initData.serverNonce,
+        });
+        const sess = deriveEnrollSessionKeys(dh, mk, transcript);
+        assert.equal(initData.serverProof, computeEnrollServerProof(sess.kS2C, transcript));
+        const devEc = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+        const devPubB64 = devEc.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+        const enc = encryptAes256GcmB64Url(
+          sess.kWrap,
+          JSON.stringify({ deviceName: name, devicePubKey: devPubB64, authScheme: 'ecdsa_p256_v2' }),
+          `arl-enroll-req-v2|${initData.challengeId}`
+        );
+        const clientProof = computeEnrollClientProof(sess.kC2S, transcript, enc.iv, enc.ct);
+        const finishPayload = JSON.stringify({
+          challengeId: initData.challengeId,
+          iv: enc.iv,
+          ct: enc.ct,
+          clientProof,
+        });
+        const finRes = await rawHttpRequest({
+          port: info.port,
+          method: 'POST',
+          path: '/api/auth/enroll/finish',
+          headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+          body: finishPayload,
+        });
+        assert.equal(finRes.status, 200, `enroll/finish failed for ${name}: ${finRes.status} ${finRes.body}`);
+        const finWire = JSON.parse(finRes.body) as { iv: string; ct: string };
+        const finPlain = JSON.parse(
+          decryptAes256GcmB64Url(sess.kWrap, finWire.iv, finWire.ct, `arl-enroll-resp-v2|${initData.challengeId}`)
+        ) as { deviceId: string };
+        return {
+          deviceId: finPlain.deviceId,
+          devEc,
+          finishPayload,
+          finWire,
+          challengeId: initData.challengeId,
+        };
+      };
+
+      // 3. Enroll Phone 1 -> autoLockAfterPair locks window -> ?poll=1 MUST NOT re-open locked window!
+      const phone1 = await enrollDevice('Phone-1');
+      assert.equal(server.getEnrollmentManager().getEnrollmentWindowExpiresAt(), 0);
+      assert.equal(server.getEnrollmentManager().isEnrollmentOpen(), false);
+      const lockedPoll = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'GET',
+        path: '/admin/setup-card/data?poll=1',
+        headers: adminHeaders,
+      });
+      assert.equal(lockedPoll.status, 200);
+      assert.equal((JSON.parse(lockedPoll.body) as { enrollmentOpen: boolean }).enrollmentOpen, false);
+      assert.equal(server.getEnrollmentManager().isEnrollmentOpen(), false);
+
+      // 4. ?refresh=1 ([R]) invokes ensureTunnelHealthyHook({ force: true }) and re-opens window
+      const refreshRes = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'GET',
+        path: '/admin/setup-card/data?refresh=1',
+        headers: adminHeaders,
+      });
+      assert.equal(refreshRes.status, 200);
+      assert.equal(hookCalls.length, 2);
+      assert.equal(hookCalls[1].force, true);
+      assert.equal(server.getEnrollmentManager().isEnrollmentOpen(), true);
+      assert.equal(countAudit('enroll.window_opened'), 2);
+
+      // Enroll Phone 2 -> now at maxPairedDevices (2 / 2)
+      await new Promise((r) => setTimeout(r, 15));
+      const phone2 = await enrollDevice('Phone-2');
+      assert.equal(server.getStorage().countActiveV2Devices(), 2);
+
+      // Connect Phone 1 over live WebSocket so we can verify instant close code 4001 upon LRU eviction
+      const p1WsAuth = signArl2Header(phone1.deviceId, phone1.devEc.privateKey, {
+        method: 'GET',
+        pathname: '/ws',
+        host: hostHeader,
+      });
+      const p1Ws = new WebSocket(`ws://${hostHeader}/ws`, {
+        headers: { Authorization: p1WsAuth.authorization, 'X-ARL-Protocol': 'e2ee-v2' },
+      });
+      await new Promise<void>((resolve, reject) => {
+        p1Ws.once('open', () => resolve());
+        p1Ws.once('error', reject);
+      });
+      const p1ClosePromise = new Promise<number>((resolve) => {
+        p1Ws.once('close', (code) => resolve(code));
+      });
+
+      // Re-open window for Phone 3 attempts at 2/2 full
+      await rawHttpRequest({
+        port: adminJson.port,
+        method: 'GET',
+        path: '/admin/setup-card/data?refresh=1',
+        headers: adminHeaders,
+      });
+
+      // 5a. Invalid initTag at 2/2 full -> 401 INVALID_SETUP_KEY, 0 devices evicted!
+      const badInitRes = await rawHttpRequest({
+        port: info.port,
+        method: 'POST',
+        path: '/api/auth/enroll/init',
+        headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          v: 2,
+          keyId,
+          cPub: generateX25519Keypair().pubB64Url,
+          clientNonce: crypto.randomBytes(16).toString('base64url'),
+          ts: Date.now(),
+          initTag: 'invalid_hmac_tag_value_0000000000000000000',
+        }),
+      });
+      assert.equal(badInitRes.status, 401);
+      assert.equal((JSON.parse(badInitRes.body) as { code: string }).code, 'INVALID_SETUP_KEY');
+      assert.equal(server.getStorage().isDeviceActive(phone1.deviceId), true);
+      assert.equal(server.getStorage().isDeviceActive(phone2.deviceId), true);
+
+      // 5b. Valid init + bad clientProof on finish at 2/2 full -> 401, 0 devices evicted!
+      const startBadFinishChallenge = async () => {
+        const cEph = generateX25519Keypair();
+        const clientNonce = crypto.randomBytes(16).toString('base64url');
+        const ts = Date.now();
+        const initTag = computeEnrollInitTag(kAuth, keyId, cEph.pubB64Url, clientNonce, ts);
+        const r = await rawHttpRequest({
+          port: info.port,
+          method: 'POST',
+          path: '/api/auth/enroll/init',
+          headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ v: 2, keyId, cPub: cEph.pubB64Url, clientNonce, ts, initTag }),
+        });
+        assert.equal(r.status, 200);
+        const d = JSON.parse(r.body) as { challengeId: string; sPub: string; serverNonce: string };
+        const dh = computeX25519SharedSecret(cEph.priv, Buffer.from(d.sPub, 'base64url'));
+        const transcript = buildEnrollTranscript({
+          keyId,
+          cPub: cEph.pubB64Url,
+          sPub: d.sPub,
+          clientNonce,
+          serverNonce: d.serverNonce,
+        });
+        return { challengeId: d.challengeId, transcript, sess: deriveEnrollSessionKeys(dh, mk, transcript) };
+      };
+
+      const badProofCh = await startBadFinishChallenge();
+      const badProofRes = await rawHttpRequest({
+        port: info.port,
+        method: 'POST',
+        path: '/api/auth/enroll/finish',
+        headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: badProofCh.challengeId,
+          iv: 'AAAAAAAAAAAAAAAA',
+          ct: 'BBBBBBBBBBBBBBBBBBBBBB',
+          clientProof: 'wrong_client_proof_value',
+        }),
+      });
+      assert.equal(badProofRes.status, 401);
+      assert.equal(server.getStorage().isDeviceActive(phone1.deviceId), true);
+      assert.equal(server.getStorage().isDeviceActive(phone2.deviceId), true);
+
+      // 5c. Valid init + valid clientProof + malformed ECDSA public key at 2/2 full -> 400, 0 devices evicted!
+      const badKeyCh = await startBadFinishChallenge();
+      const badKeyEnc = encryptAes256GcmB64Url(
+        badKeyCh.sess.kWrap,
+        JSON.stringify({ deviceName: 'BadKeyPhone', devicePubKey: 'bm90LWEtdmFsaWQtZWNkc2Eta2V5', authScheme: 'ecdsa_p256_v2' }),
+        `arl-enroll-req-v2|${badKeyCh.challengeId}`
+      );
+      const badKeyProof = computeEnrollClientProof(badKeyCh.sess.kC2S, badKeyCh.transcript, badKeyEnc.iv, badKeyEnc.ct);
+      const badKeyRes = await rawHttpRequest({
+        port: info.port,
+        method: 'POST',
+        path: '/api/auth/enroll/finish',
+        headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: badKeyCh.challengeId,
+          iv: badKeyEnc.iv,
+          ct: badKeyEnc.ct,
+          clientProof: badKeyProof,
+        }),
+      });
+      assert.equal(badKeyRes.status, 400);
+      assert.equal(server.getStorage().isDeviceActive(phone1.deviceId), true);
+      assert.equal(server.getStorage().isDeviceActive(phone2.deviceId), true);
+      assert.equal(countAudit('enroll.v2_lru_evicted'), 0);
+
+      // 6. Valid QR enrollment for Phone 3 at 2/2 full -> 200, atomically evicts Phone 1 (WS 4001 + 403 X-ARL-Auth-Error: revoked)!
+      const phone3 = await enrollDevice('Phone-3');
+      assert.equal(server.getStorage().countActiveV2Devices(), 2);
+      assert.equal(server.getStorage().isDeviceActive(phone1.deviceId), false, 'Oldest device (Phone 1) must be evicted');
+      assert.equal(server.getStorage().isDeviceActive(phone2.deviceId), true);
+      assert.equal(server.getStorage().isDeviceActive(phone3.deviceId), true);
+      assert.equal(countAudit('enroll.v2_lru_evicted'), 1);
+
+      const p1CloseCode = await p1ClosePromise;
+      assert.equal(p1CloseCode, 4001, 'Evicted device live WS must close immediately with 4001');
+
+      const p1FollowUpAuth = signArl2Header(phone1.deviceId, phone1.devEc.privateKey, {
+        method: 'GET',
+        pathname: '/api/health',
+        host: hostHeader,
+      });
+      const p1AfterEvict = await rawHttpRequest({
+        port: info.port,
+        method: 'GET',
+        path: '/api/health',
+        headers: { Host: hostHeader, Authorization: p1FollowUpAuth.authorization },
+      });
+      assert.equal(p1AfterEvict.status, 403);
+      assert.equal(p1AfterEvict.headers['x-arl-auth-error'], 'revoked');
+
+      // 7. Exact retry of Phone 3 POST /api/auth/enroll/finish within 15s -> idempotent cached 200, NO 4th device, NO Phone 2 eviction!
+      const p3Retry = await rawHttpRequest({
+        port: info.port,
+        method: 'POST',
+        path: '/api/auth/enroll/finish',
+        headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+        body: phone3.finishPayload,
+      });
+      assert.equal(p3Retry.status, 200);
+      assert.deepEqual(JSON.parse(p3Retry.body), phone3.finWire);
+      assert.equal(server.getStorage().countActiveV2Devices(), 2);
+      assert.equal(server.getStorage().isDeviceActive(phone2.deviceId), true, 'Idempotent retry MUST NOT evict Phone 2');
+      assert.equal(countAudit('enroll.v2_lru_evicted'), 1);
+
+      // Mismatched retry for Phone 3 challengeId -> 404 CHALLENGE_NOT_FOUND
+      const p3BadRetry = await rawHttpRequest({
+        port: info.port,
+        method: 'POST',
+        path: '/api/auth/enroll/finish',
+        headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: phone3.challengeId,
+          iv: 'tampered_iv',
+          ct: 'tampered_ct',
+          clientProof: 'tampered_proof',
+        }),
+      });
+      assert.equal(p3BadRetry.status, 404);
+      assert.equal((JSON.parse(p3BadRetry.body) as { code: string }).code, 'CHALLENGE_NOT_FOUND');
+
+      // 7b. RT-V107-01: Pre-issued sibling challenge MUST fail after explicit POST /admin/enrollment/state { open: false } lock
+      await rawHttpRequest({
+        port: adminJson.port,
+        method: 'GET',
+        path: '/admin/setup-card/data?refresh=1',
+        headers: adminHeaders,
+      });
+      const preLockedCh = await startBadFinishChallenge();
+      const lockStateRes = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'POST',
+        path: '/admin/enrollment/state',
+        headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ open: false }),
+      });
+      assert.equal(lockStateRes.status, 200);
+      const preLockedDev = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const preLockedPub = preLockedDev.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+      const preLockedEnc = encryptAes256GcmB64Url(
+        preLockedCh.sess.kWrap,
+        JSON.stringify({ deviceName: 'LockedPhone', devicePubKey: preLockedPub, authScheme: 'ecdsa_p256_v2' }),
+        `arl-enroll-req-v2|${preLockedCh.challengeId}`
+      );
+      const preLockedProof = computeEnrollClientProof(
+        preLockedCh.sess.kC2S,
+        preLockedCh.transcript,
+        preLockedEnc.iv,
+        preLockedEnc.ct
+      );
+      const preLockedFin = await rawHttpRequest({
+        port: info.port,
+        method: 'POST',
+        path: '/api/auth/enroll/finish',
+        headers: { Host: hostHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          challengeId: preLockedCh.challengeId,
+          iv: preLockedEnc.iv,
+          ct: preLockedEnc.ct,
+          clientProof: preLockedProof,
+        }),
+      });
+      assert.ok(
+        preLockedFin.status === 403 || preLockedFin.status === 404,
+        `Pre-issued challenge after explicit lock must fail (got ${preLockedFin.status})`
+      );
+      assert.equal(server.getStorage().isDeviceActive(phone2.deviceId), true);
+      assert.equal(server.getStorage().isDeviceActive(phone3.deviceId), true);
+      assert.equal(countAudit('enroll.v2_lru_evicted'), 1);
+
+      // 7c. RT-V107-02: Naturally expired window (0 < expiresAt <= now) MUST NOT be resurrected by ?poll=1
+      server.getEnrollmentManager().openEnrollmentWindow(30_000, Date.now() - 60_000, { silent: true });
+      const expiredPollRes = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'GET',
+        path: '/admin/setup-card/data?poll=1',
+        headers: adminHeaders,
+      });
+      assert.equal(expiredPollRes.status, 200);
+      const expiredPollJson = JSON.parse(expiredPollRes.body) as {
+        enrollmentOpen: boolean;
+        enrollmentWindowExpiresAt: number;
+      };
+      assert.equal(expiredPollJson.enrollmentOpen, false, '?poll=1 MUST NOT resurrect a naturally expired window');
+      assert.equal(expiredPollJson.enrollmentWindowExpiresAt, 0);
+
+      // 8. POST /admin/devices/revoke { all: true } revokes all active devices, closes Phone 3 WS with 4001, and writes devices.revoked_all audit row
+      const p3WsAuth = signArl2Header(phone3.deviceId, phone3.devEc.privateKey, {
+        method: 'GET',
+        pathname: '/ws',
+        host: hostHeader,
+      });
+      const p3Ws = new WebSocket(`ws://${hostHeader}/ws`, {
+        headers: { Authorization: p3WsAuth.authorization, 'X-ARL-Protocol': 'e2ee-v2' },
+      });
+      await new Promise<void>((resolve, reject) => {
+        p3Ws.once('open', () => resolve());
+        p3Ws.once('error', reject);
+      });
+      const p3ClosePromise = new Promise<number>((resolve) => {
+        p3Ws.once('close', (code) => resolve(code));
+      });
+
+      const revokeAllRes = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'POST',
+        path: '/admin/devices/revoke',
+        headers: { ...adminHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ all: true }),
+      });
+      assert.equal(revokeAllRes.status, 200);
+      const revokeAllJson = JSON.parse(revokeAllRes.body) as {
+        ok: boolean;
+        revokedCount: number;
+        disconnectedSockets: number;
+      };
+      assert.equal(revokeAllJson.ok, true);
+      assert.equal(revokeAllJson.revokedCount, 2);
+      assert.equal(revokeAllJson.disconnectedSockets, 1);
+      assert.equal(await p3ClosePromise, 4001);
+      assert.equal(server.getStorage().countActiveV2Devices(), 0);
+      assert.equal(countAudit('devices.revoked_all'), 1);
     } finally {
       await server.stop();
     }
