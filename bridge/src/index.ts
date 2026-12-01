@@ -245,6 +245,9 @@ async function main(): Promise<void> {
 
   server = new BridgeServer({ config });
   server.setRequestGracefulRestartHook(handleGracefulRestart);
+  server.setRequestGracefulShutdownHook(async () => {
+    await shutdown();
+  });
   let info: Awaited<ReturnType<BridgeServer['start']>>;
   try {
     info = await server.start();
@@ -255,6 +258,9 @@ async function main(): Promise<void> {
       config.port = 0;
       server = new BridgeServer({ config });
       server.setRequestGracefulRestartHook(handleGracefulRestart);
+      server.setRequestGracefulShutdownHook(async () => {
+        await shutdown();
+      });
       try {
         info = await server.start();
       } catch (retryErr) {

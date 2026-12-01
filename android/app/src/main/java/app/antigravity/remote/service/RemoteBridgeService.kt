@@ -25,6 +25,80 @@ import app.antigravity.remote.i18n.LanguagePreference
 import app.antigravity.remote.i18n.forLocale
 
 /**
+ * Thread-safe state coordinator for [RemoteBridgeService] that guarantees Android 8–15's
+ * strict `Context.startForegroundService()` -> `Service.startForeground()` contract:
+ * - Never spawns a service via `startService(ACTION_STOP)` when the service is not running.
+ * - Never calls `stopService()` while a `startForegroundService()` launch is still pending
+ *   `onStartCommand()`, deferring teardown until `startForeground()` has been satisfied first.
+ */
+internal class ForegroundServiceCoordinator {
+    enum class StopDecision {
+        NO_OP,
+        DEFER_UNTIL_ON_START,
+        STOP_SERVICE_NOW
+    }
+
+    private val lock = Any()
+    private var pendingStarts = 0
+    private var running = false
+    private var stopRequested = false
+
+    fun onRequestStart(): Boolean = synchronized(lock) {
+        stopRequested = false
+        pendingStarts += 1
+        true
+    }
+
+    fun onStartCallFailed() = synchronized(lock) {
+        if (pendingStarts > 0) pendingStarts -= 1
+        if (pendingStarts == 0 && !running) {
+            stopRequested = false
+        }
+    }
+
+    fun onRequestStop(): StopDecision = synchronized(lock) {
+        when {
+            pendingStarts == 0 && !running -> StopDecision.NO_OP
+            pendingStarts > 0 -> {
+                stopRequested = true
+                StopDecision.DEFER_UNTIL_ON_START
+            }
+            else -> {
+                running = false
+                stopRequested = false
+                StopDecision.STOP_SERVICE_NOW
+            }
+        }
+    }
+
+    /**
+     * Invoked inside `Service.onStartCommand()` right AFTER `ServiceCompat.startForeground(...)`.
+     * Returns `true` if the service should immediately call `stopForeground()` + `stopSelf()`.
+     */
+    fun onServiceStartCommand(isExplicitStopAction: Boolean): Boolean = synchronized(lock) {
+        if (pendingStarts > 0) pendingStarts -= 1
+        if (pendingStarts > 0) {
+            if (isExplicitStopAction) stopRequested = true
+            running = true
+            false
+        } else if (isExplicitStopAction || stopRequested) {
+            stopRequested = false
+            running = false
+            true
+        } else {
+            running = true
+            false
+        }
+    }
+
+    fun onServiceDestroyed() = synchronized(lock) {
+        pendingStarts = 0
+        running = false
+        stopRequested = false
+    }
+}
+
+/**
  * Foreground Service declared as `foregroundServiceType="remoteMessaging"`.
  * - Started strictly while the Activity is in the foreground (never illegally from background).
  * - Notification channels use `VISIBILITY_PRIVATE` and NEVER expose a lock-screen "Allow" action (RT-02).
@@ -37,28 +111,37 @@ class RemoteBridgeService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                return START_NOT_STICKY
-            }
-            else -> {
-                val lang = LanguagePreference.resolve(intent?.getStringExtra(EXTRA_LANGUAGE_CODE))
-                val locCtx = this.forLocale(lang)
-                ensureChannels(locCtx)
-                val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT)
-                    ?: locCtx.getString(R.string.status_connected)
-                val notification = buildOngoingNotification(locCtx, statusText)
-                val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
-                } else {
-                    0
-                }
-                ServiceCompat.startForeground(this, NOTIF_ID_CONNECTION, notification, fgsType)
-            }
+        val isStopAction = intent?.action == ACTION_STOP
+        val lang = LanguagePreference.resolve(intent?.getStringExtra(EXTRA_LANGUAGE_CODE))
+        val locCtx = this.forLocale(lang)
+        ensureChannels(locCtx)
+        val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT)
+            ?: locCtx.getString(R.string.status_connected)
+        val notification = buildOngoingNotification(locCtx, statusText)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING
+        } else {
+            0
+        }
+
+        // Android 8–15 invariant: ALWAYS call startForeground() first inside onStartCommand()
+        // whenever startForegroundService() may have queued a start on this ServiceRecord,
+        // even if we immediately tear down right after — prevents ForegroundServiceDidNotStartInTimeException.
+        val promotedOk = runCatching {
+            ServiceCompat.startForeground(this, NOTIF_ID_CONNECTION, notification, fgsType)
+        }.isSuccess
+
+        val shouldStopNow = coordinator.onServiceStartCommand(isStopAction) || !promotedOk
+        if (shouldStopNow) {
+            runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+            stopSelf()
         }
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        coordinator.onServiceDestroyed()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -96,6 +179,8 @@ class RemoteBridgeService : Service() {
 
         @Volatile
         private var cachedAvatarBitmap: Bitmap? = null
+
+        internal val coordinator = ForegroundServiceCoordinator()
 
         private const val ACTION_START_OR_UPDATE = "app.antigravity.remote.action.START_OR_UPDATE"
         private const val ACTION_STOP = "app.antigravity.remote.action.STOP"
@@ -149,9 +234,11 @@ class RemoteBridgeService : Service() {
                     putExtra(EXTRA_LANGUAGE_CODE, languageCode)
                 }
             }
+            coordinator.onRequestStart()
             try {
                 ContextCompat.startForegroundService(hostContext, intent)
             } catch (_: Throwable) {
+                coordinator.onStartCallFailed()
                 // Gracefully swallow ForegroundServiceStartNotAllowedException on API 31+ if backgrounded
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     val ignored = ForegroundServiceStartNotAllowedException::class.java.simpleName
@@ -161,10 +248,15 @@ class RemoteBridgeService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, RemoteBridgeService::class.java).apply {
-                action = ACTION_STOP
+            val hostContext = context.applicationContext ?: context
+            when (coordinator.onRequestStop()) {
+                ForegroundServiceCoordinator.StopDecision.NO_OP,
+                ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START -> return
+                ForegroundServiceCoordinator.StopDecision.STOP_SERVICE_NOW -> {
+                    val intent = Intent(hostContext, RemoteBridgeService::class.java)
+                    runCatching { hostContext.stopService(intent) }
+                }
             }
-            runCatching { context.startService(intent) }
         }
 
         /**

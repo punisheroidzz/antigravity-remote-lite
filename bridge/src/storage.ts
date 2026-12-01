@@ -139,6 +139,7 @@ export class EventJournal {
 export class BridgeStorage {
   private readonly db: DatabaseSync;
   public readonly dbPath: string;
+  private txDepth = 0;
 
   constructor(dataDir: string, options?: { skipAcl?: boolean }) {
     if (!options?.skipAcl) {
@@ -739,6 +740,26 @@ export class BridgeStorage {
     this.db
       .prepare('INSERT INTO audit_log (ts, event_type, actor, detail) VALUES (?, ?, ?, ?)')
       .run(Date.now(), eventType, actor, detail.slice(0, 1000));
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      return fn();
+    }
+    this.txDepth += 1;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK');
+      } catch {}
+      throw err;
+    } finally {
+      this.txDepth -= 1;
+    }
   }
 
   close(): void {

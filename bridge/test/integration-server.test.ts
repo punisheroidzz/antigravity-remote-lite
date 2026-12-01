@@ -85,6 +85,7 @@ class FakeAcpManager extends EventEmitter implements AcpManagerInterface {
     options?: CreateWindowOptions;
   } | null = null;
   public lastPromptAttachmentIds: string[] = [];
+  public activatedWindowIds: string[] = [];
   private caps: BridgeCapabilitiesDto = {
     allowRemoteAuto: false,
     allowRemoteTurbo: false,
@@ -120,6 +121,10 @@ class FakeAcpManager extends EventEmitter implements AcpManagerInterface {
   }
 
   notifySwarmChangedForSession(_convId: string): void {}
+
+  activateWindow(windowId: string): void {
+    this.activatedWindowIds.push(windowId);
+  }
 
   getInProgressMessages(windowId: string): ChatMessageDto[] {
     return this.inProgressByWindow.get(windowId) ?? [];
@@ -487,7 +492,7 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         allowRemoteTurbo: boolean;
       };
       assert.equal(health.ok, true);
-      assert.equal(health.version, '1.0.5');
+      assert.equal(health.version, '1.0.6');
       assert.equal(health.allowRemoteAuto, false);
       assert.equal(health.allowRemoteTurbo, false);
 
@@ -1993,7 +1998,7 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         headers: { Host: lanHost, Authorization: lanHealthAuth.authorization },
       });
       assert.equal(lanHealthRes.status, 200);
-      assert.equal((JSON.parse(lanHealthRes.body) as { version: string }).version, '1.0.5');
+      assert.equal((JSON.parse(lanHealthRes.body) as { version: string }).version, '1.0.6');
 
       // OkHttp MultipartBody.FORM JPEG upload over secondary LAN HTTPS TLS with ARL2 + X-Content-SHA256
       const sampleJpeg = Buffer.from([
@@ -3292,6 +3297,254 @@ describe('BridgeServer HTTP/WS Protocol & Security Integration', () => {
         for (const rawUuid of [convBound, convPlain, convOrphan]) {
           assert.equal(allWireJson.toLowerCase().includes(rawUuid.toLowerCase()), false, `Raw UUID leaked over WS: ${rawUuid}`);
         }
+      } finally {
+        ws.close();
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
+  it('v1.0.6 window.select triggers lazy activateWindow + chat.snapshot and hello trims large window lists under byte cap', async () => {
+    const tmpRoot = makeTempDir('v106-winselect');
+    const dataDir = path.join(tmpRoot, 'data');
+    const wsDir = path.join(tmpRoot, 'workspace');
+    fs.mkdirSync(wsDir, { recursive: true });
+
+    const fakeAcp = new FakeAcpManager();
+    const server = new BridgeServer({
+      config: {
+        host: '127.0.0.1',
+        port: 0,
+        serverName: 'WinSelectPC',
+        dataDir,
+        workspaceRoots: [{ id: 'ws1', label: 'WS1', path: wsDir }],
+        watchAllowlist: [],
+        allowedHosts: [],
+        allowRemoteAuto: false,
+        allowRemoteTurbo: false,
+        turboTtlMs: 900_000,
+        maxActiveWorkers: 4,
+        workerIdleEvictMs: 900_000,
+        enableTls: false,
+        keepAwakeWhileActive: false,
+        syncDesktopWindows: false,
+        enableGistDiscovery: false,
+        enableLanListener: false,
+        enableLanRendezvous: false,
+      },
+      acpManager: fakeAcp,
+      skipStartupSandboxProbe: true,
+      skipAcl: true,
+      skipDpapi: true,
+      allowHiddenTestSubtree: true,
+      disableAdminControl: true,
+    });
+
+    try {
+      const info = await server.start();
+      server.registerTunnelEndpoint('https://demo-v106-select.trycloudflare.com', 'demo-v106-select.trycloudflare.com', {
+        skipSync: true,
+      });
+
+      // Seed 45 idle windows (beyond eager 40-window snapshot cap) with persisted messages
+      const createdIds: string[] = [];
+      for (let i = 0; i < 45; i++) {
+        const w = await fakeAcp.createWindow(wsDir, `History Chat #${i + 1}`);
+        createdIds.push(w.windowId);
+      }
+      server.getStorage().runInTransaction(() => {
+        for (let i = 0; i < createdIds.length; i++) {
+          const wId = createdIds[i];
+          const ts = Date.now() - (45 - i) * 1000;
+          server.getStorage().upsertWindow({
+            windowId: wId,
+            acpSessionId: `sess_${i}`,
+            title: `History Chat #${i + 1}`,
+            cwd: wsDir,
+            cwdDisplay: 'workspace',
+            policy: 'default',
+            model: 'gemini-4-neon',
+            availableModels: [],
+            thoughtLevel: 'high',
+            availableThoughtLevels: [],
+            unreadCount: 0,
+            createdAt: ts,
+            updatedAt: ts,
+            closed: false,
+          });
+          server.getStorage().saveMessage(wId, {
+            messageId: `msg_${i}`,
+            role: 'agent',
+            text: `Stored history for chat ${i + 1}`,
+            isStreaming: false,
+            createdAt: ts,
+            updatedAt: ts,
+          });
+        }
+      });
+      const deepWindowId = createdIds[44];
+
+      // Register v2 device
+      const ec = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+      const pubB64 = ec.publicKey.export({ type: 'spki', format: 'der' }).toString('base64');
+      const devId = 'dev_v106_winselect';
+      server.getStorage().saveDevice({
+        deviceId: devId,
+        deviceName: 'SelectPhone',
+        tokenHash: `v2:${crypto.createHash('sha256').update(pubB64).digest('hex')}`,
+        authScheme: 'ecdsa_p256_v2',
+        devicePubKey: pubB64,
+        discKeyDpapi: null,
+        createdAt: Date.now(),
+        revokedAt: null,
+      });
+
+      const hostHdr = `127.0.0.1:${info.port}`;
+      const wsAuth = signArl2Header(devId, ec.privateKey, {
+        method: 'GET',
+        pathname: '/ws',
+        host: hostHdr,
+      });
+      const ws = new WebSocket(`ws://127.0.0.1:${info.port}/ws`, {
+        headers: {
+          Host: hostHdr,
+          Authorization: wsAuth.authorization,
+          'X-ARL-Protocol': 'e2ee-v2',
+        },
+      });
+      const clientHs = clientStartWsE2eeHandshake({
+        deviceId: devId,
+        devicePrivKey: ec.privateKey,
+        upgradeNonce: wsAuth.nonce,
+      });
+
+      const received: ServerEnvelope[] = [];
+      let e2eeChan: ReturnType<typeof clientHs.complete> | null = null;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('WS hello timeout')), 8000);
+        ws.on('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        ws.on('open', () => {
+          ws.send(JSON.stringify(clientHs.clientHello));
+        });
+        ws.on('message', (data) => {
+          const text = data.toString('utf8');
+          if (!e2eeChan) {
+            e2eeChan = clientHs.complete(text, server.getIdentityStore().getServerIdPubSpkiB64());
+            ws.send(e2eeChan.encryptFrame(JSON.stringify({ type: 'client.resume', lastSeq: 0 })));
+            return;
+          }
+          const env = JSON.parse(e2eeChan.decryptFrame(text)) as ServerEnvelope;
+          received.push(env);
+          if (env.type === 'hello') {
+            clearTimeout(timer);
+            resolve();
+          }
+        });
+      });
+
+      try {
+        await new Promise((r) => setTimeout(r, 150));
+
+        const helloEnv = received.find((e) => e.type === 'hello')!;
+        const helloPayload = helloEnv.payload as HelloPayloadDto;
+        assert.equal(helloPayload.remoteUrl, 'https://demo-v106-select.trycloudflare.com');
+        assert.ok(Buffer.byteLength(JSON.stringify(helloEnv), 'utf8') <= 240 * 1024);
+
+        // Eager initial burst sends at most 40 idle snapshots and auto-activates window #0
+        const eagerSnapshots = received.filter((e) => e.type === 'chat.snapshot');
+        assert.equal(eagerSnapshots.length, 40, 'Expected bounded eager snapshot burst of 40 idle windows');
+        assert.ok(fakeAcp.activatedWindowIds.includes(createdIds[0]));
+        assert.equal(
+          eagerSnapshots.some((e) => (e.payload as { windowId: string }).windowId === deepWindowId),
+          false,
+          'Window #45 should be deferred until window.select'
+        );
+
+        // Sending `window.select` for window #45 activates it and streams its chat.snapshot on demand!
+        ws.send(e2eeChan!.encryptFrame(JSON.stringify({ type: 'window.select', windowId: deepWindowId })));
+        const deadline = Date.now() + 3000;
+        while (
+          !received.some(
+            (e) => e.type === 'chat.snapshot' && (e.payload as { windowId: string }).windowId === deepWindowId
+          ) &&
+          Date.now() < deadline
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+
+        assert.ok(
+          fakeAcp.activatedWindowIds.includes(deepWindowId),
+          'window.select must call acpManager.activateWindow(windowId)'
+        );
+        const deepSnap = received.find(
+          (e) => e.type === 'chat.snapshot' && (e.payload as { windowId: string }).windowId === deepWindowId
+        );
+        assert.ok(deepSnap, 'window.select must return chat.snapshot for the selected historical window');
+        const snapMessages = (deepSnap!.payload as { messages: ChatMessageDto[] }).messages;
+        assert.equal(snapMessages.length, 1);
+        assert.equal(snapMessages[0].text, 'Stored history for chat 45');
+
+        // RT-V106-05: A single oversized (>220 KiB) persisted message must be truncated to stay <= 220 KiB
+        const hugeWin = await fakeAcp.createWindow(wsDir, 'Oversized Single Message Chat');
+        const hugeTs = Date.now() - 500;
+        const hugeText = 'X'.repeat(250 * 1024);
+        const hugeThoughtSteps = Array.from({ length: 12 }, (_, idx) => `Step ${idx}: ` + 'T'.repeat(2048));
+        server.getStorage().upsertWindow({
+          windowId: hugeWin.windowId,
+          acpSessionId: 'sess_huge_rt_v106_05',
+          title: 'Oversized Single Message Chat',
+          cwd: wsDir,
+          cwdDisplay: 'workspace',
+          policy: 'default',
+          model: 'gemini-4-neon',
+          availableModels: [],
+          thoughtLevel: 'high',
+          availableThoughtLevels: [],
+          unreadCount: 0,
+          createdAt: hugeTs,
+          updatedAt: hugeTs,
+          closed: false,
+        });
+        server.getStorage().saveMessage(hugeWin.windowId, {
+          messageId: 'msg_huge_single',
+          role: 'agent',
+          text: hugeText,
+          thoughtSummary: 'Massive reasoning step',
+          thoughtSteps: hugeThoughtSteps,
+          isStreaming: false,
+          createdAt: hugeTs,
+          updatedAt: hugeTs,
+        });
+
+        ws.send(e2eeChan!.encryptFrame(JSON.stringify({ type: 'window.select', windowId: hugeWin.windowId })));
+        const hugeDeadline = Date.now() + 3000;
+        while (
+          !received.some(
+            (e) => e.type === 'chat.snapshot' && (e.payload as { windowId: string }).windowId === hugeWin.windowId
+          ) &&
+          Date.now() < hugeDeadline
+        ) {
+          await new Promise((r) => setTimeout(r, 25));
+        }
+
+        const hugeSnap = received.find(
+          (e) => e.type === 'chat.snapshot' && (e.payload as { windowId: string }).windowId === hugeWin.windowId
+        );
+        assert.ok(hugeSnap, 'Expected chat.snapshot for single oversized message window');
+        const hugeSnapBytes = Buffer.byteLength(JSON.stringify(hugeSnap), 'utf8');
+        assert.ok(
+          hugeSnapBytes <= 220 * 1024,
+          `Single oversized chat.snapshot must stay <= 220 KiB, got ${hugeSnapBytes} bytes`
+        );
+        const hugeSnapMsgs = (hugeSnap!.payload as { messages: ChatMessageDto[] }).messages;
+        assert.equal(hugeSnapMsgs.length, 1);
+        assert.ok(hugeSnapMsgs[0].text.endsWith('…[truncated]'));
+        // Persisted SQLite message must remain untouched
+        assert.equal(server.getStorage().getRecentMessages(hugeWin.windowId, 1)[0].text.length, hugeText.length);
       } finally {
         ws.close();
       }

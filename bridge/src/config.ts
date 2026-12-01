@@ -4,7 +4,7 @@ import path from 'node:path';
 import { expandLocalEnvVars } from './path-jail.js';
 import type { BridgeConfig } from './types.js';
 
-export const BRIDGE_VERSION = '1.0.5';
+export const BRIDGE_VERSION = '1.0.6';
 
 export function getDefaultScratchDir(): string {
   const userProfile = process.env.USERPROFILE || os.homedir();
@@ -191,8 +191,8 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
     typeof raw.syncDesktopWindowsLimit === 'number' &&
     Number.isInteger(raw.syncDesktopWindowsLimit) &&
     raw.syncDesktopWindowsLimit >= 1
-      ? Math.min(raw.syncDesktopWindowsLimit, 24)
-      : 12;
+      ? Math.min(raw.syncDesktopWindowsLimit, 1_000)
+      : 500;
   const acpAppDataDir =
     typeof raw.acpAppDataDir === 'string' && raw.acpAppDataDir.trim()
       ? raw.acpAppDataDir.trim()

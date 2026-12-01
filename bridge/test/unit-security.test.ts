@@ -2758,7 +2758,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       isTty: false,
       qrRenderer: async () => '██ MOCK QR ██',
     });
-    assert.ok(onceOutput.includes('v1.0.5'));
+    assert.ok(onceOutput.includes('v1.0.6'));
     assert.ok(onceOutput.includes('DemoPC'));
     assert.ok(onceOutput.includes('██ MOCK QR ██'));
     assert.equal(onceOutput.includes(sampleSetupUri), false, 'Never print plaintext ag2:// URI to stdout');
@@ -2972,6 +2972,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     assert.equal(compareSemver('1.0.3', '1.0.4'), -1);
     assert.equal(deriveSyntheticVersionCode('1.0.4'), 15);
     assert.equal(deriveSyntheticVersionCode('1.0.5'), 16);
+    assert.equal(deriveSyntheticVersionCode('1.0.6'), 17);
 
     const payloadBytes = Buffer.from('verified-apk-payload-bytes', 'utf8');
     const shaHex = crypto.createHash('sha256').update(payloadBytes).digest('hex');

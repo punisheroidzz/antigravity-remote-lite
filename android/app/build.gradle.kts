@@ -13,8 +13,8 @@ android {
         applicationId = "app.antigravity.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.0.5"
+        versionCode = 17
+        versionName = "1.0.6"
 
         val discoveryBundleRaw = (System.getenv("AG_DISCOVERY_BUNDLE") ?: "").trim()
         val discoveryBundleEscaped = discoveryBundleRaw

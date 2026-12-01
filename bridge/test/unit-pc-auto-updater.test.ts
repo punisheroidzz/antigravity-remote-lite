@@ -208,6 +208,7 @@ function buildValidStandaloneReleaseZip(
   const top = 'Antigravity-Remote-Lite-PC';
   const entries: CraftedZipEntry[] = [
     { name: `${top}/Start-Remote-Lite.cmd`, content: `@echo off\necho v${ver}\n` },
+    { name: `${top}/Stop-Remote-Lite.cmd`, content: `@echo off\necho stop v${ver}\n` },
     { name: `${top}/README.md`, content: `# v${ver}\n` },
     { name: `${top}/LICENSE`, content: 'MIT\n' },
     {
@@ -227,6 +228,10 @@ function buildValidStandaloneReleaseZip(
     {
       name: `${top}/bridge/scripts/install-autostart.ps1`,
       content: `# updated-script-${ver}\n`,
+    },
+    {
+      name: `${top}/bridge/scripts/stop-bridge.ps1`,
+      content: `# stop-script-${ver}\n`,
     },
     {
       name: `${top}/bridge/node_modules/ws/index.js`,
@@ -614,6 +619,18 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
         .readFileSync(path.join(installRoot, 'bridge', 'node_modules', 'ws', 'index.js'), 'utf8')
         .includes('original-ws-module')
     );
+    assert.ok(
+      fs
+        .readFileSync(path.join(installRoot, 'Stop-Remote-Lite.cmd'), 'utf8')
+        .includes('stop v1.0.6'),
+      'v1.0.5 -> v1.0.6 auto-update must install Stop-Remote-Lite.cmd'
+    );
+    assert.ok(
+      fs
+        .readFileSync(path.join(installRoot, 'bridge', 'scripts', 'stop-bridge.ps1'), 'utf8')
+        .includes('stop-script-1.0.6'),
+      'v1.0.5 -> v1.0.6 auto-update must install bridge/scripts/stop-bridge.ps1'
+    );
 
     // 2. Apply update with changed dependencies -> node_modules IS swapped
     const zip2 = buildValidStandaloneReleaseZip(path.join(workDir, 'v1.0.7.zip'), {
@@ -673,6 +690,32 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
         .readFileSync(path.join(installRoot, 'bridge', 'dist', 'src', 'index.js'), 'utf8')
         .includes('updated-v1.0.7'),
       'bridge/dist must roll back completely on mid-swap error'
+    );
+    assert.ok(
+      fs
+        .readFileSync(path.join(installRoot, 'Stop-Remote-Lite.cmd'), 'utf8')
+        .includes('stop v1.0.7'),
+      'Stop-Remote-Lite.cmd must roll back to previous version on mid-swap error'
+    );
+    assert.ok(
+      fs
+        .readFileSync(path.join(installRoot, 'bridge', 'scripts', 'stop-bridge.ps1'), 'utf8')
+        .includes('stop-script-1.0.7'),
+      'bridge/scripts/stop-bridge.ps1 must roll back to previous version on mid-swap error'
+    );
+
+    // 4b. Mid-swap error when Stop-Remote-Lite.cmd did NOT previously exist unlinks it cleanly on rollback
+    fs.unlinkSync(path.join(installRoot, 'Stop-Remote-Lite.cmd'));
+    await assert.rejects(() =>
+      applyPcBridgeZipFileUpdate(zip3.zipPath, installRoot, {
+        skipTaskRestart: true,
+        allowInTest: true,
+      })
+    );
+    assert.equal(
+      fs.existsSync(path.join(installRoot, 'Stop-Remote-Lite.cmd')),
+      false,
+      'Newly introduced Stop-Remote-Lite.cmd must be unlinked on mid-swap rollback'
     );
   });
 
@@ -895,12 +938,12 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
     fs.mkdirSync(wsRoot, { recursive: true });
     createMockStandaloneInstall(standaloneRoot, { version: BRIDGE_VERSION });
 
-    const apkBytes = Buffer.from('PK\x03\x04FAKE-ANDROID-APK-V106');
+    const apkBytes = Buffer.from('PK\x03\x04FAKE-ANDROID-APK-V107');
     const apkSha = crypto.createHash('sha256').update(apkBytes).digest('hex').toLowerCase();
-    const pcZip = buildValidStandaloneReleaseZip(path.join(workDir, 'release-v1.0.6.zip'), {
-      version: '1.0.6',
+    const pcZip = buildValidStandaloneReleaseZip(path.join(workDir, 'release-v1.0.7.zip'), {
+      version: '1.0.7',
       deps: { ws: '^8.18.1' },
-      indexMarker: 'E2E-APPLIED-V106-MARKER',
+      indexMarker: 'E2E-APPLIED-V107-MARKER',
       includeSkippedSensitiveEntries: true,
     });
 
@@ -909,19 +952,19 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
     const mockReleaseServer = http.createServer((req, res) => {
       if (req.url === '/releases/latest') {
         const body = JSON.stringify({
-          tag_name: 'v1.0.6',
+          tag_name: 'v1.0.7',
           draft: false,
           prerelease: false,
           published_at: new Date().toISOString(),
           assets: [
             {
-              name: 'antigravity-remote-lite-v1.0.6.apk',
+              name: 'antigravity-remote-lite-v1.0.7.apk',
               size: apkBytes.length,
               digest: `sha256:${apkSha}`,
               browser_download_url: `http://127.0.0.1:${releasePort}/download/app.apk`,
             },
             {
-              name: 'antigravity-remote-lite-windows-pc-v1.0.6.zip',
+              name: 'antigravity-remote-lite-windows-pc-v1.0.7.zip',
               size: pcZip.zipBytes.length,
               digest: `sha256:${pcZip.sha256}`,
               browser_download_url: `http://127.0.0.1:${releasePort}/download/windows-pc.zip`,
@@ -982,6 +1025,7 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
       };
 
       const restartEvents: string[] = [];
+      const shutdownEvents: string[] = [];
       server = new BridgeServer({
         config,
         skipStartupSandboxProbe: true,
@@ -1000,6 +1044,9 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
       });
       server.setRequestGracefulRestartHook(async (reason) => {
         restartEvents.push(reason);
+      });
+      server.setRequestGracefulShutdownHook(async (reason) => {
+        shutdownEvents.push(reason);
       });
 
       const info = await server.start();
@@ -1164,7 +1211,7 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
         port: info.port,
         method: 'GET',
         path: '/api/app/update-info',
-        headers: { ...signArl2('GET', '/api/app/update-info').headers, 'X-Client-Version': '1.0.5' },
+        headers: { ...signArl2('GET', '/api/app/update-info').headers, 'X-Client-Version': '1.0.6' },
       });
       assert.equal(infoRes.status, 200);
       const updateInfoJson = JSON.parse(infoRes.body.toString('utf8')) as {
@@ -1174,7 +1221,7 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
         pcUpdateScheduled: boolean;
       };
       assert.equal(updateInfoJson.available, true);
-      assert.equal(updateInfoJson.versionName, '1.0.6');
+      assert.equal(updateInfoJson.versionName, '1.0.7');
       assert.equal(updateInfoJson.sha256, apkSha);
       assert.equal(updateInfoJson.pcUpdateScheduled, true);
 
@@ -1198,11 +1245,11 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
       while (restartEvents.length === 0 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 100));
       }
-      assert.deepEqual(restartEvents, ['pc-auto-update-v1.0.6']);
+      assert.deepEqual(restartEvents, ['pc-auto-update-v1.0.7']);
       assert.ok(
         fs
           .readFileSync(path.join(standaloneRoot, 'bridge', 'dist', 'src', 'index.js'), 'utf8')
-          .includes('E2E-APPLIED-V106-MARKER')
+          .includes('E2E-APPLIED-V107-MARKER')
       );
       assert.ok(
         fs
@@ -1265,7 +1312,7 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
       await new Promise((r) => setTimeout(r, 250));
       assert.ok(restartEvents.includes('test-admin-restart'));
 
-      // 4. Verify GET /admin/auth/status includes pcAutoUpdate status (with zero secrets)
+      // 4. Verify GET /admin/auth/status includes pid, bridgeDir, and pcAutoUpdate status (with zero secrets)
       const statusRes = await rawHttpRequest({
         port: adminJson.port,
         method: 'GET',
@@ -1278,11 +1325,70 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
       assert.equal(statusRes.status, 200);
       const statusJson = JSON.parse(statusRes.body.toString('utf8')) as {
         version: string;
+        pid: number;
+        bridgeDir: string;
         pcAutoUpdate: { eligible: boolean; state: string };
       };
       assert.equal(statusJson.version, BRIDGE_VERSION);
+      assert.equal(statusJson.pid, process.pid);
+      assert.ok(typeof statusJson.bridgeDir === 'string' && statusJson.bridgeDir.length > 0);
       assert.equal(statusJson.pcAutoUpdate.eligible, true);
       assert.equal(statusJson.pcAutoUpdate.state, 'restarting');
+
+      // 4b. Verify POST /admin/shutdown security & invocation of gracefulShutdownHook (NOT restartHook!)
+      const badShutOrigin = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'POST',
+        path: '/admin/shutdown',
+        headers: {
+          Host: `127.0.0.1:${adminJson.port}`,
+          Origin: 'https://evil.example',
+          'X-Bridge-Admin': adminJson.secret,
+        },
+      });
+      assert.equal(badShutOrigin.status, 403);
+
+      const badShutHost = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'POST',
+        path: '/admin/shutdown',
+        headers: {
+          Host: 'evil.example',
+          'X-Bridge-Admin': adminJson.secret,
+        },
+      });
+      assert.equal(badShutHost.status, 421);
+
+      const badShutSecret = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'POST',
+        path: '/admin/shutdown',
+        headers: {
+          Host: `127.0.0.1:${adminJson.port}`,
+          'X-Bridge-Admin': 'wrong-secret',
+        },
+      });
+      assert.equal(badShutSecret.status, 401);
+
+      const restartsBeforeShutdown = restartEvents.length;
+      const goodShutdown = await rawHttpRequest({
+        port: adminJson.port,
+        method: 'POST',
+        path: '/admin/shutdown',
+        headers: {
+          Host: `127.0.0.1:${adminJson.port}`,
+          'X-Bridge-Admin': adminJson.secret,
+        },
+      });
+      assert.equal(goodShutdown.status, 200);
+      assert.equal(JSON.parse(goodShutdown.body.toString('utf8')).ok, true);
+      await new Promise((r) => setTimeout(r, 250));
+      assert.deepEqual(shutdownEvents, ['admin-shutdown']);
+      assert.equal(
+        restartEvents.length,
+        restartsBeforeShutdown,
+        'POST /admin/shutdown must NOT invoke graceful restart hook'
+      );
 
       // 5. Verify setup-cli.ts [U] refuses developer .git checkout cleanly without downloading
       const devCheckoutDir = makeTmpDir('arl-setup-cli-dev-');
@@ -1307,9 +1413,16 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
         installRootDir: devCheckoutDir,
         allowPcUpdateInTest: true,
       });
-      await new Promise((r) => setTimeout(r, 100));
+      const readyDeadline1 = Date.now() + 5_000;
+      while (!cliOut.includes('QR') && Date.now() < readyDeadline1) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       fakeStdin.emit('data', 'u');
-      await new Promise((r) => setTimeout(r, 100));
+      const rejectDeadline = Date.now() + 5_000;
+      while (!cliOut.includes('git_checkout') && Date.now() < rejectDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      await new Promise((r) => setTimeout(r, 25));
       fakeStdin.emit('data', 'q');
       await cliDone;
       assert.ok(cliOut.includes('git_checkout'), 'setup-cli [U] must reject developer .git checkout');
@@ -1336,32 +1449,36 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
         installRootDir: cliStandaloneDir,
         allowPcUpdateInTest: true,
       });
-      await new Promise((r) => setTimeout(r, 100));
+      const readyDeadline2 = Date.now() + 5_000;
+      while (!cliOut2.includes('QR') && Date.now() < readyDeadline2) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       fakeStdin2.emit('data', 'u');
       const cliDeadline = Date.now() + 15_000;
-      while (!cliOut2.includes('Updated PC Bridge to v1.0.6') && Date.now() < cliDeadline) {
+      while (!cliOut2.includes('Updated PC Bridge to v1.0.7') && Date.now() < cliDeadline) {
         await new Promise((r) => setTimeout(r, 100));
       }
+      await new Promise((r) => setTimeout(r, 25));
       fakeStdin2.emit('data', 'q');
       await cliDone2;
-      assert.ok(cliOut2.includes('Updated PC Bridge to v1.0.6'));
+      assert.ok(cliOut2.includes('Updated PC Bridge to v1.0.7'));
       assert.ok(
         fs
           .readFileSync(path.join(cliStandaloneDir, 'bridge', 'dist', 'src', 'index.js'), 'utf8')
-          .includes('E2E-APPLIED-V106-MARKER')
+          .includes('E2E-APPLIED-V107-MARKER')
       );
       await new Promise((r) => setTimeout(r, 250));
-      assert.ok(restartEvents.includes('setup-cli-update-v1.0.6'));
+      assert.ok(restartEvents.includes('setup-cli-update-v1.0.7'));
 
       // 6. Verify parseGitHubLatestReleaseJson works with loopback env
       const parsedLoop = parseGitHubLatestReleaseJson(
         {
-          tag_name: 'v1.0.6',
+          tag_name: 'v1.0.7',
           draft: false,
           prerelease: false,
           assets: [
             {
-              name: 'antigravity-remote-lite-windows-pc-v1.0.6.zip',
+              name: 'antigravity-remote-lite-windows-pc-v1.0.7.zip',
               size: pcZip.zipBytes.length,
               digest: `sha256:${pcZip.sha256}`,
               browser_download_url: `http://127.0.0.1:${releasePort}/download/windows-pc.zip`,
@@ -1768,11 +1885,11 @@ describe('Antigravity Remote Lite v1.0.5 — PC Auto-Updater Security & Lifecycl
       maxConcurrentApkStreams: 2,
       apkStreamInactivityTimeoutMs: 300,
       publicReleaseFetcher: async () => ({
-        versionName: '1.0.6',
-        versionCode: 17,
+        versionName: '1.0.7',
+        versionCode: 18,
         updatedAt: Date.now(),
         apkAsset: {
-          name: 'app-v1.0.6.apk',
+          name: 'app-v1.0.7.apk',
           sizeBytes: apkBytes.length,
           sha256: apkSha,
           downloadUrl: `http://127.0.0.1:${mockPort}/download/app.apk`,

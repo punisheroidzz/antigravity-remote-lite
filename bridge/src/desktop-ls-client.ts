@@ -14,9 +14,20 @@ const DEFAULT_DISCOVER_RETRY_COUNT = 5;
 const DEFAULT_DISCOVER_RETRY_DELAY_MS = 1_200;
 const DEFAULT_PERMISSION_CACHE_TTL_MS = 5_000;
 const MAX_CONNECT_FRAME_BYTES = 16 * 1024 * 1024; // 16 MiB safety cap per frame
+const MAX_SUMMARIES_PER_FRAME = 2_000;
+const MAX_CASCADE_ID_LENGTH = 128;
+const RESERVED_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const UNARY_TIMEOUT_MS = 15_000;
 const MEDIA_UNARY_TIMEOUT_MS = 30_000;
 const STATUS_TIMEOUT_MS = 8_000;
+
+function sanitizeCascadeId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CASCADE_ID_LENGTH) return '';
+  if (RESERVED_PROTO_KEYS.has(trimmed)) return '';
+  return trimmed;
+}
 
 const SENSITIVE_HOME_DIRS = [
   '.ssh',
@@ -488,9 +499,15 @@ export class ConnectFrameDecoder {
 
       let text: string;
       try {
-        const decodedBuf = isCompressed ? zlib.gunzipSync(rawPayload) : rawPayload;
+        const decodedBuf = isCompressed
+          ? zlib.gunzipSync(rawPayload, { maxOutputLength: MAX_CONNECT_FRAME_BYTES })
+          : rawPayload;
         text = decodedBuf.toString('utf8');
-      } catch {
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE') {
+          this.acc = Buffer.alloc(0);
+          throw new Error(`Decompressed Connect frame exceeds safety cap (${MAX_CONNECT_FRAME_BYTES} bytes)`);
+        }
         frames.push({ flags, isEndStream, json: null });
         continue;
       }
@@ -1352,63 +1369,108 @@ export class DesktopLsClient {
   }
 
   async listConversations(
-    pageSize = 30,
+    maxResults = 500,
     options?: { projectId?: string }
   ): Promise<DesktopConversationSummary[]> {
     const ep = this.endpoint;
     if (!ep) return [];
-    const reqBody: Record<string, unknown> = {
-      pageSize: Math.min(Math.max(pageSize, 1), 100),
-      includeArchived: false,
-    };
-    if (options?.projectId && options.projectId.trim()) {
-      reqBody.projectId = options.projectId.trim();
-    }
-    const res = await this.callUnaryOnEndpoint(
-      ep,
-      '/product.v1.ConversationService/ListConversations',
-      reqBody,
-      'x-antigravity-csrf-token',
-      10_000
-    );
-    if (res.status !== 200 || !res.json) return [];
-    const rawList = Array.isArray(res.json.conversations)
-      ? (res.json.conversations as Array<Record<string, unknown>>)
-      : [];
+    const targetLimit = Math.min(Math.max(Math.trunc(maxResults), 1), 1_000);
     const out: DesktopConversationSummary[] = [];
-    for (const c of rawList) {
-      const id = typeof c.id === 'string' ? c.id.trim() : '';
-      if (!id) continue;
-      const meta = (c.metadata ?? {}) as Record<string, unknown>;
-      const ann = (c.annotations ?? {}) as Record<string, unknown>;
-      const st = (c.state ?? {}) as Record<string, unknown>;
-      const parentId =
-        typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()
-          ? meta.parentConversationId.trim()
-          : null;
-      const projectId =
-        typeof meta.projectId === 'string' && meta.projectId.trim()
-          ? meta.projectId.trim()
-          : null;
-      const annTitle = typeof ann.title === 'string' ? ann.title.trim() : '';
-      const rawSummary = typeof st.summary === 'string' ? st.summary.trim() : '';
-      const rawTitle =
-        (annTitle && !isDefaultConversationTitle(annTitle) ? annTitle : '') ||
-        rawSummary ||
-        annTitle ||
-        'Диалог на ноутбуке';
-      out.push({
-        cascadeId: id,
-        title: this.redactor.redactString(rawTitle).slice(0, 64) || 'Диалог на ноутбуке',
-        summary: this.redactor.redactString(rawSummary).slice(0, 200),
-        createdAtMs: parseTimestampMs(meta.createTime, Date.now()),
-        updatedAtMs: parseTimestampMs(st.updateTime, parseTimestampMs(meta.createTime, Date.now())),
-        runState: String(st.runState || '') === 'RUN_STATE_RUNNING' ? 'running' : 'idle',
-        workspaceUris: [],
-        archived: Boolean(ann.archived),
-        parentConversationId: parentId,
-        projectId,
-      });
+    const seenIds = new Set<string>();
+    let pageToken = '';
+    const maxPages = Math.min(20, Math.max(1, Math.ceil(targetLimit / 100) + 2));
+
+    for (let page = 0; page < maxPages && out.length < targetLimit; page++) {
+      const remaining = targetLimit - out.length;
+      const reqBody: Record<string, unknown> = {
+        pageSize: Math.min(Math.max(remaining, 1), 100),
+        includeArchived: false,
+      };
+      if (options?.projectId && options.projectId.trim()) {
+        reqBody.projectId = options.projectId.trim();
+      }
+      if (pageToken) {
+        reqBody.pageToken = pageToken;
+      }
+
+      let res: { status: number; json: Record<string, unknown> | null };
+      try {
+        res = await this.callUnaryOnEndpoint(
+          ep,
+          '/product.v1.ConversationService/ListConversations',
+          reqBody,
+          'x-antigravity-csrf-token',
+          25_000
+        );
+      } catch (err) {
+        if (out.length > 0) break;
+        throw err;
+      }
+      if (res.status !== 200 || !res.json) break;
+      const rawList = Array.isArray(res.json.conversations)
+        ? (res.json.conversations as Array<Record<string, unknown>>)
+        : [];
+      if (rawList.length === 0) break;
+
+      let addedOnPage = 0;
+      for (const c of rawList as unknown[]) {
+        if (out.length >= targetLimit) break;
+        if (!c || typeof c !== 'object' || Array.isArray(c)) continue;
+        const rec = c as Record<string, unknown>;
+        const id = sanitizeCascadeId(rec.id);
+        if (!id || seenIds.has(id)) continue;
+        seenIds.add(id);
+        addedOnPage += 1;
+        const meta = (
+          rec.metadata && typeof rec.metadata === 'object' && !Array.isArray(rec.metadata)
+            ? rec.metadata
+            : {}
+        ) as Record<string, unknown>;
+        const ann = (
+          rec.annotations && typeof rec.annotations === 'object' && !Array.isArray(rec.annotations)
+            ? rec.annotations
+            : {}
+        ) as Record<string, unknown>;
+        const st = (
+          rec.state && typeof rec.state === 'object' && !Array.isArray(rec.state)
+            ? rec.state
+            : {}
+        ) as Record<string, unknown>;
+        const parentId =
+          typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()
+            ? meta.parentConversationId.trim()
+            : null;
+        const projectId =
+          typeof meta.projectId === 'string' && meta.projectId.trim()
+            ? meta.projectId.trim()
+            : null;
+        const annTitle = typeof ann.title === 'string' ? ann.title.trim() : '';
+        const rawSummary = typeof st.summary === 'string' ? st.summary.trim() : '';
+        const rawTitle =
+          (annTitle && !isDefaultConversationTitle(annTitle) ? annTitle : '') ||
+          rawSummary ||
+          annTitle ||
+          'Диалог на ноутбуке';
+        out.push({
+          cascadeId: id,
+          title: this.redactor.redactString(rawTitle).slice(0, 64) || 'Диалог на ноутбуке',
+          summary: this.redactor.redactString(rawSummary).slice(0, 200),
+          createdAtMs: parseTimestampMs(meta.createTime, Date.now()),
+          updatedAtMs: parseTimestampMs(st.updateTime, parseTimestampMs(meta.createTime, Date.now())),
+          runState: String(st.runState || '') === 'RUN_STATE_RUNNING' ? 'running' : 'idle',
+          workspaceUris: [],
+          archived: Boolean(ann.archived),
+          parentConversationId: parentId,
+          projectId,
+        });
+      }
+
+      const nextToken =
+        typeof res.json.nextPageToken === 'string' ? res.json.nextPageToken.trim() : '';
+      if (!nextToken || nextToken === pageToken || addedOnPage === 0) {
+        break;
+      }
+      pageToken = nextToken;
     }
     return out;
   }
@@ -1434,7 +1496,7 @@ export class DesktopLsClient {
         .filter((x): x is string => typeof x === 'string')
         .map((s) => s.trim())
         .filter((s) => s.length > 0 && s !== 'outside-of-project')
-        .slice(0, 50);
+        .slice(0, 200);
       if (cleanIds.length === 0) return [];
 
       const readRes = await this.callUnaryOnEndpoint(
@@ -1895,11 +1957,32 @@ export class DesktopLsClient {
     const out: DesktopConversationSummary[] = [];
     const seen = new Set<string>();
 
-    const ingestEntry = (cascadeId: string, raw: Record<string, unknown>) => {
+    const ingestEntry = (rawCascadeId: string, raw: Record<string, unknown>) => {
+      if (out.length >= MAX_SUMMARIES_PER_FRAME) return;
+      const cascadeId = sanitizeCascadeId(rawCascadeId);
       if (!cascadeId || seen.has(cascadeId)) return;
-      const ann = (raw.annotations ?? {}) as Record<string, unknown>;
-      const meta = (raw.metadata ?? {}) as Record<string, unknown>;
-      const st = (raw.state ?? {}) as Record<string, unknown>;
+      const ann = (
+        raw.annotations && typeof raw.annotations === 'object' && !Array.isArray(raw.annotations)
+          ? raw.annotations
+          : {}
+      ) as Record<string, unknown>;
+      const meta = (
+        raw.metadata && typeof raw.metadata === 'object' && !Array.isArray(raw.metadata)
+          ? raw.metadata
+          : {}
+      ) as Record<string, unknown>;
+      const trajMeta = (
+        raw.trajectoryMetadata &&
+        typeof raw.trajectoryMetadata === 'object' &&
+        !Array.isArray(raw.trajectoryMetadata)
+          ? raw.trajectoryMetadata
+          : {}
+      ) as Record<string, unknown>;
+      const st = (
+        raw.state && typeof raw.state === 'object' && !Array.isArray(raw.state)
+          ? raw.state
+          : {}
+      ) as Record<string, unknown>;
       const annTitle = typeof ann.title === 'string' ? ann.title.trim() : '';
       const rawSummary =
         (typeof raw.summary === 'string' && raw.summary.trim()) ||
@@ -1914,42 +1997,65 @@ export class DesktopLsClient {
       const isRunning =
         rawStatus === 'CASCADE_RUN_STATUS_RUNNING' || rawStatus === 'RUN_STATE_RUNNING';
 
-      const uris: string[] = [];
-      if (Array.isArray(raw.workspaces)) {
-        for (const ws of raw.workspaces as Array<Record<string, unknown>>) {
-          if (typeof ws?.workspaceFolderAbsoluteUri === 'string') {
-            uris.push(ws.workspaceFolderAbsoluteUri);
+      const uriSet = new Set<string>();
+      const collectWorkspaces = (arr: unknown) => {
+        if (!Array.isArray(arr)) return;
+        for (const ws of arr as Array<Record<string, unknown>>) {
+          if (typeof ws?.workspaceFolderAbsoluteUri === 'string' && ws.workspaceFolderAbsoluteUri.trim()) {
+            uriSet.add(ws.workspaceFolderAbsoluteUri.trim());
           }
         }
-      }
-      if (Array.isArray(raw.workspaceUris)) {
-        for (const u of raw.workspaceUris) {
-          if (typeof u === 'string') uris.push(u);
+      };
+      const collectUris = (arr: unknown) => {
+        if (!Array.isArray(arr)) return;
+        for (const u of arr) {
+          if (typeof u === 'string' && u.trim()) uriSet.add(u.trim());
         }
-      }
+      };
+      collectWorkspaces(raw.workspaces);
+      collectWorkspaces(trajMeta.workspaces);
+      collectUris(raw.workspaceUris);
+      collectUris(trajMeta.workspaceUris);
+      const uris = [...uriSet];
 
+      const rootId =
+        typeof trajMeta.rootConversationId === 'string' && trajMeta.rootConversationId.trim()
+          ? trajMeta.rootConversationId.trim()
+          : typeof meta.rootConversationId === 'string' && meta.rootConversationId.trim()
+            ? meta.rootConversationId.trim()
+            : null;
       const parentId =
         typeof raw.parentConversationId === 'string' && raw.parentConversationId.trim()
           ? raw.parentConversationId.trim()
           : typeof meta.parentConversationId === 'string' && meta.parentConversationId.trim()
             ? meta.parentConversationId.trim()
-            : null;
+            : typeof trajMeta.parentConversationId === 'string' && trajMeta.parentConversationId.trim()
+              ? trajMeta.parentConversationId.trim()
+              : rootId && rootId.toLowerCase() !== cascadeId.trim().toLowerCase()
+                ? rootId
+                : null;
       const projectId =
         typeof meta.projectId === 'string' && meta.projectId.trim()
           ? meta.projectId.trim()
-          : typeof raw.projectId === 'string' && raw.projectId.trim()
-            ? raw.projectId.trim()
-            : null;
+          : typeof trajMeta.projectId === 'string' && trajMeta.projectId.trim()
+            ? trajMeta.projectId.trim()
+            : typeof raw.projectId === 'string' && raw.projectId.trim()
+              ? raw.projectId.trim()
+              : null;
 
+      const createdAtMs = parseTimestampMs(
+        raw.createdTime ?? meta.createTime ?? trajMeta.createdAt,
+        Date.now()
+      );
       seen.add(cascadeId);
       out.push({
         cascadeId,
         title: this.redactor.redactString(rawTitle).slice(0, 64) || 'Диалог на ноутбуке',
         summary: this.redactor.redactString(rawSummary).slice(0, 200),
-        createdAtMs: parseTimestampMs(raw.createdTime ?? meta.createTime, Date.now()),
+        createdAtMs,
         updatedAtMs: parseTimestampMs(
-          raw.lastModifiedTime ?? st.updateTime ?? raw.updatedAt ?? raw.createdTime ?? meta.createTime,
-          Date.now()
+          raw.lastModifiedTime ?? st.updateTime ?? raw.updatedAt ?? raw.createdTime ?? meta.createTime ?? trajMeta.createdAt,
+          createdAtMs
         ),
         runState: isRunning ? 'running' : 'idle',
         workspaceUris: uris,
@@ -1959,35 +2065,46 @@ export class DesktopLsClient {
       });
     };
 
-    // Handle map formats (`summaries`, `trajectorySummaries`, `update.itemsUpdated`, etc.)
+    // Handle map formats (`updates`, `summaries`, `trajectorySummaries`, `update.itemsUpdated`, etc.)
     const scanMap = (obj: unknown) => {
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return;
       for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+        if (out.length >= MAX_SUMMARIES_PER_FRAME) break;
         if (v && typeof v === 'object' && !Array.isArray(v)) {
           const rec = v as Record<string, unknown>;
-          const cid =
+          const cid = sanitizeCascadeId(
             typeof rec.cascadeId === 'string'
               ? rec.cascadeId
               : typeof rec.conversationId === 'string'
                 ? rec.conversationId
                 : /^[0-9a-f-]{16,}$/i.test(k)
                   ? k
-                  : '';
+                  : ''
+          );
           if (cid) ingestEntry(cid, rec);
         }
       }
     };
 
+    scanMap(frameJson.updates);
     scanMap(frameJson.summaries);
     scanMap(frameJson.trajectorySummaries);
     const update = frameJson.update as Record<string, unknown> | undefined;
-    if (update && typeof update === 'object') {
+    if (update && typeof update === 'object' && !Array.isArray(update)) {
+      scanMap(update.updates);
       scanMap(update.itemsUpdated);
       scanMap(update.summaries);
       if (Array.isArray(update.entries)) {
-        for (const e of update.entries as Array<Record<string, unknown>>) {
-          const cid = String(e.cascadeId || e.conversationId || e.id || '');
-          const sum = (e.summary && typeof e.summary === 'object' ? e.summary : e) as Record<string, unknown>;
+        for (const e of update.entries as unknown[]) {
+          if (out.length >= MAX_SUMMARIES_PER_FRAME) break;
+          if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+          const rec = e as Record<string, unknown>;
+          const cid = sanitizeCascadeId(rec.cascadeId ?? rec.conversationId ?? rec.id);
+          const sum = (
+            rec.summary && typeof rec.summary === 'object' && !Array.isArray(rec.summary)
+              ? rec.summary
+              : rec
+          ) as Record<string, unknown>;
           if (cid) ingestEntry(cid, sum);
         }
       }
@@ -2282,6 +2399,7 @@ export class DesktopLsClient {
           port: ep.httpPort,
           path: rpcPath,
           method: 'POST',
+          agent: false,
           headers: {
             'Content-Type': 'application/json',
             'Connect-Protocol-Version': '1',
@@ -2341,6 +2459,7 @@ export class DesktopLsClient {
         port: ep.httpPort,
         path: rpcPath,
         method: 'POST',
+        agent: false,
         headers: {
           'Content-Type': 'application/connect+json',
           'Connect-Protocol-Version': '1',

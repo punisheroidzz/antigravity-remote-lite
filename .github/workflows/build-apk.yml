@@ -7,6 +7,7 @@ on:
       - 'android/**'
       - 'bridge/**'
       - 'Start-Remote-Lite.cmd'
+      - 'Stop-Remote-Lite.cmd'
       - '.github/workflows/build-apk.yml'
   pull_request:
     branches: [main]
@@ -14,6 +15,7 @@ on:
       - 'android/**'
       - 'bridge/**'
       - 'Start-Remote-Lite.cmd'
+      - 'Stop-Remote-Lite.cmd'
       - '.github/workflows/build-apk.yml'
   workflow_dispatch:
     inputs:
@@ -62,9 +64,9 @@ jobs:
           $stageBridge = Join-Path $stageRoot 'bridge'
           $stageBin = Join-Path $stageBridge 'bin'
           New-Item -ItemType Directory -Force -Path (Join-Path $stageBridge 'dist'), (Join-Path $stageBridge 'scripts'), $stageBin | Out-Null
-          Copy-Item -LiteralPath 'Start-Remote-Lite.cmd', 'README.md', 'LICENSE' -Destination $stageRoot
+          Copy-Item -LiteralPath 'Start-Remote-Lite.cmd', 'Stop-Remote-Lite.cmd', 'README.md', 'LICENSE' -Destination $stageRoot
           Copy-Item -LiteralPath 'bridge/package.json', 'bridge/package-lock.json', 'bridge/bridge.config.example.json' -Destination $stageBridge
-          Copy-Item -LiteralPath 'bridge/scripts/install-autostart.ps1' -Destination (Join-Path $stageBridge 'scripts')
+          Copy-Item -LiteralPath 'bridge/scripts/install-autostart.ps1', 'bridge/scripts/stop-bridge.ps1' -Destination (Join-Path $stageBridge 'scripts')
           Copy-Item -Path 'bridge/dist/src' -Destination (Join-Path $stageBridge 'dist') -Recurse
           if (-not (Test-Path (Join-Path $stageBridge 'dist/src/index.js')) -or -not (Test-Path (Join-Path $stageBridge 'dist/src/setup-cli.js'))) {
             Write-Error "Missing compiled Bridge entrypoints in staged zip"

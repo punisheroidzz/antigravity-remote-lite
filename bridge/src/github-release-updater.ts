@@ -1244,7 +1244,7 @@ export async function applyPcBridgeZipFileUpdate(
 
     // Phase 2: Back up individual manifest/launcher files before replacement
     const fileReplacements: Array<{ src: string; dst: string; key: string }> = [];
-    for (const topFile of ['Start-Remote-Lite.cmd', 'README.md', 'LICENSE']) {
+    for (const topFile of ['Start-Remote-Lite.cmd', 'Stop-Remote-Lite.cmd', 'README.md', 'LICENSE']) {
       const s = path.join(stageRoot, topFile);
       if (fs.existsSync(s)) {
         fileReplacements.push({

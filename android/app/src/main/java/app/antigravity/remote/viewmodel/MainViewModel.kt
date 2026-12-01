@@ -110,7 +110,7 @@ internal fun filterWindowsByProject(
     filterKey.isBlank() || filterKey == PROJECT_FILTER_ALL -> windows
     filterKey == PROJECT_FILTER_GENERAL -> windows.filter { it.projectKey.isNullOrBlank() }
     else -> windows.filter { it.projectKey == filterKey }
-}
+}.distinctBy { it.windowId }
 
 internal fun deriveProjectsWithLiveCounts(
     serverProjects: List<ProjectSummaryDto>,
@@ -382,11 +382,25 @@ internal fun normalizeEventActivityTs(serverTs: Long, nowMs: Long): Long {
 }
 
 /**
+ * Prefers the message's own `effectiveUpdatedAt` over the outer WebSocket envelope `ts`
+ * so historical steps hydrated from older conversations never overwrite a chat's `updatedAt`
+ * with `Date.now()` or float an old conversation to the top of the drawer.
+ */
+internal fun resolveMessageActivityTimestampMs(
+    messageUpdatedAtMs: Long,
+    envelopeTsMs: Long
+): Long = if (SessionTimeFormatter.isSafeEpochMs(messageUpdatedAtMs)) {
+    messageUpdatedAtMs
+} else {
+    envelopeTsMs
+}
+
+/**
  * Pure helper keeping the general chat column strictly ordered by most recent activity descending,
  * matching Laptop's Antigravity general conversation column 1:1.
  */
 internal fun sortWindowsByUpdatedDesc(windows: List<WindowSummaryDto>): List<WindowSummaryDto> =
-    windows.sortedByDescending { it.updatedAt }
+    windows.sortedByDescending { it.updatedAt }.distinctBy { it.windowId }
 
 /**
  * Bumps [windowId]'s `updatedAt` / `lastActivityAt` (and optional `runState`) and floats it to the top of the list.
@@ -1376,9 +1390,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     vault.saveBiometricLockEnabled(enableBiometricsOnSuccess)
                 }
 
-                bridgeClient.resetSeq()
-                bridgeClient.connect(newConfig)
-
+                // Update paired state BEFORE connecting so observeConnectionState() never sees !isPaired
+                // and never races RemoteBridgeService.stop() against startForegroundService().
                 _uiState.update {
                     it.copy(
                         config = newConfig,
@@ -1392,6 +1405,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         showConnectionSheet = false
                     )
                 }
+
+                bridgeClient.resetSeq()
+                bridgeClient.connect(newConfig)
                 syncForegroundServiceNotification()
                 refreshWorkspaces()
             } finally {
@@ -1630,9 +1646,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     vault.saveConfig(newConfig)
                 }
 
-                bridgeClient.resetSeq()
-                bridgeClient.connect(newConfig)
-
+                // Update paired state BEFORE connecting so observeConnectionState() never sees !isPaired
+                // and never races RemoteBridgeService.stop() against startForegroundService().
                 _uiState.update {
                     it.copy(
                         config = newConfig,
@@ -1644,6 +1659,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         showConnectionSheet = false
                     )
                 }
+
+                bridgeClient.resetSeq()
+                bridgeClient.connect(newConfig)
                 syncForegroundServiceNotification()
                 refreshWorkspaces()
             } finally {
@@ -1814,6 +1832,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         swarm = nextSwarm
                     )
                 }
+                val activeAfterRefresh = _uiState.value.activeWindow?.windowId
+                if (activeAfterRefresh != null && _uiState.value.messagesByWindow[activeAfterRefresh].isNullOrEmpty()) {
+                    bridgeClient.sendSelectWindow(activeAfterRefresh)
+                }
             }
         }
     }
@@ -1844,6 +1866,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 swarm = nextSwarm
             )
         }
+        bridgeClient.sendSelectWindow(windowId)
     }
 
     fun createNewWindow(cwd: String = "", title: String? = null, projectKey: String? = null) {
@@ -2744,6 +2767,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 maybeAutoFlushHeldQueue(w.windowId)
                             }
                         }
+                        _uiState.value.activeWindow?.windowId?.let { activeId ->
+                            bridgeClient.sendSelectWindow(activeId)
+                        }
                         refreshWorkspaces()
                         syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()
@@ -2894,7 +2920,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (!changed) {
                                 return@update state
                             }
-                            val serverMsgTs = maxOf(clean.effectiveUpdatedAt, env.ts)
+                            val serverMsgTs = resolveMessageActivityTimestampMs(clean.effectiveUpdatedAt, env.ts)
                             val bumpTs = normalizeEventActivityTs(serverMsgTs, nowMs)
                             val bumpedWindows = bumpWindowAndSort(
                                 windows = state.windows,
@@ -3119,12 +3145,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             delay(800L)
             val st = _uiState.value
             if (!st.isPaired) return@launch
-            val trimmedMessages = st.messagesByWindow.mapValues { (_, list) ->
-                list.takeLast(60)
+            val cachedWindows = st.windows.take(200).mapIndexed { idx, w ->
+                if (idx == 0 || w.windowId == st.activeWindowId) {
+                    w
+                } else {
+                    w.copy(availableModels = emptyList(), availableThoughtLevels = emptyList())
+                }
             }
+            val recentMsgWindowIds = buildSet {
+                st.activeWindowId?.let { add(it) }
+                st.windows.take(24).forEach { add(it.windowId) }
+            }
+            val trimmedMessages = st.messagesByWindow
+                .filterKeys { it in recentMsgWindowIds }
+                .mapValues { (_, list) -> list.takeLast(60) }
             val snap = CachedAppSnapshot(
-                windows = st.windows.take(24),
-                projects = st.projects.take(30),
+                windows = cachedWindows,
+                projects = st.projects.take(100),
                 messagesByWindow = trimmedMessages,
                 activeSwarm = null,
                 swarmsByWindow = latestWireSwarmsByWindow.toMap(),

@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.5 — Setup Wizard
+title Antigravity Remote Lite v1.0.6 — Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
@@ -10,11 +10,12 @@ set "BUNDLED_BIN=%BRIDGE_DIR%\bin"
 if exist "%BUNDLED_BIN%\node.exe" set "PATH=%BUNDLED_BIN%;%PATH%"
 set "DATA_DIR=%LOCALAPPDATA%\antigravity-remote-lite"
 set "ADMIN_JSON=%DATA_DIR%\admin.json"
+set "BRIDGE_PID=%DATA_DIR%\bridge.pid"
 set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.5 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.6 — Windows PC Launcher
 echo ========================================================================
 echo.
 
@@ -68,11 +69,18 @@ node -e "const fs=require('fs'),p=require('path');(async()=>{try{const t=p.join(
 if errorlevel 1 echo [INFO] Could not download cloudflared helper; continuing in Direct LAN Wi-Fi mode.
 
 :cloudflared_ok
-:: 5. Check whether the Bridge background daemon is already responsive
+:: 5. Check whether the Bridge background daemon is already responsive AND running this exact Bridge version & directory
 call :probe_bridge
-if not errorlevel 1 (
+set "PROBE_CODE=%ERRORLEVEL%"
+if "%PROBE_CODE%"=="0" (
   echo [4/4] Bridge background service is already running.
   goto :launch_wizard
+)
+
+if "%PROBE_CODE%"=="2" (
+  echo [4/4] Updating running Bridge background service to match this folder...
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\install-autostart.ps1"
+  call :stop_stale_bridge
 )
 
 echo [4/4] Starting Antigravity Remote Lite Bridge in the background...
@@ -83,18 +91,20 @@ if errorlevel 1 (
 
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Start-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction Stop; exit 0 } catch { exit 1 }" >nul 2>&1
 if errorlevel 1 (
-  echo [WARN] Scheduled Task start unavailable; launching Bridge background process directly...
-  node -e "const cp=require('child_process');cp.spawn(process.execPath,['dist/src/index.js','--tunnel'],{cwd:process.argv[1],detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
+  call :spawn_bridge_fallback
 )
 
-:: Wait up to 15 seconds for Bridge readiness
+:: Wait up to 30 seconds (60 x 500ms) for Bridge readiness; if Scheduled Task lags after a recent stop, kick fallback at 3s
 set "WAIT_COUNT=0"
 :wait_loop
 call :probe_bridge
 if not errorlevel 1 goto :launch_wizard
 set /a WAIT_COUNT+=1
-if %WAIT_COUNT% GEQ 15 goto :wait_timeout
-node -e "setTimeout(()=>{},1000)"
+if "%WAIT_COUNT%"=="6" (
+  if not exist "%ADMIN_JSON%" call :spawn_bridge_fallback
+)
+if %WAIT_COUNT% GEQ 60 goto :wait_timeout
+node -e "setTimeout(()=>{},500)"
 goto :wait_loop
 
 :launch_wizard
@@ -109,8 +119,27 @@ exit /b %WIZARD_EXIT%
 
 :probe_bridge
 if not exist "%ADMIN_JSON%" exit /b 1
-node -e "const fs=require('fs');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);process.exit(r.ok?0:1);}catch{process.exit(1);}})();" "%ADMIN_JSON%" >nul 2>&1
+node -e "const fs=require('fs'),p=require('path');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));const bDir=p.resolve(process.argv[2]);const pkgVer=JSON.parse(fs.readFileSync(p.join(bDir,'package.json'),'utf8')).version;if(Number.isInteger(a.port)===false||a.port<1||a.port>65535||(typeof a.secret==='string')===false||a.secret.trim().length===0)process.exit(1);const c=new AbortController();const t=setTimeout(()=>c.abort(),1500);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);if(!r.ok)process.exit(1);const st=await r.json();const sameVer=st&&st.version===pkgVer;const sameDir=!st||!st.bridgeDir||p.resolve(String(st.bridgeDir)).toLowerCase()===bDir.toLowerCase();process.exit((sameVer&&sameDir)?0:2);}catch{process.exit(1);}})();" "%ADMIN_JSON%" "%BRIDGE_DIR%" >nul 2>&1
 exit /b %ERRORLEVEL%
+
+:spawn_bridge_fallback
+if exist "%DATA_DIR%\run-bridge-hidden.vbs" (
+  wscript.exe //B //NoLogo "%DATA_DIR%\run-bridge-hidden.vbs" >nul 2>&1
+) else (
+  node -e "const cp=require('child_process'),p=require('path');cp.spawn(process.execPath,[p.join(p.resolve(process.argv[1]),'dist','src','index.js'),'--tunnel'],{cwd:process.argv[1],detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
+)
+exit /b 0
+
+:stop_stale_bridge
+if exist "%BRIDGE_DIR%\scripts\stop-bridge.ps1" (
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\stop-bridge.ps1" -BridgeDir "%BRIDGE_DIR%" >nul 2>&1
+  exit /b 0
+)
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Stop-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction SilentlyContinue } catch {}; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID -and $_.Name -in @('wscript.exe','cscript.exe','powershell.exe') -and ($_.CommandLine -like '*run-bridge-daemon.ps1*' -or $_.CommandLine -like '*run-bridge-hidden.vbs*') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>&1
+if exist "%ADMIN_JSON%" (
+  node -e "const fs=require('fs');(async()=>{try{const a=JSON.parse(fs.readFileSync(process.argv[1],'utf8'));let verifiedPid=0;try{const c0=new AbortController();const t0=setTimeout(()=>c0.abort(),1200);const r0=await fetch('http://127.0.0.1:'+a.port+'/admin/auth/status',{headers:{'X-Bridge-Admin':a.secret},signal:c0.signal});clearTimeout(t0);if(r0.ok){const st=await r0.json();if(st&&st.ok){verifiedPid=(Number(st.pid)>0)?Number(st.pid):(Number(a.pid)||0);}}}catch{}try{const c=new AbortController();const t=setTimeout(()=>c.abort(),1200);const r=await fetch('http://127.0.0.1:'+a.port+'/admin/shutdown',{method:'POST',headers:{'X-Bridge-Admin':a.secret},signal:c.signal});clearTimeout(t);if(r.ok&&verifiedPid<=0){verifiedPid=Number(a.pid)||0;}}catch{}await new Promise(r=>setTimeout(r,800));if(verifiedPid>0){try{process.kill(verifiedPid);}catch{}}try{fs.unlinkSync(process.argv[1]);}catch{}if(process.argv[2]){try{fs.unlinkSync(process.argv[2]);}catch{}}}catch{}})();" "%ADMIN_JSON%" "%BRIDGE_PID%" >nul 2>&1
+)
+exit /b 0
 
 :node_missing
 echo [ERROR] Node.js is not installed or not in PATH.
@@ -147,7 +176,7 @@ pause
 exit /b 1
 
 :wait_timeout
-echo [ERROR] Bridge did not become ready within 15 seconds.
+echo [ERROR] Bridge did not become ready within 30 seconds.
 echo         Check "%DATA_DIR%\bridge-daemon.log" for diagnostics.
 echo.
 pause

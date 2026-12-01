@@ -27,6 +27,7 @@ import app.antigravity.remote.data.SlashCommandsCatalog
 import app.antigravity.remote.data.SwarmDto
 import app.antigravity.remote.data.SwarmStateWireDto
 import app.antigravity.remote.data.ThoughtDisplayGrouper
+import app.antigravity.remote.data.WindowSelectFrame
 import app.antigravity.remote.data.WindowSummaryDto
 import app.antigravity.remote.data.WireJson
 import app.antigravity.remote.data.WorkspacesResponseDto
@@ -2964,5 +2965,137 @@ class WireModelsAndSecurityTest {
                 ghJson.replace("sha256:$validSha", "")
             )
         )
+    }
+
+    @Test
+    fun foregroundServiceCoordinatorAndHistoricalWindowSelectionGuards() {
+        val coord = app.antigravity.remote.service.ForegroundServiceCoordinator()
+
+        // 1. Cold start / unpaired stop calls must be pure NO_OP (never spawn ServiceRecord with ACTION_STOP)
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 2. Rapid startForegroundService() -> stop() race BEFORE onStartCommand() runs:
+        //    MUST defer stop until onStartCommand() satisfies startForeground() first!
+        assertTrue(coord.onRequestStart())
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START,
+            coord.onRequestStop()
+        )
+        // When onStartCommand(ACTION_START_OR_UPDATE) runs next, it promotes to foreground and immediately stops
+        assertTrue(coord.onServiceStartCommand(isExplicitStopAction = false))
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 3. Re-start before deferred stop ran cancels the deferred stop cleanly
+        assertTrue(coord.onRequestStart())
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START,
+            coord.onRequestStop()
+        )
+        assertTrue(coord.onRequestStart()) // QR pairing completed right after transient stop!
+        assertFalse(coord.onServiceStartCommand(isExplicitStopAction = false))
+        assertFalse(coord.onServiceStartCommand(isExplicitStopAction = false)) // Both queued starts satisfied
+        // Now running normally; subsequent stop() issues STOP_SERVICE_NOW
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.STOP_SERVICE_NOW,
+            coord.onRequestStop()
+        )
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 4. Failed startForegroundService() (API 31+ background restriction) resets pending state cleanly
+        assertTrue(coord.onRequestStart())
+        coord.onStartCallFailed()
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 4b. RT-V106-04: Queued multi-start race keeps FGS alive until the LAST queued start arrives
+        assertTrue(coord.onRequestStart()) // Intent #1
+        assertTrue(coord.onRequestStart()) // Intent #2 queued in AMS
+        assertFalse(coord.onServiceStartCommand(isExplicitStopAction = false)) // Intent #1 delivered; #2 still pending
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START,
+            coord.onRequestStop()
+        )
+        assertTrue(coord.onServiceStartCommand(isExplicitStopAction = false)) // Intent #2 satisfies startForeground() then stops
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 4c. RT-V106-04: Concurrent start failure must NOT clobber sibling pending start
+        assertTrue(coord.onRequestStart()) // Thread A
+        assertTrue(coord.onRequestStart()) // Thread B succeeds
+        coord.onStartCallFailed() // Thread A fails
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.DEFER_UNTIL_ON_START,
+            coord.onRequestStop()
+        )
+        assertTrue(coord.onServiceStartCommand(isExplicitStopAction = false)) // Thread B delivers & stops cleanly
+        assertEquals(
+            app.antigravity.remote.service.ForegroundServiceCoordinator.StopDecision.NO_OP,
+            coord.onRequestStop()
+        )
+
+        // 5. WindowSelectFrame wire contract & historical message timestamp preservation
+        val selectJson = WireJson.encodeToString(
+            WindowSelectFrame.serializer(),
+            WindowSelectFrame(windowId = "desk_0aa11dadade7")
+        )
+        assertEquals("""{"type":"window.select","windowId":"desk_0aa11dadade7"}""", selectJson)
+
+        val april2026Ms = 1_776_888_027_000L
+        val nowEnvelopeMs = 1_796_066_000_000L
+        assertEquals(
+            april2026Ms,
+            app.antigravity.remote.viewmodel.resolveMessageActivityTimestampMs(april2026Ms, nowEnvelopeMs)
+        )
+        assertEquals(
+            nowEnvelopeMs,
+            app.antigravity.remote.viewmodel.resolveMessageActivityTimestampMs(0L, nowEnvelopeMs)
+        )
+
+        // 6. Cloudflare dead-tunnel HTTP 403 (no X-ARL-Auth-Error: revoked) must NOT trigger permanent device revocation
+        assertFalse(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = true, code = 403, authErr = null))
+        assertFalse(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = true, code = 403, authErr = ""))
+        assertTrue(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = true, code = 403, authErr = "revoked"))
+        assertFalse(app.antigravity.remote.network.isTerminalWsDeviceRevoked(isV2 = false, code = 403, authErr = "revoked"))
+
+        // 7. RT-V106-03: Drawer LazyColumn key safety — deduplicate duplicate windowId entries keeping freshest updatedAt
+        val dupOlder = WindowSummaryDto(
+            windowId = "desk_dup_001",
+            title = "Older Copy",
+            updatedAt = 1_776_888_000_000L
+        )
+        val dupNewer = WindowSummaryDto(
+            windowId = "desk_dup_001",
+            title = "Newer Copy",
+            updatedAt = 1_776_888_999_000L
+        )
+        val otherWin = WindowSummaryDto(
+            windowId = "desk_other_002",
+            title = "Other Chat",
+            updatedAt = 1_776_888_500_000L
+        )
+        val dedupSorted = app.antigravity.remote.viewmodel.sortWindowsByUpdatedDesc(
+            listOf(dupOlder, otherWin, dupNewer)
+        )
+        assertEquals(listOf("desk_dup_001", "desk_other_002"), dedupSorted.map { it.windowId })
+        assertEquals("Newer Copy", dedupSorted.first().title)
+
+        val dedupFiltered = app.antigravity.remote.viewmodel.filterWindowsByProject(
+            listOf(dupNewer, dupOlder, otherWin),
+            app.antigravity.remote.viewmodel.PROJECT_FILTER_ALL
+        )
+        assertEquals(listOf("desk_dup_001", "desk_other_002"), dedupFiltered.map { it.windowId })
     }
 }

@@ -92,6 +92,7 @@ interface FakeLsState {
   onPermissionSettingsCall?: (callCount: number) => string | null;
   permCallCount: number;
   statusCodeOverride?: number;
+  enablePagination?: boolean;
 }
 
 async function startFakeDesktopLsServer(initialPreset = 'AGENT_PERMISSION_PRESET_DEFAULT'): Promise<{
@@ -256,12 +257,34 @@ async function startFakeDesktopLsServer(initialPreset = 'AGENT_PERMISSION_PRESET
             ? bodyJson.projectId.trim()
             : null;
         const filtered = state.conversations.filter((c) => {
+          if (!c || typeof c !== 'object' || Array.isArray(c)) return true;
           const meta = (c.metadata ?? {}) as Record<string, unknown>;
           const ann = (c.annotations ?? {}) as Record<string, unknown>;
           if (!bodyJson.includeArchived && Boolean(ann.archived)) return false;
           if (filterProjectId && meta.projectId !== filterProjectId) return false;
           return true;
         });
+        if (state.enablePagination) {
+          const requestedPageSize =
+            typeof bodyJson.pageSize === 'number' && bodyJson.pageSize > 0
+              ? Math.min(100, Math.floor(bodyJson.pageSize))
+              : 100;
+          const offsetRaw =
+            typeof bodyJson.pageToken === 'string' && bodyJson.pageToken.startsWith('offset:')
+              ? Number.parseInt(bodyJson.pageToken.slice('offset:'.length), 10)
+              : 0;
+          const startIdx = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? offsetRaw : 0;
+          const slice = filtered.slice(startIdx, startIdx + requestedPageSize);
+          const nextIdx = startIdx + slice.length;
+          const nextPageToken = nextIdx < filtered.length ? `offset:${nextIdx}` : '';
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify(
+              nextPageToken ? { conversations: slice, nextPageToken } : { conversations: slice }
+            )
+          );
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ conversations: filtered }));
         return;
@@ -4523,6 +4546,404 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       assert.equal(fakeLs.state.createConversationBodies[0].projectId, demoProjPid);
       assert.equal(fakeLs.state.createConversationBodies[0].title, undefined);
       assert.equal(mgr.listProjects()[0].chatCount, 2);
+    } finally {
+      await mgr.shutdown();
+      storage.close();
+      await fakeLs.close();
+      cleanupTempDir(tmp);
+    }
+  });
+
+  it('Paginates ListConversations across >200 project chats, caps eager LS streams, and hydrates historical chats on activateWindow without clobbering updatedAt', async () => {
+    const tmp = makeTempDir('arl-v104-paginate-');
+    const dataDir = path.join(tmp, 'data');
+    const daemonDir = path.join(tmp, 'daemon');
+    const wsDir = path.join(tmp, 'workspace');
+    const projFolder = path.join(tmp, 'large-project');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(projFolder, { recursive: true });
+    const settingsPath = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['.ssh', '.env', '.aws'] } }));
+
+    const fakeLs = await startFakeDesktopLsServer('AGENT_PERMISSION_PRESET_DEFAULT');
+    fakeLs.state.enablePagination = true;
+    const fakePid = 64001;
+    const expectedBinDir = path.join(tmp, 'Antigravity', 'resources', 'bin');
+    writeHubJson(daemonDir, fakePid, fakeLs.port, fakeLs.state.csrfToken);
+
+    const largeProjPid = '88888888-9999-4aaa-bbbb-cccccccccccc';
+    fakeLs.state.projects = [
+      {
+        id: largeProjPid,
+        name: 'large-project',
+        folderUris: [pathToFileURL(projFolder).href],
+      },
+    ];
+
+    const now = Date.now();
+    const baseHistoricalMs = now - 90 * 24 * 60 * 60 * 1000; // 90 days ago
+    // 205 conversations in `large-project` (3 pages of 100 + 100 + 5) + 8 general conversations = 213 total
+    for (let i = 0; i < 205; i++) {
+      const cid = `d2000000-1111-4222-8333-${String(i + 1).padStart(12, '0')}`;
+      const tsIso = new Date(baseHistoricalMs + (205 - i) * 60_000).toISOString();
+      fakeLs.state.conversations.push({
+        id: cid,
+        metadata: { projectId: largeProjPid, createTime: tsIso },
+        annotations: {},
+        state: {
+          summary: `Large Project Chat #${i + 1}`,
+          updateTime: tsIso,
+          runState: 'RUN_STATE_IDLE',
+        },
+      });
+    }
+    for (let j = 0; j < 8; j++) {
+      const cid = `d3000000-1111-4222-8333-${String(j + 1).padStart(12, '0')}`;
+      const tsIso = new Date(now - (j + 1) * 10_000).toISOString();
+      fakeLs.state.conversations.push({
+        id: cid,
+        metadata: { projectId: 'outside-of-project', createTime: tsIso },
+        annotations: {},
+        state: {
+          summary: `General Chat #${j + 1}`,
+          updateTime: tsIso,
+          runState: 'RUN_STATE_IDLE',
+        },
+      });
+    }
+
+    const storage = new BridgeStorage(dataDir, { skipAcl: true });
+    const redactor = new Redactor();
+    const lsClient = new DesktopLsClient({
+      redactor,
+      daemonDir,
+      expectedLsBinDir: expectedBinDir,
+      processLookup: async () => new Map([[fakePid, path.join(expectedBinDir, 'language_server.exe')]]),
+    });
+    const cfg = makeTestBridgeConfig(dataDir, wsDir, settingsPath);
+    const mgr = new AcpManager(
+      cfg,
+      storage,
+      redactor,
+      new AttachmentStore(dataDir),
+      new SwarmWatcher(redactor, null),
+      { desktopLsClient: lsClient }
+    );
+
+    const emittedMessages: Array<{ windowId: string; msg: ChatMessageDto }> = [];
+    mgr.on('chatMessage', (windowId: string, msg: ChatMessageDto) => {
+      emittedMessages.push({ windowId, msg });
+    });
+
+    try {
+      await mgr.runStartupChecks({ skipSandboxProbe: true });
+
+      const projects = mgr.listProjects();
+      assert.equal(projects.length, 1);
+      assert.equal(projects[0].chatCount, 205, 'Must paginate all 3 pages of project conversations');
+
+      const wins = mgr.listWindows();
+      assert.equal(wins.length, 213, 'Must sync all 205 project chats + 8 general chats');
+
+      // Verify multi-page pageTokens were sent for large-project
+      const projPageTokens = fakeLs.state.listConversationBodies
+        .filter((b) => b.projectId === largeProjPid)
+        .map((b) => b.pageToken ?? '');
+      assert.deepEqual(projPageTokens, ['', 'offset:100', 'offset:200']);
+
+      // Verify eager StreamAgentStateUpdates connections are bounded (24, not 213)
+      const countActiveStreams = () => {
+        let total = 0;
+        for (const set of fakeLs.state.stateStreams.values()) {
+          total += set.size;
+        }
+        return total;
+      };
+      await waitForCondition(() => countActiveStreams() === 24);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(countActiveStreams(), 24, 'Eager idle LS state streams must be bounded to 24');
+
+      // Oldest conversation (#205) is NOT eagerly attached yet
+      const oldestCid = `d2000000-1111-4222-8333-${String(205).padStart(12, '0')}`;
+      assert.equal(
+        (fakeLs.state.stateStreams.get(oldestCid)?.size ?? 0),
+        0,
+        'Deep historical chat must not open LS stream before selection'
+      );
+      const oldestWin = wins.find((w) => w.title === 'Large Project Chat #205')!;
+      assert.ok(oldestWin);
+      const originalHistoricalUpdatedAt = oldestWin.updatedAt;
+      assert.ok(originalHistoricalUpdatedAt < now - 80 * 24 * 60 * 60 * 1000);
+
+      // Selecting the historical chat attaches its LS stream on demand and hydrates steps without clobbering updatedAt
+      mgr.activateWindow(oldestWin.windowId);
+      await waitForCondition(() => (fakeLs.state.stateStreams.get(oldestCid)?.size ?? 0) === 1);
+
+      fakeLs.pushStateFrame(oldestCid, {
+        update: {
+          conversationId: oldestCid,
+          trajectoryId: oldestCid,
+          status: 'CASCADE_RUN_STATUS_IDLE',
+          fullyIdle: true,
+          mainTrajectoryUpdate: {
+            stepsUpdate: {
+              indices: [0, 1],
+              steps: [
+                {
+                  type: 'CORTEX_STEP_TYPE_USER_INPUT',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  userInput: { items: [{ text: 'Historical question from 90 days ago' }] },
+                },
+                {
+                  type: 'CORTEX_STEP_TYPE_PLANNER_RESPONSE',
+                  status: 'CORTEX_STEP_STATUS_DONE',
+                  plannerResponse: { response: 'Historical answer from 90 days ago' },
+                },
+              ],
+            },
+          },
+        },
+      });
+
+      await waitForCondition(() =>
+        emittedMessages.some(
+          (e) => e.windowId === oldestWin.windowId && e.msg.role === 'agent'
+        )
+      );
+
+      const storedOldMsgs = storage.getRecentMessages(oldestWin.windowId, 10);
+      assert.equal(storedOldMsgs.length, 2);
+      assert.equal(storedOldMsgs[0].role, 'user');
+      assert.equal(storedOldMsgs[0].createdAt, originalHistoricalUpdatedAt);
+      assert.equal(storedOldMsgs[1].role, 'agent');
+      assert.equal(storedOldMsgs[1].updatedAt, originalHistoricalUpdatedAt);
+      assert.equal(
+        mgr.getWindow(oldestWin.windowId)?.updatedAt,
+        originalHistoricalUpdatedAt,
+        'Hydrating historical idle steps without metadata must NOT bump window updatedAt to Date.now()'
+      );
+
+      // Verify Antigravity 2.36+ JetboxSubscribeToSummaries `updates` + `trajectoryMetadata` map shape:
+      // ingests top-level project chat, binds projectKey, and excludes subagent child trajectory (`rootConversationId !== cid`)
+      const jetboxTopCid = 'e4000000-1111-4222-8333-000000000001';
+      const jetboxSubagentCid = 'e4000000-1111-4222-8333-000000000002';
+      fakeLs.pushSummaryFrame({
+        updates: {
+          [jetboxTopCid]: {
+            summary: 'Live Jetbox 2.36 Project Chat',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            createdTime: new Date(now - 2_000).toISOString(),
+            lastModifiedTime: new Date(now - 1_000).toISOString(),
+            annotations: { title: 'Live Jetbox 2.36 Project Chat' },
+            trajectoryMetadata: {
+              projectId: largeProjPid,
+              rootConversationId: jetboxTopCid,
+              workspaceUris: [pathToFileURL(projFolder).href],
+            },
+          },
+          [jetboxSubagentCid]: {
+            summary: 'Internal Subagent Child Trajectory',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            createdTime: new Date(now - 1_500).toISOString(),
+            lastModifiedTime: new Date(now - 500).toISOString(),
+            trajectoryMetadata: {
+              projectId: largeProjPid,
+              rootConversationId: jetboxTopCid,
+            },
+          },
+        },
+      });
+      await waitForCondition(() => mgr.listWindows().some((w) => w.title === 'Live Jetbox 2.36 Project Chat'));
+      assert.equal(mgr.listProjects()[0].chatCount, 206);
+      assert.equal(
+        mgr.listWindows().some((w) => w.title === 'Internal Subagent Child Trajectory'),
+        false,
+        'Child trajectory with rootConversationId !== cascadeId must be excluded'
+      );
+    } finally {
+      await mgr.shutdown();
+      storage.close();
+      await fakeLs.close();
+      cleanupTempDir(tmp);
+    }
+  });
+
+  it('RT-V106-02: rejects Connect gzip bombs, guards null/proto-key/overlong cascadeIds, and caps summary bursts & jetboxActiveSummaries at 2000', async () => {
+    // 1. Connect gzip decompression bomb (32 MiB zero payload compressed to ~32 KiB) must throw safety cap error
+    const bombPlain = Buffer.alloc(32 * 1024 * 1024, 0x41);
+    const bombGzip = zlib.gzipSync(bombPlain);
+    assert.ok(bombGzip.length < 1024 * 1024, 'Compressed bomb must be well below raw 16 MiB frame cap');
+    const header = Buffer.alloc(5);
+    header.writeUInt8(0x01, 0); // compressed flag
+    header.writeUInt32BE(bombGzip.length, 1);
+    const bombDecoder = new ConnectFrameDecoder();
+    assert.throws(
+      () => bombDecoder.push(Buffer.concat([header, bombGzip])),
+      /Decompressed Connect frame exceeds safety cap/
+    );
+
+    // 2. Hostile ListConversations & JetboxSubscribeToSummaries payloads
+    const tmp = makeTempDir('arl-rt-v106-02-');
+    const dataDir = path.join(tmp, 'data');
+    const daemonDir = path.join(tmp, 'daemon');
+    const wsDir = path.join(tmp, 'workspace');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    const settingsPath = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['.ssh', '.env', '.aws'] } }));
+
+    const fakeLs = await startFakeDesktopLsServer('AGENT_PERMISSION_PRESET_DEFAULT');
+    const fakePid = 63991;
+    const expectedBinDir = path.join(tmp, 'Antigravity', 'resources', 'bin');
+    writeHubJson(daemonDir, fakePid, fakeLs.port, fakeLs.state.csrfToken);
+
+    const now = Date.now();
+    const validListCid = 'f1000000-1111-4222-8333-000000000001';
+    const validEntryCid = 'f1000000-1111-4222-8333-000000000002';
+    // Inject null, primitive, array, prototype-key, and overlong IDs into ListConversations response
+    fakeLs.state.conversations = [
+      null as unknown as Record<string, unknown>,
+      123 as unknown as Record<string, unknown>,
+      [] as unknown as Record<string, unknown>,
+      {
+        id: '__proto__',
+        metadata: { projectId: 'outside-of-project' },
+        state: { summary: 'Proto Key' },
+      },
+      {
+        id: 'constructor',
+        metadata: { projectId: 'outside-of-project' },
+        state: { summary: 'Constructor Key' },
+      },
+      {
+        id: 'prototype',
+        metadata: { projectId: 'outside-of-project' },
+        state: { summary: 'Prototype Key' },
+      },
+      {
+        id: 'a'.repeat(129),
+        metadata: { projectId: 'outside-of-project' },
+        state: { summary: 'Overlong ID' },
+      },
+      {
+        id: validListCid,
+        metadata: { projectId: 'outside-of-project', createTime: new Date(now - 5_000).toISOString() },
+        annotations: { title: 'Survived Null Entry' },
+        state: { summary: 'Survived Null Entry', updateTime: new Date(now - 4_000).toISOString() },
+      },
+    ];
+
+    const storage = new BridgeStorage(dataDir, { skipAcl: true });
+    const redactor = new Redactor();
+    const lsClient = new DesktopLsClient({
+      redactor,
+      daemonDir,
+      expectedLsBinDir: expectedBinDir,
+      processLookup: async () => new Map([[fakePid, path.join(expectedBinDir, 'language_server.exe')]]),
+    });
+    const cfg = makeTestBridgeConfig(dataDir, wsDir, settingsPath);
+    const mgr = new AcpManager(
+      cfg,
+      storage,
+      redactor,
+      new AttachmentStore(dataDir),
+      new SwarmWatcher(redactor, null),
+      { desktopLsClient: lsClient }
+    );
+
+    try {
+      await lsClient.discoverLiveEndpoint();
+      assert.equal(lsClient.isConnected(), true);
+      const listRes = await lsClient.listConversations(100, { projectId: 'outside-of-project' });
+      assert.deepEqual(
+        listRes.map((s) => s.cascadeId),
+        [validListCid],
+        'ListConversations must survive null/primitive entries and reject proto-keys/overlong IDs'
+      );
+
+      // Verify extractSummariesFromFrame survives null/primitive entries in update.entries & rejects proto-keys
+      const receivedBatches: Array<Array<{ cascadeId: string }>> = [];
+      const sub = lsClient.subscribeSummaries(
+        (batch) => receivedBatches.push(batch),
+        () => {}
+      );
+      await waitForCondition(() => fakeLs.state.summaryStreams.size >= 1);
+
+      fakeLs.pushSummaryFrame({
+        update: {
+          entries: [
+            null,
+            42,
+            ['nested'],
+            { cascadeId: '__proto__', summary: { summary: 'bad1' } },
+            { cascadeId: 'constructor', summary: { summary: 'bad2' } },
+            { cascadeId: 'z'.repeat(140), summary: { summary: 'bad3' } },
+            {
+              cascadeId: validEntryCid,
+              summary: {
+                summary: 'Valid Stream Entry After Null',
+                createdTime: new Date(now - 2_000).toISOString(),
+                lastModifiedTime: new Date(now - 1_000).toISOString(),
+              },
+            },
+          ],
+        },
+      });
+      await waitForCondition(() => receivedBatches.length >= 1);
+      assert.deepEqual(
+        receivedBatches[0].map((s) => s.cascadeId),
+        [validEntryCid],
+        'Jetbox update.entries must ignore null/primitive/proto-key/overlong entries without crashing'
+      );
+
+      // Push 2,500 summaries in one frame -> per-frame output capped strictly at <= 2,000
+      const massiveUpdates: Record<string, unknown> = {};
+      for (let i = 0; i < 2_500; i++) {
+        const cid = `f2000000-1111-4222-8333-${String(i).padStart(12, '0')}`;
+        massiveUpdates[cid] = {
+          summary: `Flood #${i}`,
+          createdTime: new Date(now - 10_000).toISOString(),
+          lastModifiedTime: new Date(now - 1_000).toISOString(),
+        };
+      }
+      fakeLs.pushSummaryFrame({ updates: massiveUpdates });
+      await waitForCondition(() => receivedBatches.length >= 2);
+      assert.equal(
+        receivedBatches[1].length,
+        2_000,
+        'extractSummariesFromFrame must cap output strictly at MAX_SUMMARIES_PER_FRAME (2000)'
+      );
+      sub.close();
+      await waitForCondition(() => fakeLs.state.summaryStreams.size === 0);
+
+      // Verify AcpManager.jetboxActiveSummaries Map stays strictly capped at <= 2,000 across multiple bursts
+      await mgr.runStartupChecks({ skipSandboxProbe: true });
+      await waitForCondition(() => fakeLs.state.summaryStreams.size === 1);
+      for (let burst = 0; burst < 2; burst++) {
+        const updates: Record<string, unknown> = {};
+        for (let i = 0; i < 1_300; i++) {
+          const cid = `f300000${burst}-1111-4222-8333-${String(i).padStart(12, '0')}`;
+          updates[cid] = {
+            summary: `Burst ${burst} #${i}`,
+            createdTime: new Date(now - 5_000).toISOString(),
+            lastModifiedTime: new Date(now - 500).toISOString(),
+            trajectoryMetadata: { projectId: 'outside-of-project' },
+          };
+        }
+        fakeLs.pushSummaryFrame({ updates });
+      }
+      const jetboxMap = (mgr as unknown as { jetboxActiveSummaries: Map<string, unknown> }).jetboxActiveSummaries;
+      const deadline = Date.now() + 15_000;
+      while (jetboxMap.size !== 2_000 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(
+        jetboxMap.size,
+        2_000,
+        `AcpManager.jetboxActiveSummaries must evict oldest entries past 2000 (actual size=${jetboxMap.size}, streams=${fakeLs.state.summaryStreams.size}, wins=${mgr.listWindows().length})`
+      );
+      assert.equal(({} as Record<string, unknown>).polluted, undefined, 'Object.prototype must never be polluted');
     } finally {
       await mgr.shutdown();
       storage.close();

@@ -37,6 +37,7 @@ import app.antigravity.remote.data.PairResponseDto
 import app.antigravity.remote.data.PermRespondFrame
 import app.antigravity.remote.data.SetupUriV2Payload
 import app.antigravity.remote.data.WindowCloseFrame
+import app.antigravity.remote.data.WindowSelectFrame
 import app.antigravity.remote.data.WireJson
 import app.antigravity.remote.data.WorkspacesResponseDto
 import app.antigravity.remote.data.WsE2eeClientHelloFrame
@@ -1008,7 +1009,7 @@ class BridgeClient(
                                 firstCandidateFailed.complete(Unit)
                             }
 
-                            if (cfg.isV2 && code == 403) {
+                            if (isTerminalWsDeviceRevoked(cfg.isV2, code, authErr)) {
                                 if (winnerClaimed.compareAndSet(false, true)) {
                                     cancelLosingSockets(null)
                                     shouldStayConnected = false
@@ -1140,7 +1141,7 @@ class BridgeClient(
         t: Throwable
     ) {
         if (cfg.isV2) {
-            if (code == 403) {
+            if (isTerminalWsDeviceRevoked(cfg.isV2, code, authErr)) {
                 shouldStayConnected = false
                 _connectionState.value = _connectionState.value.copy(
                     phase = ConnectionPhase.DISCONNECTED,
@@ -1507,6 +1508,9 @@ class BridgeClient(
     fun sendCloseWindow(windowId: String): Boolean =
         sendJson(WireJson.encodeToString(WindowCloseFrame.serializer(), WindowCloseFrame(windowId = windowId)))
 
+    fun sendSelectWindow(windowId: String): Boolean =
+        sendJson(WireJson.encodeToString(WindowSelectFrame.serializer(), WindowSelectFrame(windowId = windowId)))
+
     // =========================================================================
     // v2 Zero-Timer Cryptographic Enrollment (Section D)
     // =========================================================================
@@ -1811,10 +1815,20 @@ class BridgeClient(
     private fun mapEnrollmentHttpError(code: Int, body: String): IOException {
         val lower = body.lowercase()
         return when {
-            code == 403 && lower.contains("enrollment_locked") ->
-                EnrollmentTerminalException("Подключение новых телефонов сейчас заблокировано. Откройте карточку на ноутбуке.")
-            code == 409 || lower.contains("max_devices") ->
-                EnrollmentTerminalException("Достигнут лимит устройств на ноутбуке. Отвяжите старое устройство в карточке.")
+            code == 403 && (lower.contains("enrollment_locked") || lower.contains("enrollment_disabled")) ->
+                EnrollmentTerminalException(
+                    tr(
+                        "Подключение новых телефонов сейчас заблокировано. Откройте карточку на ноутбуке.",
+                        "Connecting new phones is currently locked. Open the setup window on your PC."
+                    )
+                )
+            code == 409 || lower.contains("max_devices") || lower.contains("device_limit") ->
+                EnrollmentTerminalException(
+                    tr(
+                        "Достигнут лимит устройств на ноутбуке (3/3). Отвяжите старое устройство командой --revoke на ПК или войдите по паролю.",
+                        "Device limit reached on PC (3/3). Revoke an old device on your PC (--revoke) or sign in with password."
+                    )
+                )
             code == 429 ->
                 EnrollmentTerminalException("Слишком много попыток входа. Повторите через минуту.")
             code == 401 ->
@@ -2963,3 +2977,6 @@ class BridgeClient(
         }
     }
 }
+
+internal fun isTerminalWsDeviceRevoked(isV2: Boolean, code: Int?, authErr: String?): Boolean =
+    isV2 && code == 403 && authErr.equals("revoked", ignoreCase = true)
