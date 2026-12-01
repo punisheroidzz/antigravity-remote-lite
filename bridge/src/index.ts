@@ -1,7 +1,17 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BRIDGE_VERSION, isLoopbackHost, loadBridgeConfig } from './config.js';
+import { resolveBridgeInstallPaths } from './github-release-updater.js';
 import { promptSasApproval, renderTerminalQr } from './pair-cli.js';
+import {
+  applyDeferredPendingUpdateOnBoot,
+  buildRelaunchArgsFromArgv,
+  DEFAULT_RESTART_GUARD_DELAY_MS,
+  removeBridgeStartupPidMarker,
+  resolveLoopbackTestTimingOverrides,
+  spawnDetachedRestartSafetyNet,
+  writeBridgeStartupPidMarker,
+} from './pc-auto-updater.js';
 import { BridgeServer } from './server.js';
 import { BridgeStorage } from './storage.js';
 import { ManagedQuickTunnelSupervisor } from './tunnel.js';
@@ -169,7 +179,72 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  let server = new BridgeServer({ config });
+  const installPaths = resolveBridgeInstallPaths(import.meta.url);
+  const relaunchArgs = buildRelaunchArgsFromArgv(process.argv.slice(2));
+  const testTiming = resolveLoopbackTestTimingOverrides();
+  const restartGuardDelayMs = testTiming.restartGuardDelayMs ?? DEFAULT_RESTART_GUARD_DELAY_MS;
+
+  // Boot-time deferred PC update: if a previous run deferred a verified zip due to
+  // `deferred_remote_no_gist`, apply it right now BEFORE server.start() & tunnelSupervisor.start()!
+  if (process.env.ARL_BOOT_UPDATE_RELAUNCHED !== '1') {
+    const bootUpdate = await applyDeferredPendingUpdateOnBoot({
+      dataDir: config.dataDir,
+      installRootDir: installPaths.installRootDir,
+      currentVersion: BRIDGE_VERSION,
+    });
+    if (bootUpdate.applied) {
+      console.log(
+        `[updater] Applied deferred PC Bridge update v${bootUpdate.versionName} on boot; relaunching cleanly...`
+      );
+      spawnDetachedRestartSafetyNet({
+        dataDir: config.dataDir,
+        bridgeDir: installPaths.bridgeDir,
+        relaunchArgs,
+        delayMs: restartGuardDelayMs,
+        extraEnv: { ARL_BOOT_UPDATE_RELAUNCHED: '1' },
+      });
+      process.exit(0);
+    }
+  }
+
+  writeBridgeStartupPidMarker(config.dataDir);
+
+  let server: BridgeServer;
+  let tunnelSupervisor: ManagedQuickTunnelSupervisor | null = null;
+  let shuttingDown = false;
+
+  const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log('\n[bridge] Shutting down cleanly...');
+    if (tunnelSupervisor) {
+      await tunnelSupervisor.stop();
+    }
+    await server.stop();
+    removeBridgeStartupPidMarker(config.dataDir);
+    process.exit(0);
+  };
+
+  const handleGracefulRestart = async (reason: string) => {
+    if (shuttingDown) return;
+    console.log(
+      `[bridge] Graceful restart requested (${reason}); arming detached relaunch safety net...`
+    );
+    try {
+      spawnDetachedRestartSafetyNet({
+        dataDir: config.dataDir,
+        bridgeDir: installPaths.bridgeDir,
+        relaunchArgs,
+        delayMs: restartGuardDelayMs,
+      });
+    } catch (err) {
+      console.warn(`[bridge] Failed to arm relaunch safety net: ${(err as Error).message}`);
+    }
+    await shutdown();
+  };
+
+  server = new BridgeServer({ config });
+  server.setRequestGracefulRestartHook(handleGracefulRestart);
   let info: Awaited<ReturnType<BridgeServer['start']>>;
   try {
     info = await server.start();
@@ -179,8 +254,15 @@ async function main(): Promise<void> {
       console.warn('[bridge] Configured local port is busy; selecting a free local port automatically...');
       config.port = 0;
       server = new BridgeServer({ config });
-      info = await server.start();
+      server.setRequestGracefulRestartHook(handleGracefulRestart);
+      try {
+        info = await server.start();
+      } catch (retryErr) {
+        removeBridgeStartupPidMarker(config.dataDir);
+        throw retryErr;
+      }
     } else {
+      removeBridgeStartupPidMarker(config.dataDir);
       throw err;
     }
   }
@@ -199,7 +281,6 @@ async function main(): Promise<void> {
     );
   }
 
-  let tunnelSupervisor: ManagedQuickTunnelSupervisor | null = null;
   if (flags.tunnel) {
     const localTarget = `${info.protocol}://127.0.0.1:${info.port}`;
     tunnelSupervisor = new ManagedQuickTunnelSupervisor(localTarget, {
@@ -237,18 +318,6 @@ async function main(): Promise<void> {
       console.log('[bridge] v0.2.0 enrollment window opened (15 min). Launch the Setup Card shortcut to display QR.');
     }
   }
-
-  let shuttingDown = false;
-  const shutdown = async () => {
-    if (shuttingDown) return;
-    shuttingDown = true;
-    console.log('\n[bridge] Shutting down cleanly...');
-    if (tunnelSupervisor) {
-      await tunnelSupervisor.stop();
-    }
-    await server.stop();
-    process.exit(0);
-  };
 
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());

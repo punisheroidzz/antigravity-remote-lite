@@ -245,6 +245,18 @@ class WireModelsAndSecurityTest {
         assertFalse(SecuritySanitizer.isSafeDiscoveryRemoteUrl("https://demo-vector.trycloudflare.com?a=1"))
         assertTrue(SecuritySanitizer.isSafeDiscoveryRemoteUrl("https://bridge.my-domain.example", "bridge.my-domain.example"))
         assertFalse(SecuritySanitizer.isSafeDiscoveryRemoteUrl("https://other.my-domain.example", "bridge.my-domain.example"))
+        // RT-UPD-06: Reject empty-userinfo `@` bypass & forbid *.trycloudflare.com fallback when custom host is pinned
+        assertFalse(SecuritySanitizer.isSafeDiscoveryRemoteUrl("https://@demo-vector.trycloudflare.com"))
+        assertFalse(SecuritySanitizer.isSafeDiscoveryRemoteUrl("https://attacker.trycloudflare.com", "bridge.my-domain.example"))
+
+        // RT-UPD-06: Strict GitHub Gist discoveryUrl allowlist
+        assertTrue(SecuritySanitizer.isSafeDiscoveryGistUrl("https://api.github.com/gists/0123456789abcdef0123456789abcdef"))
+        assertTrue(SecuritySanitizer.isSafeDiscoveryGistUrl("https://gist.githubusercontent.com/alice/0123456789abcdef0123456789abcdef/raw/antigravity-sync.json"))
+        assertFalse(SecuritySanitizer.isSafeDiscoveryGistUrl("https://evil.example/gists/0123456789abcdef0123456789abcdef"))
+        assertFalse(SecuritySanitizer.isSafeDiscoveryGistUrl("https://@api.github.com/gists/0123456789abcdef0123456789abcdef"))
+        assertFalse(SecuritySanitizer.isSafeDiscoveryGistUrl("https://api.github.com:8443/gists/0123456789abcdef0123456789abcdef"))
+        assertFalse(SecuritySanitizer.isSafeDiscoveryGistUrl("https://api.github.com/gists/../users/evil"))
+        assertFalse(SecuritySanitizer.isSafeDiscoveryGistUrl("http://api.github.com/gists/0123456789abcdef0123456789abcdef"))
 
         val pin = SecuritySanitizer.normalizeSpkiPin("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
         assertNotNull(pin)

@@ -325,7 +325,8 @@ data class AppUpdateInfoDto(
     val sizeBytes: Long = 0L,
     val sha256: String = "",
     val updatedAt: Long = 0L,
-    val downloadPath: String = "/api/app/update-apk"
+    val downloadPath: String = "/api/app/update-apk",
+    val pcUpdateScheduled: Boolean = false
 )
 
 // Phase-1 Mandatory WS E2EE Frames (Section F)
@@ -661,7 +662,8 @@ data class HelloPayloadDto(
     val capabilities: CapabilitiesDto = CapabilitiesDto(),
     val discoveryUrl: String? = null,
     val lanUrl: String? = null,
-    val lanSpkiSha256: String? = null
+    val lanSpkiSha256: String? = null,
+    val remoteUrl: String? = null
 )
 
 @Serializable

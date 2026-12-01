@@ -224,6 +224,7 @@
     <string name="vm_update_checking">Checking for update…</string>
     <string name="vm_update_check_failed">Could not check for updates</string>
     <string name="vm_update_latest">You are on the latest version v%1$s</string>
+    <string name="settings_apk_up_to_date_pc_updating">App is up to date (v%1$s) · updating PC Bridge in background…</string>
     <string name="vm_update_no_sha">Server did not provide an update checksum (SHA-256)</string>
     <string name="vm_update_downloading">Downloading v%1$s…</string>
     <string name="vm_update_download_failed">Could not download APK update</string>

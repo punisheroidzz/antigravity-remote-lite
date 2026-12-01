@@ -224,6 +224,7 @@
     <string name="vm_update_checking">Проверяем обновление…</string>
     <string name="vm_update_check_failed">Не удалось проверить обновления</string>
     <string name="vm_update_latest">Установлена актуальная версия v%1$s</string>
+    <string name="settings_apk_up_to_date_pc_updating">Приложение актуально (v%1$s) · мост на ПК обновляется в фоне…</string>
     <string name="vm_update_no_sha">Сервер не передал контрольную сумму обновления (SHA-256)</string>
     <string name="vm_update_downloading">Скачиваем v%1$s…</string>
     <string name="vm_update_download_failed">Не удалось скачать обновление APK</string>

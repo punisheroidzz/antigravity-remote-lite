@@ -4,7 +4,7 @@ import path from 'node:path';
 import { expandLocalEnvVars } from './path-jail.js';
 import type { BridgeConfig } from './types.js';
 
-export const BRIDGE_VERSION = '1.0.4';
+export const BRIDGE_VERSION = '1.0.5';
 
 export function getDefaultScratchDir(): string {
   const userProfile = process.env.USERPROFILE || os.homedir();

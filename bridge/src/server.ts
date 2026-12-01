@@ -45,9 +45,13 @@ import {
   type WsE2eeChannel,
 } from './e2ee.js';
 import {
-  downloadVerifiedReleaseAsset,
+  computeFileSha256,
+  downloadVerifiedReleaseAssetToFile,
   fetchLatestPublicRelease,
+  getLoopbackTestReleaseConfig,
+  isSymlinkOrReparsePointSync,
   MAX_RELEASE_APK_BYTES,
+  resolveBridgeInstallPaths,
   type ParsedGitHubReleaseInfo,
 } from './github-release-updater.js';
 import {
@@ -56,6 +60,12 @@ import {
   type LanRendezvousEndpoint,
 } from './lan-rendezvous.js';
 import { PathJail, PathJailError, resolveQuickChatDirectory } from './path-jail.js';
+import {
+  PcAutoUpdater,
+  resolveLoopbackTestTimingOverrides,
+  sanitizeClientVersionHeader,
+  type PcAutoUpdaterOptions,
+} from './pc-auto-updater.js';
 import { Redactor } from './redactor.js';
 import {
   Arl2ReplayCache,
@@ -92,6 +102,9 @@ const WS_E2EE_HANDSHAKE_TIMEOUT_MS = 10_000;
 const MAX_JSON_BODY_BYTES = 32 * 1024;
 const MAX_PROMPT_TEXT_CHARS = 64 * 1024;
 const ARL2_CLOCK_TOLERANCE_MS = 120_000;
+const MAX_CONCURRENT_APK_STREAMS = 4;
+const DEFAULT_APK_STREAM_INACTIVITY_TIMEOUT_MS = 60_000;
+const HTTP_CLOSE_FORCE_GRACE_MS = 1_500;
 export const REJECTED_HOST_LAN_REFRESH_COOLDOWN_MS = 5_000;
 
 export interface QrPairingPayload {
@@ -116,6 +129,26 @@ export interface BridgeServerOptions {
   releaseApkPath?: string;
   detectLanIpv4s?: () => string[];
   nowMs?: () => number;
+  publicReleaseFetcher?: () => Promise<ParsedGitHubReleaseInfo | null>;
+  fetchImpl?: typeof fetch;
+  pcUpdateInstallRootDir?: string;
+  allowPcAutoUpdateInTest?: boolean;
+  maxConcurrentApkStreams?: number;
+  apkStreamInactivityTimeoutMs?: number;
+  pcAutoUpdaterOptions?: Partial<
+    Pick<
+      PcAutoUpdaterOptions,
+      | 'applyZipFileFn'
+      | 'startupDelayMs'
+      | 'pollIntervalMs'
+      | 'updateInfoGraceMs'
+      | 'clientAlreadyUpdatedGraceMs'
+      | 'afterApkStreamDelayMs'
+      | 'idleBackgroundSettleMs'
+      | 'busyRetryMs'
+      | 'clientVersionCheckCooldownMs'
+    >
+  >;
 }
 
 interface ConnectedClient {
@@ -124,6 +157,7 @@ interface ConnectedClient {
   authScheme: 'bearer_v1' | 'ecdsa_p256_v2';
   devicePubKey: string | null;
   upgradeNonce: string | null;
+  viaLan: boolean;
   e2eeRequired: boolean;
   e2eeChannel: WsE2eeChannel | null;
   e2eeHandshakeTimer: NodeJS.Timeout | null;
@@ -202,6 +236,11 @@ export class BridgeServer {
   private lastAdminPairCompleted = false;
   private apkDownloadToken: { token: string; filePath: string; expiresAt: number } | null = null;
   private cachedRemoteRelease: { fetchedAt: number; info: ParsedGitHubReleaseInfo | null } | null = null;
+  private inFlightRemoteReleaseFetch: Promise<ParsedGitHubReleaseInfo | null> | null = null;
+  private readonly inFlightRemoteApkDownloads = new Map<string, Promise<string>>();
+  private activeApkStreams = 0;
+  private requestGracefulRestartHook: ((reason: string) => Promise<void>) | null = null;
+  private readonly pcAutoUpdater: PcAutoUpdater;
 
   private bridgeStartedAtMs = Date.now();
   private arl2VerifyBucketTokens = 50;
@@ -322,6 +361,34 @@ export class BridgeServer {
       this.redactor.registerEphemeralSecret(this.config.tunnelHostname);
     }
 
+    const loopbackTiming = resolveLoopbackTestTimingOverrides();
+    this.pcAutoUpdater = new PcAutoUpdater({
+      dataDir: this.config.dataDir,
+      installRootDir:
+        options.pcUpdateInstallRootDir ?? resolveBridgeInstallPaths(import.meta.url).installRootDir,
+      releaseApkPath: options.releaseApkPath,
+      allowInTest: options.allowPcAutoUpdateInTest,
+      getLatestRelease: (forceRefresh) => this.getCachedPublicRelease(forceRefresh),
+      getActiveApkStreams: () => this.activeApkStreams,
+      hasRunningTurns: () => this.acpManager.hasRunningTurns(),
+      hasLiveSwarm: () => this.swarmWatcher.hasLiveSwarm(),
+      hasGistDiscovery: () =>
+        Boolean(this.discoveryPublisher?.getGistId() || this.options.testGistId),
+      hasPinnedTunnelHost: () => Boolean(this.config.tunnelHostname?.trim()),
+      hasRemoteTunnel: () => Boolean(this.remoteTunnelUrl),
+      hasConnectedLanClient: () =>
+        [...this.clients].some((c) => c.viaLan && c.ws.readyState === WebSocket.OPEN),
+      requestGracefulRestart: async (reason) => {
+        if (this.requestGracefulRestartHook) {
+          await this.requestGracefulRestartHook(reason);
+        }
+      },
+      fetchImpl: options.fetchImpl,
+      nowMs: this.nowMs,
+      ...loopbackTiming,
+      ...(options.pcAutoUpdaterOptions ?? {}),
+    });
+
     this.bindDomainEvents();
   }
 
@@ -390,6 +457,9 @@ export class BridgeServer {
   private refreshSleepInhibitor(): void {
     const active = this.acpManager.hasRunningTurns() || this.swarmWatcher.hasLiveSwarm();
     this.sleepInhibitor.setActive(active);
+    if (!active) {
+      this.pcAutoUpdater.notifyActivityEnded();
+    }
   }
 
   private isLegacyBearerAllowed(): boolean {
@@ -478,6 +548,18 @@ export class BridgeServer {
 
   setOnLanIpChangedHook(hook: (() => void) | null): void {
     this.onLanIpChangedHook = hook;
+  }
+
+  setRequestGracefulRestartHook(hook: ((reason: string) => Promise<void>) | null): void {
+    this.requestGracefulRestartHook = hook;
+  }
+
+  getPcAutoUpdater(): PcAutoUpdater {
+    return this.pcAutoUpdater;
+  }
+
+  getActiveApkStreams(): number {
+    return this.activeApkStreams;
   }
 
   getTunnelProbeToken(): string {
@@ -820,6 +902,8 @@ export class BridgeServer {
       await this.startAdminControlServer();
     }
 
+    this.pcAutoUpdater.start();
+
     return {
       port: this.boundPort,
       host: this.config.host,
@@ -905,6 +989,7 @@ export class BridgeServer {
 
     this.swarmWatcher.stop();
     this.desktopRefresher.stop();
+    this.pcAutoUpdater.stop();
     this.sleepInhibitor.stop();
     this.artifactPreviews.destroy();
 
@@ -923,14 +1008,34 @@ export class BridgeServer {
       this.wss = null;
     }
 
+    const closeHttpServerWithGrace = async (srv: http.Server | https.Server): Promise<void> => {
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(forceTimer);
+          resolve();
+        };
+        const forceTimer = setTimeout(() => {
+          try {
+            srv.closeIdleConnections?.();
+            srv.closeAllConnections?.();
+          } catch {}
+        }, HTTP_CLOSE_FORCE_GRACE_MS);
+        forceTimer.unref();
+        srv.close(() => done());
+      });
+    };
+
     if (this.lanHttpServer) {
-      await new Promise<void>((resolve) => this.lanHttpServer!.close(() => resolve()));
+      await closeHttpServerWithGrace(this.lanHttpServer);
       this.lanHttpServer = null;
       this.lanBoundPort = 0;
     }
 
     if (this.httpServer) {
-      await new Promise<void>((resolve) => this.httpServer!.close(() => resolve()));
+      await closeHttpServerWithGrace(this.httpServer);
       this.httpServer = null;
     }
 
@@ -964,8 +1069,9 @@ export class BridgeServer {
     sha256: string;
     updatedAt: number;
   } {
-    const bridgeInstallDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const repoRootDir = path.resolve(bridgeInstallDir, '..');
+    const repoRootDir =
+      this.options.pcUpdateInstallRootDir ??
+      resolveBridgeInstallPaths(import.meta.url).installRootDir;
     const apkPath =
       this.options.releaseApkPath?.trim() ||
       path.resolve(
@@ -1050,6 +1156,48 @@ export class BridgeServer {
     };
   }
 
+  private async getCachedPublicRelease(forceRefresh = false): Promise<ParsedGitHubReleaseInfo | null> {
+    const customFetcher = this.options.publicReleaseFetcher;
+    const hasLoopbackTest = getLoopbackTestReleaseConfig() !== null;
+    if (!customFetcher) {
+      if (this.options.releaseApkPath) return null;
+      if (isAutomatedTestEnvironment() && !hasLoopbackTest) return null;
+    }
+
+    const now = this.nowMs();
+    if (
+      !forceRefresh &&
+      this.cachedRemoteRelease &&
+      now - this.cachedRemoteRelease.fetchedAt <= 60_000
+    ) {
+      return this.cachedRemoteRelease.info;
+    }
+
+    if (this.inFlightRemoteReleaseFetch) {
+      return this.inFlightRemoteReleaseFetch;
+    }
+
+    const promise = (async () => {
+      try {
+        const info = customFetcher
+          ? await customFetcher()
+          : await fetchLatestPublicRelease(this.options.fetchImpl ?? fetch);
+        this.cachedRemoteRelease = { fetchedAt: this.nowMs(), info };
+        return info;
+      } catch {
+        this.cachedRemoteRelease = { fetchedAt: this.nowMs(), info: null };
+        return null;
+      }
+    })().finally(() => {
+      if (this.inFlightRemoteReleaseFetch === promise) {
+        this.inFlightRemoteReleaseFetch = null;
+      }
+    });
+
+    this.inFlightRemoteReleaseFetch = promise;
+    return promise;
+  }
+
   private async resolveRemoteGitHubApkFallback(): Promise<{
     versionName: string;
     versionCode: number;
@@ -1059,19 +1207,7 @@ export class BridgeServer {
     downloadUrl: string;
     name: string;
   } | null> {
-    if (this.options.releaseApkPath || isAutomatedTestEnvironment()) {
-      return null;
-    }
-    const now = this.nowMs();
-    if (!this.cachedRemoteRelease || now - this.cachedRemoteRelease.fetchedAt > 60_000) {
-      try {
-        const info = await fetchLatestPublicRelease();
-        this.cachedRemoteRelease = { fetchedAt: now, info };
-      } catch {
-        this.cachedRemoteRelease = { fetchedAt: now, info: null };
-      }
-    }
-    const rel = this.cachedRemoteRelease?.info;
+    const rel = await this.getCachedPublicRelease(false);
     if (!rel || !rel.apkAsset) return null;
     return {
       versionName: rel.versionName,
@@ -1084,52 +1220,262 @@ export class BridgeServer {
     };
   }
 
+  private getMaxConcurrentApkStreams(): number {
+    const configured = this.options.maxConcurrentApkStreams;
+    if (typeof configured === 'number' && Number.isInteger(configured) && configured >= 1) {
+      return configured;
+    }
+    return MAX_CONCURRENT_APK_STREAMS;
+  }
+
+  private getApkStreamInactivityTimeoutMs(): number {
+    const configured = this.options.apkStreamInactivityTimeoutMs;
+    if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 50) {
+      return configured;
+    }
+    return DEFAULT_APK_STREAM_INACTIVITY_TIMEOUT_MS;
+  }
+
   private async ensureCachedRemoteApkFile(remote: {
     name: string;
     sizeBytes: number;
     sha256: string;
     downloadUrl: string;
   }): Promise<string> {
+    const sha = remote.sha256.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(sha)) {
+      throw new Error('Invalid APK SHA-256 digest.');
+    }
+
     const cacheDir = path.join(this.config.dataDir, 'cache-public-apk');
+    if (isSymlinkOrReparsePointSync(cacheDir)) {
+      throw new Error('Refusing symlinked APK cache directory.');
+    }
     fs.mkdirSync(cacheDir, { recursive: true });
-    const target = path.join(cacheDir, `${remote.sha256}.apk`);
+    const target = path.join(cacheDir, `${sha}.apk`);
+    if (isSymlinkOrReparsePointSync(target)) {
+      throw new Error('Refusing symlinked cached APK file.');
+    }
+
     if (fs.existsSync(target)) {
-      const existingBytes = fs.readFileSync(target);
-      const actualSha = crypto.createHash('sha256').update(existingBytes).digest('hex').toLowerCase();
-      if (actualSha === remote.sha256) {
-        return target;
-      }
+      try {
+        const actualSha = await computeFileSha256(target);
+        if (actualSha === sha) {
+          return target;
+        }
+      } catch {}
       try {
         fs.unlinkSync(target);
       } catch {}
     }
 
-    const verifiedBuf = await downloadVerifiedReleaseAsset(
-      {
-        name: remote.name,
-        sizeBytes: remote.sizeBytes,
-        sha256: remote.sha256,
-        downloadUrl: remote.downloadUrl,
-      },
-      MAX_RELEASE_APK_BYTES
-    );
-    const tmpPath = `${target}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpPath, verifiedBuf);
-    fs.renameSync(tmpPath, target);
+    const existingInFlight = this.inFlightRemoteApkDownloads.get(sha);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
 
-    // Prune older cached APKs (keep at most 2)
-    try {
-      const apkFiles = fs
-        .readdirSync(cacheDir)
-        .filter((n) => n.endsWith('.apk') && n !== `${remote.sha256}.apk`);
-      for (const oldName of apkFiles) {
+    const dlPromise = (async () => {
+      await downloadVerifiedReleaseAssetToFile(
+        {
+          name: remote.name,
+          sizeBytes: remote.sizeBytes,
+          sha256: sha,
+          downloadUrl: remote.downloadUrl,
+        },
+        target,
+        MAX_RELEASE_APK_BYTES,
+        this.options.fetchImpl ?? fetch
+      );
+
+      // Prune older cached APKs and orphaned .tmp-* files
+      try {
+        for (const name of fs.readdirSync(cacheDir)) {
+          if (name === `${sha}.apk`) continue;
+          if (name.endsWith('.apk') || name.includes('.tmp-')) {
+            try {
+              fs.unlinkSync(path.join(cacheDir, name));
+            } catch {}
+          }
+        }
+      } catch {}
+
+      return target;
+    })().finally(() => {
+      if (this.inFlightRemoteApkDownloads.get(sha) === dlPromise) {
+        this.inFlightRemoteApkDownloads.delete(sha);
+      }
+    });
+
+    this.inFlightRemoteApkDownloads.set(sha, dlPromise);
+    return dlPromise;
+  }
+
+  private isRequestOverRemoteTunnel(req: http.IncomingMessage): boolean {
+    const hasProxyHeader =
+      req.headers['cf-connecting-ip'] !== undefined ||
+      req.headers['cf-ray'] !== undefined ||
+      req.headers['x-forwarded-for'] !== undefined ||
+      req.headers['forwarded'] !== undefined;
+    if (hasProxyHeader) return true;
+    const host = (req.headers.host || '').trim().toLowerCase().replace(/:\d+$/, '');
+    if (!host) return false;
+    if (host.endsWith('.trycloudflare.com')) return true;
+    if (this.remoteTunnelHostname && host === this.remoteTunnelHostname) return true;
+    if (this.config.tunnelHostname) {
+      const pinned = this.config.tunnelHostname
+        .trim()
+        .toLowerCase()
+        .replace(/^https?:\/\//, '')
+        .replace(/\/.*$/, '')
+        .replace(/:\d+$/, '');
+      if (pinned && host === pinned) return true;
+    }
+    return false;
+  }
+
+  private beginApkStreamGuard(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    options?: {
+      viaLan?: boolean;
+      notifyCompletedOnFinish?: boolean;
+    }
+  ): {
+    isReleased: () => boolean;
+    release: (finishedCleanly: boolean) => void;
+    attachToStream: (stream: fs.ReadStream) => boolean;
+  } {
+    this.activeApkStreams += 1;
+    let released = false;
+    let aborted = false;
+    let attachedStream: fs.ReadStream | null = null;
+    let inactivityTimer: NodeJS.Timeout | null = null;
+    const inactivityTimeoutMs = this.getApkStreamInactivityTimeoutMs();
+
+    const clearInactivityTimer = () => {
+      if (inactivityTimer) {
+        clearTimeout(inactivityTimer);
+        inactivityTimer = null;
+      }
+    };
+
+    const armInactivityTimer = () => {
+      if (released) return;
+      clearInactivityTimer();
+      inactivityTimer = setTimeout(() => {
+        inactivityTimer = null;
+        if (released) return;
+        aborted = true;
+        if (attachedStream) {
+          try {
+            attachedStream.destroy();
+          } catch {}
+        }
+        if (!res.destroyed) {
+          try {
+            res.destroy();
+          } catch {}
+        }
+        release(false);
+      }, inactivityTimeoutMs);
+      inactivityTimer.unref();
+    };
+
+    const onAborted = () => {
+      aborted = true;
+      if (attachedStream) {
         try {
-          fs.unlinkSync(path.join(cacheDir, oldName));
+          attachedStream.destroy();
         } catch {}
       }
-    } catch {}
+      release(false);
+    };
 
-    return target;
+    const onResFinish = () => {
+      release(!aborted);
+    };
+
+    const onResClose = () => {
+      const finishedCleanly = res.writableFinished && !aborted;
+      if (!finishedCleanly && attachedStream) {
+        try {
+          attachedStream.destroy();
+        } catch {}
+      }
+      release(finishedCleanly);
+    };
+
+    const onResError = () => {
+      aborted = true;
+      if (attachedStream) {
+        try {
+          attachedStream.destroy();
+        } catch {}
+      }
+      release(false);
+    };
+
+    const onResDrain = () => {
+      armInactivityTimer();
+    };
+
+    const release = (finishedCleanly: boolean) => {
+      if (released) return;
+      released = true;
+      clearInactivityTimer();
+      req.off('aborted', onAborted);
+      res.off('finish', onResFinish);
+      res.off('close', onResClose);
+      res.off('error', onResError);
+      res.off('drain', onResDrain);
+      this.activeApkStreams = Math.max(0, this.activeApkStreams - 1);
+      if (finishedCleanly && options?.notifyCompletedOnFinish) {
+        this.pcAutoUpdater.notifyApkStreamCompleted({ viaLan: Boolean(options.viaLan) });
+      } else {
+        this.pcAutoUpdater.notifyActivityEnded();
+      }
+    };
+
+    // Bind disconnect listeners synchronously BEFORE any async upstream fetch (RT-UPD-02)
+    req.once('aborted', onAborted);
+    res.once('finish', onResFinish);
+    res.once('close', onResClose);
+    res.once('error', onResError);
+
+    if (res.destroyed || res.writableEnded || req.destroyed) {
+      aborted = true;
+      release(false);
+    }
+
+    const attachToStream = (stream: fs.ReadStream): boolean => {
+      if (released || aborted || res.destroyed || res.writableEnded || req.destroyed) {
+        try {
+          stream.destroy();
+        } catch {}
+        release(false);
+        return false;
+      }
+      attachedStream = stream;
+      res.on('drain', onResDrain);
+      stream.on('data', () => armInactivityTimer());
+      stream.once('error', () => {
+        aborted = true;
+        if (!res.writableEnded && !res.destroyed) {
+          try {
+            res.destroy();
+          } catch {}
+        }
+        release(false);
+      });
+      armInactivityTimer();
+      return true;
+    };
+
+    return {
+      isReleased: () => released || aborted,
+      release,
+      attachToStream,
+    };
   }
 
   private sendBareNotFound(res: http.ServerResponse): void {
@@ -1391,6 +1737,13 @@ export class BridgeServer {
           this.sendJson(res, 404, { code: 'NOT_FOUND', message: 'Route not found.' });
           return;
         }
+        if (method !== 'HEAD' && this.activeApkStreams >= this.getMaxConcurrentApkStreams()) {
+          this.sendJson(res, 429, {
+            code: 'RATE_LIMITED',
+            message: 'Too many concurrent APK downloads in progress.',
+          });
+          return;
+        }
         const stat = fs.statSync(activeDl.filePath);
         res.writeHead(200, {
           'Content-Type': 'application/vnd.android.package-archive',
@@ -1402,7 +1755,15 @@ export class BridgeServer {
         if (method === 'HEAD') {
           res.end();
         } else {
-          fs.createReadStream(activeDl.filePath).pipe(res);
+          const guard = this.beginApkStreamGuard(req, res, {
+            viaLan: !this.isRequestOverRemoteTunnel(req),
+            notifyCompletedOnFinish: false,
+          });
+          if (guard.isReleased()) return;
+          const stream = fs.createReadStream(activeDl.filePath);
+          if (guard.attachToStream(stream)) {
+            stream.pipe(res);
+          }
         }
         return;
       }
@@ -1673,10 +2034,18 @@ export class BridgeServer {
             sha256: apkInfo.sha256,
             updatedAt: apkInfo.updatedAt,
             downloadPath: '/api/app/update-apk',
+            pcUpdateScheduled: false,
           });
           return;
         }
         const remoteFallback = await this.resolveRemoteGitHubApkFallback();
+        const viaLan = !this.isRequestOverRemoteTunnel(req);
+        const clientVer = sanitizeClientVersionHeader(req.headers['x-client-version']);
+        const pcUpdateScheduled = this.pcAutoUpdater.notifyUpdateInfoRequested({
+          release: this.cachedRemoteRelease?.info ?? null,
+          clientVersion: clientVer,
+          viaLan,
+        });
         if (remoteFallback) {
           this.sendJson(res, 200, {
             available: true,
@@ -1686,6 +2055,7 @@ export class BridgeServer {
             sha256: remoteFallback.sha256,
             updatedAt: remoteFallback.updatedAt,
             downloadPath: '/api/app/update-apk',
+            pcUpdateScheduled,
           });
           return;
         }
@@ -1697,12 +2067,20 @@ export class BridgeServer {
           sha256: '',
           updatedAt: 0,
           downloadPath: '/api/app/update-apk',
+          pcUpdateScheduled,
         });
         return;
       }
 
       // GET / HEAD /api/app/update-apk (ARL2-authenticated APK stream for paired phones!)
       if (pathname === '/api/app/update-apk' && (method === 'GET' || method === 'HEAD')) {
+        if (method !== 'HEAD' && this.activeApkStreams >= this.getMaxConcurrentApkStreams()) {
+          this.sendJson(res, 429, {
+            code: 'RATE_LIMITED',
+            message: 'Too many concurrent APK downloads in progress.',
+          });
+          return;
+        }
         const apkInfo = this.resolveReleaseApkInfo();
         if (apkInfo.available) {
           res.writeHead(200, {
@@ -1716,7 +2094,15 @@ export class BridgeServer {
           if (method === 'HEAD') {
             res.end();
           } else {
-            fs.createReadStream(apkInfo.filePath).pipe(res);
+            const guard = this.beginApkStreamGuard(req, res, {
+              viaLan: !this.isRequestOverRemoteTunnel(req),
+              notifyCompletedOnFinish: false,
+            });
+            if (guard.isReleased()) return;
+            const stream = fs.createReadStream(apkInfo.filePath);
+            if (guard.attachToStream(stream)) {
+              stream.pipe(res);
+            }
           }
           return;
         }
@@ -1743,8 +2129,27 @@ export class BridgeServer {
           return;
         }
 
+        if (this.activeApkStreams >= this.getMaxConcurrentApkStreams()) {
+          this.sendJson(res, 429, {
+            code: 'RATE_LIMITED',
+            message: 'Too many concurrent APK downloads in progress.',
+          });
+          return;
+        }
+
+        const viaLan = !this.isRequestOverRemoteTunnel(req);
+        const guard = this.beginApkStreamGuard(req, res, { viaLan, notifyCompletedOnFinish: true });
+        if (guard.isReleased()) return;
+        this.pcAutoUpdater.notifyApkStreamStarted({
+          release: this.cachedRemoteRelease?.info ?? null,
+          viaLan,
+        });
         try {
           const cachedPath = await this.ensureCachedRemoteApkFile(remoteFallback);
+          if (guard.isReleased() || res.destroyed || res.writableEnded || req.destroyed) {
+            guard.release(false);
+            return;
+          }
           const stat = fs.statSync(cachedPath);
           res.writeHead(200, {
             'Content-Type': 'application/vnd.android.package-archive',
@@ -1754,12 +2159,18 @@ export class BridgeServer {
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff',
           });
-          fs.createReadStream(cachedPath).pipe(res);
-        } catch (err) {
-          this.sendJson(res, 502, {
-            code: 'APK_FETCH_FAILED',
-            message: (err as Error).message || 'Failed to download release APK from GitHub.',
-          });
+          const stream = fs.createReadStream(cachedPath);
+          if (guard.attachToStream(stream)) {
+            stream.pipe(res);
+          }
+        } catch {
+          guard.release(false);
+          if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+            this.sendJson(res, 502, {
+              code: 'APK_FETCH_FAILED',
+              message: 'Failed to download verified release APK.',
+            });
+          }
         }
         return;
       }
@@ -2106,8 +2517,10 @@ export class BridgeServer {
         return;
       }
 
+      const viaLan = !this.isRequestOverRemoteTunnel(req);
+      const clientVer = sanitizeClientVersionHeader(req.headers['x-client-version']);
       this.wss!.handleUpgrade(req, socket, head, (ws) => {
-        this.onWsConnected(ws, auth.device, auth.scheme, auth.upgradeNonce);
+        this.onWsConnected(ws, auth.device, auth.scheme, auth.upgradeNonce, viaLan, clientVer);
       });
     } catch {
       rejectUpgrade(400, 'Bad Request');
@@ -2118,7 +2531,9 @@ export class BridgeServer {
     ws: WebSocket,
     device: PairedDeviceRecord,
     scheme: 'bearer_v1' | 'ecdsa_p256_v2',
-    upgradeNonce: string | null
+    upgradeNonce: string | null,
+    viaLan: boolean,
+    clientVersion: string | null
   ): void {
     const e2eeRequired = scheme === 'ecdsa_p256_v2';
     const client: ConnectedClient = {
@@ -2127,6 +2542,7 @@ export class BridgeServer {
       authScheme: scheme,
       devicePubKey: device.devicePubKey ?? null,
       upgradeNonce,
+      viaLan,
       e2eeRequired,
       e2eeChannel: null,
       e2eeHandshakeTimer: null,
@@ -2137,6 +2553,12 @@ export class BridgeServer {
       fallbackTimer: null,
     };
     this.clients.add(client);
+    if (clientVersion) {
+      this.pcAutoUpdater.notifyClientVersionObserved(clientVersion, viaLan);
+    }
+    if (viaLan) {
+      this.pcAutoUpdater.notifyLanClientConnected();
+    }
 
     if (e2eeRequired) {
       // RT-AUTH-01: NEVER send cleartext `hello` / `chat.snapshot` before E2EE handshake completes!
@@ -2354,6 +2776,7 @@ export class BridgeServer {
       discoveryUrl: this.discoveryUrl,
       lanUrl: this.buildLanUrl(),
       lanSpkiSha256: this.lanSpkiSha256,
+      remoteUrl: this.remoteTunnelUrl,
     };
     let env = this.journal.makeControlEnvelope('hello', payload);
     if (Buffer.byteLength(JSON.stringify(env), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES) {
@@ -2872,7 +3295,39 @@ export class BridgeServer {
           gistId: this.discoveryPublisher?.getGistId() ?? null,
           gistOwner: this.discoveryPublisher?.getGistOwner() ?? null,
           lockState: this.storage.getPasswordLoginLockState(),
+          pcAutoUpdate: this.pcAutoUpdater.getStatus(),
         });
+        return;
+      }
+
+      if (pathname === '/admin/pc-update/restart' && method === 'POST') {
+        let reason = 'admin-cli-update';
+        try {
+          const body = (await readJsonBody(req, 1024)) as { reason?: unknown };
+          if (typeof body?.reason === 'string') {
+            const sanitized = body.reason
+              .replace(/[\u0000-\u001F\u007F]+/g, ' ')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 80);
+            if (sanitized) {
+              reason = sanitized;
+            }
+          }
+        } catch {
+          this.sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const hook = this.requestGracefulRestartHook;
+        if (!hook) {
+          this.sendJson(res, 200, { ok: true, scheduled: false });
+          return;
+        }
+        this.sendJson(res, 200, { ok: true, scheduled: true });
+        const flushTimer = setTimeout(() => {
+          void hook(reason).catch(() => {});
+        }, 150);
+        flushTimer.unref();
         return;
       }
 

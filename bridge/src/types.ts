@@ -164,6 +164,7 @@ export interface HelloPayloadDto {
   discoveryUrl: string | null;
   lanUrl: string | null;
   lanSpkiSha256: string | null;
+  remoteUrl?: string | null;
 }
 
 export interface ServerEnvelope<T = unknown> {

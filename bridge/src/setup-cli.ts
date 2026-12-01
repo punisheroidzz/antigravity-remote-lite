@@ -2,16 +2,18 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { pathToFileURL } from 'node:url';
 import QRCode from 'qrcode';
 import { BRIDGE_VERSION, loadBridgeConfig } from './config.js';
 import { validateAccessPasswordStrength } from './e2ee.js';
 import {
   applyPcBridgeZipUpdate,
   compareSemver,
+  detectStandalonePcInstall,
   downloadVerifiedReleaseAsset,
   fetchLatestPublicRelease,
   MAX_RELEASE_ZIP_BYTES,
+  resolveBridgeInstallPaths,
 } from './github-release-updater.js';
 import { isAutomatedTestEnvironment } from './security.js';
 
@@ -55,6 +57,8 @@ export interface SetupCliDeps {
   passwordReader?: (promptText: string) => Promise<string | null>;
   qrRenderer?: (setupUri: string) => Promise<string>;
   pollIntervalMs?: number;
+  installRootDir?: string;
+  allowPcUpdateInTest?: boolean;
 }
 
 export function parseSetupCliArgs(argv: string[]): SetupCliFlags {
@@ -498,6 +502,17 @@ export async function runSetupCli(
 
       if (key === 'u') {
         try {
+          const installRootDir =
+            deps?.installRootDir ?? resolveBridgeInstallPaths(import.meta.url).installRootDir;
+          const guard = detectStandalonePcInstall(installRootDir, {
+            allowInTest: deps?.allowPcUpdateInTest,
+          });
+          if (!guard.eligible) {
+            render(
+              `✗ PC self-update is disabled for this folder (${guard.reason}). Developer git checkouts should update via git pull.`
+            );
+            return;
+          }
           render('Checking GitHub Releases for PC Bridge updates...');
           const rel = await fetchLatestPublicRelease(fetchImpl);
           if (!rel || !rel.pcZipAsset) {
@@ -508,16 +523,35 @@ export async function runSetupCli(
             render(`✓ PC Bridge is already on the latest version (v${BRIDGE_VERSION}).`);
             return;
           }
-          render(`Downloading v${rel.versionName} (${Math.round(rel.pcZipAsset.sizeBytes / (1024 * 1024))} MB, verifying SHA-256)...`);
+          render(
+            `Downloading v${rel.versionName} (${Math.max(1, Math.round(rel.pcZipAsset.sizeBytes / (1024 * 1024)))} MB, verifying SHA-256)...`
+          );
           const zipBuf = await downloadVerifiedReleaseAsset(
             rel.pcZipAsset,
             MAX_RELEASE_ZIP_BYTES,
             fetchImpl
           );
-          const bridgeInstallDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-          const repoRootDir = path.resolve(bridgeInstallDir, '..');
-          await applyPcBridgeZipUpdate(zipBuf, repoRootDir);
-          render(`✓ Updated PC Bridge to v${rel.versionName}! Restart Start-Remote-Lite.cmd to see the new version.`);
+          await applyPcBridgeZipUpdate(zipBuf, installRootDir, {
+            skipTaskRestart: true,
+            allowInTest: deps?.allowPcUpdateInTest,
+          });
+          let restarted = false;
+          try {
+            const restartResp = await fetchImpl(`${baseUrl}/admin/pc-update/restart`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Bridge-Admin': adminSecret,
+              },
+              body: JSON.stringify({ reason: `setup-cli-update-v${rel.versionName}` }),
+            });
+            restarted = restartResp.ok;
+          } catch {}
+          render(
+            restarted
+              ? `✓ Updated PC Bridge to v${rel.versionName}! Background service is restarting cleanly (reopen Start-Remote-Lite.cmd to see the new wizard).`
+              : `✓ Updated PC Bridge to v${rel.versionName}! Restart Start-Remote-Lite.cmd to launch the new version.`
+          );
         } catch (err) {
           render(`✗ Update failed: ${(err as Error).message}`);
         }

@@ -908,27 +908,79 @@ object SecuritySanitizer {
         }.getOrDefault(false)
     }
 
+    private val SAFE_GIST_ID_REGEX = Regex("^[a-f0-9]{16,64}$")
+    private val SAFE_GIST_OWNER_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
     /**
-     * Strict Discovery remoteUrl host allowlist (RT-AUTH-03 / Medium Gap iii):
-     * - Strictly https:// with default port only (-1 or 443), no userinfo, no non-root path, no query/fragment.
-     * - Hostname MUST match `^[a-z0-9][a-z0-9-]{1,62}\.trycloudflare\.com$` OR exact pinnedCustomHost.
+     * Strict Discovery remoteUrl host allowlist (RT-AUTH-03 / Medium Gap iii / RT-UPD-06):
+     * - Strictly https:// with default port only (-1 or 443), no userinfo or `@`, no non-root path, no query/fragment.
+     * - When `pinnedCustomHost` is non-blank, allows ONLY exact `host == pinned` (no fallback to `*.trycloudflare.com`).
+     * - Otherwise requires `^[a-z0-9][a-z0-9-]{1,62}\.trycloudflare\.com$`.
      */
     fun isSafeDiscoveryRemoteUrl(rawUrl: String, pinnedCustomHost: String? = null): Boolean {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return false
+        if (trimmed.isEmpty() || trimmed.contains('@')) return false
         return runCatching {
             val uri = java.net.URI(trimmed)
             val scheme = uri.scheme?.lowercase() ?: return@runCatching false
             if (scheme != "https") return@runCatching false
-            if (!uri.rawUserInfo.isNullOrEmpty()) return@runCatching false
+            if (uri.rawUserInfo != null) return@runCatching false
             if (uri.port != -1 && uri.port != 443) return@runCatching false
             val path = uri.rawPath.orEmpty()
             if (path.isNotEmpty() && path != "/") return@runCatching false
             if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return@runCatching false
             val host = uri.host?.lowercase() ?: return@runCatching false
-            if (TRYCLOUDFLARE_HOST_REGEX.matches(host)) return@runCatching true
             val pinned = pinnedCustomHost?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
-            pinned != null && host == pinned
+            if (pinned != null) {
+                return@runCatching host == pinned
+            }
+            TRYCLOUDFLARE_HOST_REGEX.matches(host)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Strict GitHub Gist discovery URL allowlist (RT-UPD-06):
+     * Allows ONLY `https://api.github.com/gists/<hexId>` or
+     * `https://gist.githubusercontent.com/<owner>/<hexId>/raw/...`
+     * with default HTTPS port, no userinfo/`@`, no query/fragment, and no path traversal.
+     */
+    fun isSafeDiscoveryGistUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.contains('@') || trimmed.contains('\\')) return false
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return@runCatching false
+            if (scheme != "https") return@runCatching false
+            if (uri.rawUserInfo != null) return@runCatching false
+            if (uri.port != -1 && uri.port != 443) return@runCatching false
+            if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return@runCatching false
+            val host = uri.host?.lowercase() ?: return@runCatching false
+            val rawPath = uri.rawPath.orEmpty()
+            if (
+                rawPath.contains("..") ||
+                rawPath.contains("%2e", ignoreCase = true) ||
+                rawPath.contains("%2f", ignoreCase = true)
+            ) {
+                return@runCatching false
+            }
+            val segments = rawPath.split('/').filter { it.isNotEmpty() }
+            when (host) {
+                "api.github.com" -> {
+                    segments.size == 2 &&
+                        segments[0] == "gists" &&
+                        SAFE_GIST_ID_REGEX.matches(segments[1].lowercase())
+                }
+                "gist.githubusercontent.com" -> {
+                    segments.size >= 4 &&
+                        SAFE_GIST_OWNER_REGEX.matches(segments[0]) &&
+                        SAFE_GIST_ID_REGEX.matches(segments[1].lowercase()) &&
+                        segments[2] == "raw" &&
+                        segments.drop(3).all { seg ->
+                            seg.isNotEmpty() && seg != "." && seg != ".." && !seg.contains(':')
+                        }
+                }
+                else -> false
+            }
         }.getOrDefault(false)
     }
 

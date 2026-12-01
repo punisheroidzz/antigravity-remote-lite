@@ -118,4 +118,4 @@ try {
   }
 } catch {}
 
-Write-Host "[autostart] Installed silent logon task '$TaskName' -> $RunnerVbs (v1.0.3)"
+Write-Host "[autostart] Installed silent logon task '$TaskName' -> $RunnerVbs (v1.0.5)"

@@ -1453,11 +1453,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 // 1. Check paired PC Bridge first when online (owner's local dist-apk always takes priority)
                 var pcBridgeChecked = false
+                var pcUpdateScheduled = false
                 if (isOnline) {
                     val infoRes = bridgeClient.fetchAppUpdateInfo()
                     val info = infoRes.getOrNull()
                     if (info != null) {
                         pcBridgeChecked = true
+                        pcUpdateScheduled = info.pcUpdateScheduled
                         val isNewerOnBridge = info.available && (
                             info.versionCode > BuildConfig.VERSION_CODE ||
                                 BridgeClient.compareSemverVersions(info.versionName, BuildConfig.VERSION_NAME) > 0
@@ -1485,12 +1487,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
+                val upToDateMessage = if (pcUpdateScheduled) {
+                    str(R.string.settings_apk_up_to_date_pc_updating, BuildConfig.VERSION_NAME)
+                } else {
+                    str(R.string.vm_update_latest, BuildConfig.VERSION_NAME)
+                }
+
                 // 2. Public Open-Source builds fall back to official GitHub Releases (with SHA-256 verification)
                 if (isPublicOpenSourceBuild) {
                     val ghRes = bridgeClient.fetchPublicGitHubApkRelease()
                     val ghInfo = ghRes.getOrElse { err ->
                         if (pcBridgeChecked) {
-                            _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
+                            _snackbarMessages.tryEmit(upToDateMessage)
                         } else if (!isOnline) {
                             _snackbarMessages.tryEmit(str(R.string.vm_err_offline_update))
                         } else {
@@ -1499,7 +1507,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         return@launch
                     }
                     if (BridgeClient.compareSemverVersions(ghInfo.versionName, BuildConfig.VERSION_NAME) <= 0) {
-                        _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
+                        _snackbarMessages.tryEmit(upToDateMessage)
                         return@launch
                     }
                     _uiState.update { it.copy(updateStatusText = str(R.string.vm_update_downloading, ghInfo.versionName)) }
@@ -1516,7 +1524,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                _snackbarMessages.tryEmit(str(R.string.vm_update_latest, BuildConfig.VERSION_NAME))
+                _snackbarMessages.tryEmit(upToDateMessage)
             } finally {
                 _uiState.update { it.copy(isCheckingUpdate = false, updateStatusText = null) }
             }
@@ -2669,18 +2677,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 ?.takeIf { SecuritySanitizer.isSafeBridgeUrl(it) }
                             val safeHelloLanPin = SecuritySanitizer.normalizeSpkiPin(hello.lanSpkiSha256)
                             val nextCfg = if (state.config != null) {
-                                val nextDisc = hello.discoveryUrl?.takeIf { it.isNotBlank() } ?: state.config.discoveryUrl
+                                val safeHelloRemoteUrl = hello.remoteUrl?.trim()?.trimEnd('/')
+                                    ?.takeIf {
+                                        it.isNotEmpty() &&
+                                            SecuritySanitizer.isSafeDiscoveryRemoteUrl(
+                                                it,
+                                                state.config.pinnedCustomHost
+                                            )
+                                    }
+                                val safeHelloDiscUrl = hello.discoveryUrl?.trim()?.trimEnd('/')
+                                    ?.takeIf { it.isNotEmpty() && SecuritySanitizer.isSafeDiscoveryGistUrl(it) }
+                                val nextDisc = safeHelloDiscUrl ?: state.config.discoveryUrl
                                 val nextLan = safeHelloLanUrl ?: state.config.lanUrl
                                 val nextPin = safeHelloLanPin ?: state.config.lanSpkiSha256
+                                val nextRemote = safeHelloRemoteUrl ?: state.config.remoteUrl
                                 if (
                                     nextDisc != state.config.discoveryUrl ||
                                     nextLan != state.config.lanUrl ||
-                                    nextPin != state.config.lanSpkiSha256
+                                    nextPin != state.config.lanSpkiSha256 ||
+                                    nextRemote != state.config.remoteUrl
                                 ) {
                                     state.config.copy(
                                         discoveryUrl = nextDisc,
                                         lanUrl = nextLan,
-                                        lanSpkiSha256 = nextPin
+                                        lanSpkiSha256 = nextPin,
+                                        remoteUrl = nextRemote
                                     ).also { upgradedConfig = it }
                                 } else {
                                     state.config
