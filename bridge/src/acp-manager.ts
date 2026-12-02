@@ -7,7 +7,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { MAX_PROMPT_ATTACHMENTS, type AttachmentStore } from './attachments.js';
 import { parseFileUriToLocalPath, type ArtifactPreviewStore } from './artifact-preview.js';
-import { BRIDGE_VERSION, resolveAgyBinary } from './config.js';
+import { BRIDGE_VERSION, isAgyBinaryAvailable, resolveAgyBinary } from './config.js';
 import {
   buildInteractionResponsePayload,
   canExecuteOnDesktopLs,
@@ -395,6 +395,7 @@ interface ActiveWindowRuntime {
   workspaceMatched: boolean;
   lsStateStream: ActiveStreamHandle | null;
   lsSubscribedCascadeId: string | null;
+  lsReattachTimer?: NodeJS.Timeout | null;
   lsCreatedUnstarted: boolean;
   lsStepEmittedText: Map<number, string>;
   lsStepEmittedThought: Map<number, string>;
@@ -461,6 +462,22 @@ process.on('exit', () => {
  * Low-level stdio JSON-RPC 2.0 client wrapping `agy.exe acp`.
  * Spawns strictly with `shell: false, windowsHide: true` and cleans up the full Windows process tree.
  */
+export interface AntigravityStatusDto {
+  desktopConnected: boolean;
+  desktopLsVersion: string | null;
+  agyAvailable: boolean;
+  mode: 'live_desktop' | 'cli_ready' | 'not_detected';
+}
+
+function formatAcpFailureMessage(base: string, stderrSummary: string): string {
+  const combined = `${base} ${stderrSummary}`;
+  if (/--login|not authenticated|unauthenticated|oauth token|login required|credentials/i.test(combined)) {
+    const detail = stderrSummary ? ` (${stderrSummary})` : '';
+    return `Antigravity CLI is not signed in. Run "agy acp --login" on your PC or open Antigravity Desktop.${detail}`;
+  }
+  return stderrSummary ? `${base}: ${stderrSummary}` : base;
+}
+
 export class AcpRpcProcess {
   private child: ChildProcess | null = null;
   private nextId = 1;
@@ -472,7 +489,7 @@ export class AcpRpcProcess {
 
   public onNotification: ((msg: JsonRpcNotificationMsg) => void) | null = null;
   public onRequest: ((msg: JsonRpcRequestMsg) => Promise<unknown>) | null = null;
-  public onExit: ((code: number | null) => void) | null = null;
+  public onExit: ((code: number | null, exitMessage?: string) => void) | null = null;
 
   constructor(
     private readonly agyBinary: string,
@@ -480,6 +497,15 @@ export class AcpRpcProcess {
     private readonly cwd: string,
     private readonly redactor: Redactor
   ) {}
+
+  getRecentStderrSummary(): string {
+    return this.stderrTail
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .slice(-2)
+      .join(' | ')
+      .slice(0, 320);
+  }
 
   start(): void {
     if (this.child) return;
@@ -509,15 +535,24 @@ export class AcpRpcProcess {
     this.child.on('error', (err) => {
       this.exited = true;
       if (this.child) activeAgyChildren.delete(this.child);
-      this.failAllPending(new Error(`ACP process error: ${err.message}`));
+      const code = (err as NodeJS.ErrnoException).code;
+      const friendly =
+        code === 'ENOENT'
+          ? 'Antigravity Desktop is not running and Antigravity CLI (agy) was not found on this PC. Open Antigravity Desktop or install agy CLI and run "agy acp --login".'
+          : `ACP process error: ${err.message}`;
+      this.failAllPending(new Error(friendly));
     });
 
     this.child.on('exit', (code) => {
       this.exited = true;
       this.exitCode = code;
       if (this.child) activeAgyChildren.delete(this.child);
-      this.failAllPending(new Error(`ACP process exited (code=${code ?? 'signal'})`));
-      this.onExit?.(code);
+      const exitMsg = formatAcpFailureMessage(
+        `ACP process exited (code=${code ?? 'signal'})`,
+        this.getRecentStderrSummary()
+      );
+      this.failAllPending(new Error(exitMsg));
+      this.onExit?.(code, exitMsg);
     });
   }
 
@@ -667,6 +702,7 @@ export interface CreateWindowOptions {
 export interface AcpManagerInterface extends EventEmitter {
   runStartupChecks(options?: { skipSandboxProbe?: boolean; probeCwd?: string; runLiveSandboxCommandProbe?: boolean }): Promise<BridgeCapabilitiesDto>;
   getCapabilities(): BridgeCapabilitiesDto;
+  getAntigravityStatus?(): AntigravityStatusDto;
   listWindows(): WindowSummaryDto[];
   listProjects?(): ProjectSummaryDto[];
   resolveDesktopProjectByKey?(projectKey: string): DesktopProjectRuntime | null;
@@ -739,6 +775,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   } | null = null;
   private lsReconnectingPromise: Promise<void> | null = null;
   private lsRetryTimer: NodeJS.Timeout | null = null;
+  private lsQuietRetryAttempt = 0;
   private idleSweepTimer: NodeJS.Timeout | null = null;
   private desktopListTimer: NodeJS.Timeout | null = null;
   private desktopTailTimer: NodeJS.Timeout | null = null;
@@ -805,6 +842,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       this.desktopLs = new DesktopLsClient({
         redactor,
         userProfile,
+        antigravityInstallDir: config.antigravityInstallDir,
         extraDeniedSegments: config.extraDeniedSegments,
         cliSettingsPath: config.cliSettingsPath,
       });
@@ -1006,6 +1044,23 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     return { ...this.baselineAudit };
   }
 
+  getAntigravityStatus(): AntigravityStatusDto {
+    const desktopConnected = Boolean(this.desktopLs?.isConnected());
+    const desktopLsVersion = this.desktopLs?.getConnectedLsVersion() ?? null;
+    const agyInfo = isAgyBinaryAvailable(this.config.agyBinaryPath);
+    const mode: AntigravityStatusDto['mode'] = desktopConnected
+      ? 'live_desktop'
+      : agyInfo.available
+        ? 'cli_ready'
+        : 'not_detected';
+    return {
+      desktopConnected,
+      desktopLsVersion,
+      agyAvailable: agyInfo.available,
+      mode,
+    };
+  }
+
   /**
    * Startup diagnostics for settings.json deny baseline (P3) and Windows --sandbox health (P4 / RT-P0-1).
    * Keeps allowRemoteAuto & allowRemoteTurbo strictly locked FALSE unless explicitly configured AND verified.
@@ -1070,7 +1125,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     fs.mkdirSync(probeAppDataDir, { recursive: true });
     fs.mkdirSync(probeWorkDir, { recursive: true });
 
-    const probeArgs = ['--sandbox', '--app-data-dir', probeAppDataDir];
+    // FRT-09: agy.exe 1.5.17 requires a relative --app-data-dir inside --gemini-dir
+    const probeArgs = ['--sandbox', '--gemini-dir', probeBaseDir, '--app-data-dir', 'app-data'];
     const probe = this.createSandboxProbeProcess
       ? this.createSandboxProbeProcess(this.agyBinary, probeArgs, probeWorkDir, this.redactor)
       : new AcpRpcProcess(this.agyBinary, probeArgs, probeWorkDir, this.redactor);
@@ -1478,14 +1534,17 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       : new AcpRpcProcess(this.agyBinary, args, initialCwd, this.redactor);
     proc.onNotification = (msg) => this.handleAcpNotification(msg);
     proc.onRequest = (req) => this.handleAcpRequest(pool, req);
-    proc.onExit = () => {
+    proc.onExit = (_code, exitMessage) => {
       if (this.workers.get(pool) === proc) {
         this.workers.delete(pool);
       }
       // End any running turns tied to this worker cleanly so mobile UI never hangs
+      const msg = exitMessage
+        ? this.redactor.redactString(exitMessage)
+        : 'Worker process terminated unexpectedly.';
       for (const rt of this.windows.values()) {
         if (rt.pool === pool && rt.runState === 'running') {
-          this.finalizeTurn(rt, 'error', 'Worker process terminated unexpectedly.');
+          this.finalizeTurn(rt, 'error', msg);
         }
       }
     };
@@ -2568,6 +2627,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       rt.pendingFollowUps.length = 0;
       return;
     }
+    // FRT-08: Prevent duplicate chat.turn_end when both proc.onExit and session/prompt.catch settle
+    if (rt.runState !== 'running') {
+      return;
+    }
 
     const finalizeNow = Date.now();
     // RT-CODE-4: Re-redact full assembled streaming text before SQLite writes & emit corrective update if modified
@@ -2919,6 +2982,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
     this.storage.markWindowClosed(windowId);
 
+    if (rt.lsReattachTimer) {
+      clearTimeout(rt.lsReattachTimer);
+      rt.lsReattachTimer = null;
+    }
     if (rt.lsStateStream) {
       rt.lsStateStream.close();
       rt.lsStateStream = null;
@@ -3007,6 +3074,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       clearTimeout(this.lsRetryTimer);
       this.lsRetryTimer = null;
     }
+    this.lsQuietRetryAttempt = 0;
 
     const uiModels = await this.desktopLs.refreshAvailableModels(false).catch(() => []);
     const permSettings = await this.desktopLs.getPermissionSettings(true).catch(() => null);
@@ -3059,27 +3127,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       };
       try {
         this.startDesktopLsSummaryStream();
-        await this.waitForInitialJetboxBurst(50);
+        await this.waitForInitialJetboxBurst(350);
       } finally {
         this.jetboxIngestDefaults = null;
       }
     }
 
     if (options?.initial && this.jetboxActiveSummaries.size > 0) {
-      const jetboxGeneral: DesktopConversationSummary[] = [];
-      const jetboxProject: DesktopConversationSummary[] = [];
-      for (const s of this.jetboxActiveSummaries.values()) {
-        if (!s.projectId || s.projectId === GENERAL_CHAT_PROJECT_ID) {
-          jetboxGeneral.push(s);
-        } else if (this.knownDesktopProjects.has(s.projectId)) {
-          jetboxProject.push(s);
-        }
-      }
-      await this.pruneNonGeneralOrArchivedWindows(jetboxGeneral, jetboxProject, {
-        emitClose: false,
-        generalAuthoritative: true,
-        authoritativeProjectKeys: new Set(this.projectKeyToId.keys()),
-      });
+      // BRG-07: Do NOT run authoritative project/general pruning off an initial partial Jetbox burst
+      // (a multi-frame initial snapshot can arrive over >50ms on large histories). The periodic
+      // fetchAuthoritativeDesktopSummaries() reconcile will safely prune archived/deleted windows.
     } else {
       // Fallback when JetboxSubscribeToSummaries does not push an initial snapshot (or on reconnect): query ListConversations
       const { generalList, projectSummaries, combined, generalSucceeded, succeededProjectKeys } =
@@ -3191,7 +3248,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
   }
 
-  private waitForInitialJetboxBurst(maxInitialWaitMs = 100): Promise<void> {
+  private waitForInitialJetboxBurst(maxInitialWaitMs = 350): Promise<void> {
     if (!this.lsSummaryStream || this.shuttingDown) return Promise.resolve();
     return new Promise<void>((resolve) => {
       let settled = false;
@@ -3206,7 +3263,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       };
       const onFrame = () => {
         if (quietTimer) clearTimeout(quietTimer);
-        quietTimer = setTimeout(finish, 25);
+        quietTimer = setTimeout(finish, 120);
         quietTimer.unref();
       };
       this.jetboxSummaryWaitListeners.add(onFrame);
@@ -3556,6 +3613,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   private ensureLsStateStream(rt: ActiveWindowRuntime): void {
     if (!this.desktopLs?.isConnected() || this.shuttingDown) return;
     if (rt.lsStateStream && rt.lsSubscribedCascadeId === rt.row.acpSessionId) return;
+    if (rt.lsReattachTimer) {
+      clearTimeout(rt.lsReattachTimer);
+      rt.lsReattachTimer = null;
+    }
     if (rt.lsStateStream) {
       rt.lsStateStream.close();
       rt.lsStateStream = null;
@@ -3599,7 +3660,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       if (meta && (!meta.exists || meta.archived)) {
         return;
       }
-      const reattachTimer = setTimeout(() => {
+      if (rt.lsReattachTimer) {
+        clearTimeout(rt.lsReattachTimer);
+        rt.lsReattachTimer = null;
+      }
+      rt.lsReattachTimer = setTimeout(() => {
+        rt.lsReattachTimer = null;
         if (
           !this.shuttingDown &&
           this.desktopLs?.isConnected() &&
@@ -3610,7 +3676,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           this.ensureLsStateStream(rt);
         }
       }, 1_500);
-      reattachTimer.unref();
+      rt.lsReattachTimer.unref();
       return;
     }
 
@@ -4211,8 +4277,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     return this.lsReconnectingPromise;
   }
 
-  private scheduleQuietDesktopLsReconnect(delayMs = 5_000): void {
+  private scheduleQuietDesktopLsReconnect(delayMs?: number): void {
     if (this.shuttingDown || this.lsRetryTimer) return;
+    const backoffTable = [5_000, 10_000, 15_000, 30_000];
+    const effectiveDelay =
+      delayMs ?? backoffTable[Math.min(this.lsQuietRetryAttempt, backoffTable.length - 1)];
+    this.lsQuietRetryAttempt = Math.min(this.lsQuietRetryAttempt + 1, 12);
     this.lsRetryTimer = setTimeout(() => {
       this.lsRetryTimer = null;
       if (this.shuttingDown || !this.desktopLs || this.desktopLs.isConnected()) return;
@@ -4223,15 +4293,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           }
           return this.desktopLs.isDesktopLsProcessRunning().then((stillAlive) => {
             if (this.shuttingDown || !this.desktopLs || this.desktopLs.isConnected()) return;
-            if (stillAlive) {
-              this.scheduleQuietDesktopLsReconnect(5_000);
+            if (stillAlive && this.lsQuietRetryAttempt < 12) {
+              this.scheduleQuietDesktopLsReconnect();
             } else {
+              this.lsQuietRetryAttempt = 0;
               void this.handleDesktopLsDisconnect();
             }
           });
         })
         .catch(() => {});
-    }, delayMs);
+    }, effectiveDelay);
     this.lsRetryTimer.unref();
   }
 
@@ -4400,6 +4471,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     rt.lsThoughtSteps.clear();
     rt.lsFinalizedThoughtStepIndices.clear();
 
+    if (rt.lsReattachTimer) {
+      clearTimeout(rt.lsReattachTimer);
+      rt.lsReattachTimer = null;
+    }
     if (rt.lsStateStream) {
       rt.lsStateStream.close();
       rt.lsStateStream = null;
@@ -4850,6 +4925,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       clearTimeout(this.lsRetryTimer);
       this.lsRetryTimer = null;
     }
+    this.lsQuietRetryAttempt = 0;
     if (this.idleSweepTimer) {
       clearInterval(this.idleSweepTimer);
       this.idleSweepTimer = null;
@@ -4870,6 +4946,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     for (const rt of this.windows.values()) {
       rt.cancelGeneration += 1;
       rt.pendingFollowUps.length = 0;
+      if (rt.lsReattachTimer) {
+        clearTimeout(rt.lsReattachTimer);
+        rt.lsReattachTimer = null;
+      }
       if (rt.lsStateStream) {
         rt.lsStateStream.close();
         rt.lsStateStream = null;

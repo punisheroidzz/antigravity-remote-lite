@@ -115,7 +115,7 @@ object ImageCompressor {
         BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, opts)
     }.getOrNull()
 
-    fun compress(context: Context, uri: Uri): CompressedImage {
+    fun compress(context: Context, uri: Uri, isRussian: Boolean = true): CompressedImage {
         // RT-P2-01: Fail closed on file://, own FileProvider, and malformed authorities for ALL callers
         if (!SecuritySanitizer.isSafeIncomingImageUri(
                 scheme = uri.scheme,
@@ -123,11 +123,19 @@ object ImageCompressor {
                 ownPackageName = context.packageName
             )
         ) {
-            throw IOException("Недопустимый источник изображения")
+            throw IOException(
+                if (isRussian) "Недопустимый источник изображения" else "Unsupported image source"
+            )
         }
         val displayName = resolveDisplayName(context, uri)
-        val bitmap = decodeSoftwareScaledBitmap(context, uri)
-            ?: throw IOException("Не удалось открыть выбранное изображение (неподдерживаемый формат или нет доступа)")
+        val bitmap = decodeSoftwareScaledBitmap(context, uri, isRussian)
+            ?: throw IOException(
+                if (isRussian) {
+                    "Не удалось открыть выбранное изображение (неподдерживаемый формат или нет доступа)"
+                } else {
+                    "Could not open the selected image (unsupported format or access denied)"
+                }
+            )
 
         val finalW: Int
         val finalH: Int
@@ -135,14 +143,18 @@ object ImageCompressor {
         try {
             finalW = bitmap.width
             finalH = bitmap.height
-            require(finalW > 0 && finalH > 0) { "Некорректный размер изображения" }
+            require(finalW > 0 && finalH > 0) {
+                if (isRussian) "Некорректный размер изображения" else "Invalid image dimensions"
+            }
             // Step down JPEG quality gracefully if a noisy 1600px image exceeds 5 MiB
             for (quality in intArrayOf(JPEG_QUALITY, 70, 55)) {
                 val out = ByteArrayOutputStream()
                 // JPEG re-encoding produces a clean image stream with zero EXIF metadata
                 val ok = bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
                 if (!ok) {
-                    throw IOException("Не удалось сжать изображение в JPEG")
+                    throw IOException(
+                        if (isRussian) "Не удалось сжать изображение в JPEG" else "Could not compress image to JPEG"
+                    )
                 }
                 val candidate = out.toByteArray()
                 jpegBytes = candidate
@@ -152,9 +164,12 @@ object ImageCompressor {
             bitmap.recycle()
         }
 
-        require(jpegBytes.isNotEmpty()) { "Пустое изображение после сжатия" }
+        require(jpegBytes.isNotEmpty()) {
+            if (isRussian) "Пустое изображение после сжатия" else "Compressed image is empty"
+        }
         require(jpegBytes.size <= MAX_UPLOAD_BYTES) {
-            "Изображение превышает лимит 5 МБ даже после сжатия"
+            if (isRussian) "Изображение превышает лимит 5 МБ даже после сжатия"
+            else "Image exceeds the 5 MB limit even after compression"
         }
 
         val normalizedName = displayName
@@ -173,9 +188,9 @@ object ImageCompressor {
         )
     }
 
-    private fun decodeSoftwareScaledBitmap(context: Context, uri: Uri): Bitmap? {
+    private fun decodeSoftwareScaledBitmap(context: Context, uri: Uri, isRussian: Boolean): Bitmap? {
         // Read once from an fstat-verified descriptor (blocks self-UID regular files & enforces 32 MiB cap, RT-P2-01)
-        val rawBytes = readBoundedSafeBytes(context, uri)
+        val rawBytes = readBoundedSafeBytes(context, uri, isRussian)
 
         // Primary path (Android 9–15 / API 28+): single-pass ImageDecoder over the verified ByteBuffer
         // Natively handles EXIF orientation, HEIC/HEIF, AVIF, WebP, PNG, and Photo Picker content:// URIs
@@ -192,7 +207,7 @@ object ImageCompressor {
                 }
             }.getOrNull()
             if (decoded != null) {
-                return ensureSoftwareBitmap(decoded)
+                return ensureSoftwareBitmap(decoded, isRussian)
             }
         }
 
@@ -201,7 +216,9 @@ object ImageCompressor {
         BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
         val rawW = boundsOpts.outWidth
         val rawH = boundsOpts.outHeight
-        require(rawW > 0 && rawH > 0) { "Некорректный формат изображения" }
+        require(rawW > 0 && rawH > 0) {
+            if (isRussian) "Некорректный формат изображения" else "Invalid image format"
+        }
 
         val rotationDegrees = readExifRotationFromBytes(rawBytes)
         val decodeOpts = BitmapFactory.Options().apply {
@@ -209,9 +226,11 @@ object ImageCompressor {
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-            ?: throw IOException("Не удалось декодировать изображение")
+            ?: throw IOException(
+                if (isRussian) "Не удалось декодировать изображение" else "Could not decode image"
+            )
 
-        val oriented = applyRotation(ensureSoftwareBitmap(decoded), rotationDegrees)
+        val oriented = applyRotation(ensureSoftwareBitmap(decoded, isRussian), rotationDegrees)
         val (targetW, targetH) = computeTargetSize(oriented.width, oriented.height, MAX_EDGE_PX)
         return if (targetW != oriented.width || targetH != oriented.height) {
             Bitmap.createScaledBitmap(oriented, targetW, targetH, true).also {
@@ -222,27 +241,36 @@ object ImageCompressor {
         }
     }
 
-    private fun ensureSoftwareBitmap(bmp: Bitmap): Bitmap {
+    private fun ensureSoftwareBitmap(bmp: Bitmap, isRussian: Boolean): Bitmap {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bmp.config == Bitmap.Config.HARDWARE) {
             val copy = bmp.copy(Bitmap.Config.ARGB_8888, false)
             bmp.recycle()
-            return copy ?: throw IOException("Не удалось преобразовать аппаратный Bitmap")
+            return copy ?: throw IOException(
+                if (isRussian) "Не удалось преобразовать аппаратный Bitmap" else "Could not convert hardware bitmap"
+            )
         }
         return bmp
     }
 
-    private fun readBoundedSafeBytes(context: Context, uri: Uri): ByteArray {
+    private fun readBoundedSafeBytes(context: Context, uri: Uri, isRussian: Boolean): ByteArray {
         val afd = context.contentResolver.openAssetFileDescriptor(uri, "r")
-            ?: throw IOException("Не удалось прочитать выбранное изображение")
+            ?: throw IOException(
+                if (isRussian) "Не удалось прочитать выбранное изображение" else "Could not read selected image"
+            )
         return afd.use { descriptor ->
             // Defense-in-depth (RT-P2-01): reject regular files owned by our own Linux UID
             val st = runCatching { Os.fstat(descriptor.fileDescriptor) }.getOrNull()
             if (st != null && OsConstants.S_ISREG(st.st_mode)) {
                 if (st.st_uid == Os.getuid()) {
-                    throw IOException("Недопустимый источник изображения")
+                    throw IOException(
+                        if (isRussian) "Недопустимый источник изображения" else "Unsupported image source"
+                    )
                 }
                 if (st.st_size > MAX_RAW_INPUT_BYTES.toLong()) {
-                    throw IOException("Исходный файл изображения слишком большой (> 32 МБ)")
+                    throw IOException(
+                        if (isRussian) "Исходный файл изображения слишком большой (> 32 МБ)"
+                        else "Source image file is too large (> 32 MB)"
+                    )
                 }
             }
             descriptor.createInputStream().use { input ->
@@ -254,7 +282,10 @@ object ImageCompressor {
                     if (n <= 0) break
                     total += n
                     if (total > MAX_RAW_INPUT_BYTES) {
-                        throw IOException("Исходный файл изображения слишком большой (> 32 МБ)")
+                        throw IOException(
+                            if (isRussian) "Исходный файл изображения слишком большой (> 32 МБ)"
+                            else "Source image file is too large (> 32 MB)"
+                        )
                     }
                     out.write(buf, 0, n)
                 }

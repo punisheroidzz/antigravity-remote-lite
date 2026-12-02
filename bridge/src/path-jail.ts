@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -171,12 +172,92 @@ export interface QuickChatDirOptions {
  * - Rejects `%USERPROFILE%`, `%USERPROFILE%\Documents` root itself, and any overlap/junction
  *   into `forbiddenDirs` (such as `config.dataDir` or the Bridge install/repo directory).
  */
+const regPersonalFolderCache = new Map<string, string | null>();
+
+/**
+ * Resolves the active Windows Documents directory, seamlessly handling Windows 11
+ * OneDrive Known Folder Move (`%OneDrive%\Documents`, `%USERPROFILE%\OneDrive\Documents`,
+ * localized `Документы`, and Windows Shell Folder registry `Personal`) as well as Cyrillic user profiles
+ * (FRT-12 / BRG-05).
+ */
+export function resolveWindowsDocumentsDir(userProfileOverride?: string): string {
+  const userProfile = userProfileOverride || process.env.USERPROFILE || os.homedir();
+  const standardDocs = path.join(userProfile, 'Documents');
+
+  const isExistingDir = (dir: string): boolean => {
+    try {
+      return Boolean(dir) && fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+
+  // 1. Standard %USERPROFILE%\Documents if it actually exists
+  if (isExistingDir(standardDocs)) {
+    return standardDocs;
+  }
+
+  // 2. Windows 11 OneDrive Known Folder Move locations
+  const oneDriveRoots = [
+    ...(userProfileOverride
+      ? []
+      : [process.env.OneDrive, process.env.OneDriveConsumer, process.env.OneDriveCommercial]),
+    path.join(userProfile, 'OneDrive'),
+  ].filter((p): p is string => Boolean(p && p.trim()));
+
+  for (const odRoot of oneDriveRoots) {
+    for (const sub of ['Documents', 'Документы']) {
+      const candidate = path.join(odRoot.trim(), sub);
+      if (isExistingDir(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  // 3. Windows registry fallback for custom redirected Personal shell folder (cached per profile)
+  if (process.platform === 'win32' && !userProfileOverride) {
+    const cacheKey = userProfile.toLowerCase();
+    let regPath = regPersonalFolderCache.get(cacheKey);
+    if (regPath === undefined) {
+      regPath = null;
+      try {
+        const out = execFileSync(
+          'reg',
+          [
+            'query',
+            'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders',
+            '/v',
+            'Personal',
+          ],
+          { encoding: 'utf8', timeout: 2_000, windowsHide: true }
+        );
+        const match = out.match(/Personal\s+REG_(?:EXPAND_)?SZ\s+(.+)/i);
+        if (match?.[1]) {
+          const expanded = expandLocalEnvVars(match[1].trim());
+          if (isExistingDir(expanded)) {
+            regPath = expanded;
+          }
+        }
+      } catch {
+        // Ignore registry query failure
+      }
+      regPersonalFolderCache.set(cacheKey, regPath);
+    }
+    if (regPath && isExistingDir(regPath)) {
+      return regPath;
+    }
+  }
+
+  return standardDocs;
+}
+
 export function resolveQuickChatDirectory(
   configuredDir?: string,
   options?: QuickChatDirOptions
 ): string {
   const userProfile = process.env.USERPROFILE || os.homedir();
-  const docsRoot = path.join(userProfile, 'Documents');
+  const standardDocs = path.join(userProfile, 'Documents');
+  const docsRoot = resolveWindowsDocumentsDir(userProfile);
   const raw =
     typeof configuredDir === 'string' && configuredDir.trim()
       ? configuredDir.trim()
@@ -207,9 +288,15 @@ export function resolveQuickChatDirectory(
     }
   };
 
-  const forbiddenExact = new Set<string>([normalizeCmp(userProfile), normalizeCmp(docsRoot)]);
+  const forbiddenExact = new Set<string>([
+    normalizeCmp(userProfile),
+    normalizeCmp(standardDocs),
+    normalizeCmp(docsRoot),
+  ]);
   const docsReal = tryRealNorm(docsRoot);
   if (docsReal) forbiddenExact.add(docsReal);
+  const stdDocsReal = tryRealNorm(standardDocs);
+  if (stdDocsReal) forbiddenExact.add(stdDocsReal);
   const profileReal = tryRealNorm(userProfile);
   if (profileReal) forbiddenExact.add(profileReal);
 
@@ -433,10 +520,25 @@ export class PathJail {
       if (cleaned) this.denylist.add(cleaned);
     }
 
+    const userProfile = process.env.USERPROFILE || os.homedir();
+    const standardDocsLower = path.resolve(path.join(userProfile, 'Documents')).toLowerCase();
+
     for (const r of configuredRoots) {
-      const expanded = expandLocalEnvVars(r.path);
+      let expanded = expandLocalEnvVars(r.path);
       try {
-        const checked = assertSafeWindowsPathSyntax(expanded);
+        let checked = assertSafeWindowsPathSyntax(expanded);
+        // FRT-12 / BRG-05: If an existing config specifies %USERPROFILE%\Documents and Windows 11
+        // OneDrive Known Folder Move relocated Documents, transparently resolve the active Documents dir.
+        if (
+          !fs.existsSync(checked) &&
+          path.resolve(checked).toLowerCase() === standardDocsLower
+        ) {
+          const relocated = resolveWindowsDocumentsDir(userProfile);
+          if (relocated && fs.existsSync(relocated)) {
+            expanded = relocated;
+            checked = assertSafeWindowsPathSyntax(relocated);
+          }
+        }
         if (!fs.existsSync(checked)) continue;
         const real = fs.realpathSync.native(checked);
         const st = fs.statSync(real);

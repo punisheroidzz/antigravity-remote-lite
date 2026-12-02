@@ -39,6 +39,19 @@ export interface SetupCardDataResponse {
   lanReady: boolean;
   tunnelReady: boolean;
   locatorUri: string | null;
+  discoveryStatus?: string;
+  relayStatus?: {
+    enabled: boolean;
+    configuredRelays: number;
+    acceptedRelays: number;
+    lastPublishedAt: number | null;
+  };
+  antigravityStatus?: {
+    desktopConnected: boolean;
+    desktopLsVersion: string | null;
+    agyAvailable: boolean;
+    mode: 'live_desktop' | 'cli_ready' | 'not_detected';
+  };
   devices: SetupCardDeviceDto[];
 }
 
@@ -222,6 +235,25 @@ export function formatSetupScreen(
         : 'Open (first device)'
       : 'Locked';
 
+  const agStatus = data.antigravityStatus;
+  const agLine = agStatus
+    ? agStatus.desktopConnected
+      ? `● Desktop connected${agStatus.desktopLsVersion ? ` (${agStatus.desktopLsVersion})` : ''}`
+      : agStatus.agyAvailable
+        ? '● CLI ready (open Antigravity Desktop for live sync)'
+        : '○ Not detected (open Antigravity Desktop or install agy CLI)'
+    : null;
+  const syncLine =
+    data.discoveryStatus === 'static_tunnel'
+      ? '● Static tunnel'
+      : data.discoveryStatus === 'gist_ready'
+        ? data.relayStatus?.enabled
+          ? `● Relays (${data.relayStatus.acceptedRelays}/${data.relayStatus.configuredRelays}) + Gist`
+          : '● GitHub Gist active'
+        : data.relayStatus?.enabled
+          ? `● Built-in relays (${data.relayStatus.acceptedRelays}/${data.relayStatus.configuredRelays})`
+          : null;
+
   const lines: string[] = [
     '',
     '========================================================================',
@@ -229,8 +261,10 @@ export function formatSetupScreen(
     '========================================================================',
     `  Server name     : ${data.serverName}`,
     '  Bridge service  : ● Running',
+    ...(agLine ? [`  Antigravity     : ${agLine}`] : []),
     `  Direct LAN TLS  : ${data.lanReady ? '● Ready' : '○ Starting…'}`,
     `  Remote relay    : ${data.tunnelReady ? '● Ready' : '○ Starting…'}`,
+    ...(syncLine ? [`  Cross-reboot    : ${syncLine}`] : []),
     `  Access password : ${data.hasPassword ? '● Configured' : '○ Not set (optional)'}`,
     `  Paired devices  : ${data.activeV2Count} / ${data.maxPairedDevices}`,
     `  Enrollment      : ${enrollmentStatus} (keyId=${data.keyId})`,
@@ -282,11 +316,34 @@ async function fetchSetupCard(
     headers: {
       'X-Bridge-Admin': secret,
     },
+    signal: AbortSignal.timeout(5_000),
   });
   if (!resp.ok) {
     throw new Error(`Bridge admin API returned HTTP ${resp.status}.`);
   }
   return (await resp.json()) as SetupCardDataResponse;
+}
+
+function readValidAdminJson(adminFile: string): { port: number; secret: string } {
+  let admin: { port?: unknown; secret?: unknown };
+  try {
+    admin = JSON.parse(fs.readFileSync(adminFile, 'utf8')) as { port?: unknown; secret?: unknown };
+  } catch {
+    throw new Error(
+      'Bridge runtime metadata (admin.json) is unreadable or incomplete. Launch Start-Remote-Lite.cmd to restart the Bridge.'
+    );
+  }
+  if (
+    typeof admin.port !== 'number' ||
+    !Number.isInteger(admin.port) ||
+    admin.port < 1 ||
+    admin.port > 65535 ||
+    typeof admin.secret !== 'string' ||
+    !admin.secret.trim()
+  ) {
+    throw new Error('Malformed admin.json: port must be an integer (1..65535) and secret must be non-empty.');
+  }
+  return { port: admin.port, secret: admin.secret };
 }
 
 async function postRevokeAllDevices(
@@ -378,25 +435,9 @@ export async function runSetupCli(
     );
   }
 
-  let admin: { port?: unknown; secret?: unknown };
-  try {
-    admin = JSON.parse(fs.readFileSync(adminFile, 'utf8')) as { port?: unknown; secret?: unknown };
-  } catch (err) {
-    throw new Error(`Failed to read admin.json: ${(err as Error).message}`);
-  }
-  if (
-    typeof admin.port !== 'number' ||
-    !Number.isInteger(admin.port) ||
-    admin.port < 1 ||
-    admin.port > 65535 ||
-    typeof admin.secret !== 'string' ||
-    !admin.secret.trim()
-  ) {
-    throw new Error('Malformed admin.json: port must be an integer (1..65535) and secret must be non-empty.');
-  }
-
-  const baseUrl = `http://127.0.0.1:${admin.port}`;
-  const adminSecret = admin.secret;
+  const initialAdmin = readValidAdminJson(adminFile);
+  let baseUrl = `http://127.0.0.1:${initialAdmin.port}`;
+  let adminSecret = initialAdmin.secret;
 
   let currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'open');
   let currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
@@ -415,9 +456,12 @@ export async function runSetupCli(
   }
 
   await new Promise<void>((resolve) => {
+    const UNPAIR_CONFIRM_WINDOW_MS = 3_000;
     let busy = false;
     let finished = false;
     let pollInFlight = false;
+    let consecutivePollFailures = 0;
+    let pendingUnpairConfirmUntil = 0;
     const wasRaw = Boolean(stdin.isRaw);
     const pollIntervalMs =
       deps?.pollIntervalMs !== undefined
@@ -442,6 +486,7 @@ export async function runSetupCli(
         void (async () => {
           try {
             const next = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
+            consecutivePollFailures = 0;
             if (busy || finished) return;
             const changed =
               next.lanReady !== currentData.lanReady ||
@@ -450,7 +495,9 @@ export async function runSetupCli(
               next.hasPassword !== currentData.hasPassword ||
               next.enrollmentOpen !== currentData.enrollmentOpen ||
               next.locatorUri !== currentData.locatorUri ||
-              next.setupUri !== currentData.setupUri;
+              next.setupUri !== currentData.setupUri ||
+              next.relayStatus?.acceptedRelays !== currentData.relayStatus?.acceptedRelays ||
+              next.antigravityStatus?.mode !== currentData.antigravityStatus?.mode;
             if (changed) {
               const becameReady = !currentData.tunnelReady && next.tunnelReady;
               const pairedDelta = next.activeV2Count > currentData.activeV2Count;
@@ -466,7 +513,19 @@ export async function runSetupCli(
               }
             }
           } catch {
-            // Transient poll errors ignored silently while wizard stays open
+            // BRG-16: If Bridge restarted (e.g. after [U] update or watchdog restart), reload admin.json
+            consecutivePollFailures += 1;
+            if (consecutivePollFailures >= 2 && fs.existsSync(adminFile)) {
+              try {
+                const reloaded = readValidAdminJson(adminFile);
+                const nextUrl = `http://127.0.0.1:${reloaded.port}`;
+                if (nextUrl !== baseUrl || reloaded.secret !== adminSecret) {
+                  baseUrl = nextUrl;
+                  adminSecret = reloaded.secret;
+                  consecutivePollFailures = 0;
+                }
+              } catch {}
+            }
           } finally {
             pollInFlight = false;
           }
@@ -495,6 +554,10 @@ export async function runSetupCli(
 
     const handleKey = async (rawKey: string) => {
       const key = rawKey.toLowerCase();
+      const now = Date.now();
+      if (pendingUnpairConfirmUntil > 0 && key !== 'd') {
+        pendingUnpairConfirmUntil = 0;
+      }
       if (rawKey === '\u0003' || key === 'q') {
         finish('Wizard closed. Antigravity Remote Lite Bridge keeps running in the background.');
         return;
@@ -516,7 +579,7 @@ export async function runSetupCli(
 
       if (key === 'l') {
         if (!currentData.locatorUri) {
-          render('✗ Locator code is unavailable until remote relay & GitHub Gist sync are active. Press [R] to retry.');
+          render('✗ Locator code is unavailable until remote relay or built-in discovery sync is active. Press [R] to retry.');
           return;
         }
         try {
@@ -540,6 +603,13 @@ export async function runSetupCli(
       }
 
       if (key === 'd') {
+        // W4 / BRG-11: Require 2-press confirmation within 3 seconds so accidental keypresses never wipe paired phones
+        if (now > pendingUnpairConfirmUntil) {
+          pendingUnpairConfirmUntil = now + UNPAIR_CONFIRM_WINDOW_MS;
+          render('⚠ Press [D] again within 3s to unpair ALL paired devices (any other key cancels).');
+          return;
+        }
+        pendingUnpairConfirmUntil = 0;
         try {
           const res = await postRevokeAllDevices(fetchImpl, baseUrl, adminSecret);
           if (!res.ok) {

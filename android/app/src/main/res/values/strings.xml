@@ -88,7 +88,7 @@
 
     <!-- APK Installer -->
     <string name="apk_error_missing">Update file not found</string>
-    <string name="apk_error_unknown_sources">Allow app installs from this source, then tap Check for APK update again</string>
+    <string name="apk_error_unknown_sources">Allow app installs from this source — installation will resume when you return</string>
     <string name="apk_error_prepare">Could not prepare APK installation</string>
     <string name="apk_error_launch">Could not launch Android package installer</string>
 
@@ -280,4 +280,15 @@
     <string name="chat_lightbox_counter">%1$d of %2$d</string>
     <string name="chat_cd_prev_photo">Previous photo</string>
     <string name="chat_cd_next_photo">Next photo</string>
+
+    <!-- v1.0.8 Onboarding, Queue, Share, Updater & Preview Reliability -->
+    <string name="pairing_scanner_loading_pct">Downloading Google Play QR scanner… %1$d%%</string>
+    <string name="pairing_scanner_gms_missing">Google Play Services is unavailable on this device. Use “Paste key from clipboard”.</string>
+    <string name="pairing_clipboard_corrupted_key">The key in clipboard appears incomplete or corrupted. Copy it again from your PC.</string>
+    <string name="vm_err_held_queue_full">Queue is full (up to %1$d messages). Wait for the current reply or send one now.</string>
+    <string name="share_err_not_paired">Pair with your PC first before sharing photos</string>
+    <string name="vm_update_downloading_pct">Downloading v%1$s… %2$d%%</string>
+    <string name="artifact_webview_unavailable_title">System WebView is unavailable</string>
+    <string name="artifact_webview_unavailable_body">Android System WebView is updating or disabled on this device. Try reopening the preview in a moment.</string>
+    <string name="chat_photo_tap_retry">Photo on PC · tap to retry</string>
 </resources>

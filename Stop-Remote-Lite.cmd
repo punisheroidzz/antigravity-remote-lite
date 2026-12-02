@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite — Stop Bridge
+title Antigravity Remote Lite v1.0.8 — Stop Bridge
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"

@@ -46,6 +46,7 @@ import app.antigravity.remote.data.WsE2eeServerHelloFrame
 import app.antigravity.remote.data.WsServerEnvelope
 import app.antigravity.remote.i18n.LanguagePreference
 import app.antigravity.remote.security.E2eeCrypto
+import app.antigravity.remote.security.RelayDiscoveryClient
 import app.antigravity.remote.security.SecuritySanitizer
 import app.antigravity.remote.security.TunnelDiscovery
 import kotlinx.coroutines.CancellationException
@@ -55,6 +56,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -300,8 +302,18 @@ class BridgeClient(
     private var connectRaceJob: Job? = null
     private var reconnectJob: Job? = null
     private var heartbeatJob: Job? = null
+    private var livenessCheckJob: Job? = null
     private var e2eeHandshakeJob: Job? = null
     private var backoffMs: Long = 1_000L
+
+    private fun monotonicNowMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime())
+
+    private fun canRunRemoteDiscovery(cfg: BridgeConnectionConfig): Boolean {
+        if (!cfg.isPaired) return false
+        val hasRealGist = TunnelDiscovery.extractGistId(cfg.discoveryUrl) != null
+        val hasRelayCreds = cfg.isV2 && cfg.deviceDiscKey.isNotBlank() && cfg.serverIdPub.isNotBlank()
+        return hasRelayCreds || (hasRealGist && (cfg.deviceDiscKey.isNotBlank() || cfg.bearerToken.isNotBlank()))
+    }
 
     private val remoteClient: OkHttpClient = SecuritySanitizer.createRemoteOkHttpClient()
     private val lanClientLock = Any()
@@ -402,10 +414,45 @@ class BridgeClient(
         resetDiscoveryBackoffFloor()
         reconnectJob?.cancel()
         connectRaceJob?.cancel()
+        livenessCheckJob?.cancel()
+        livenessCheckJob = null
         clearWsE2eeState()
         webSocket?.cancel()
         webSocket = null
         startHappyEyeballsConnect(runUdpProbe = true)
+    }
+
+    /**
+     * Active foreground / network-drop liveness probe (`NET-01`):
+     * Detects half-open WebSockets after Doze / subway / elevator wake in `<= 2.5s` instead of
+     * hanging on a stale green "Connected" pill for 25s.
+     */
+    fun verifyAliveOrReconnect(ackTimeoutMs: Long = 2_500L) {
+        if (!shouldStayConnected) return
+        if (_connectionState.value.phase != ConnectionPhase.ONLINE) return
+        val now = monotonicNowMs()
+        if (now - lastHbAckAt.get() < 4_000L) return
+
+        livenessCheckJob?.cancel()
+        livenessCheckJob = scope.launch {
+            val sentAt = monotonicNowMs()
+            lastHbSentAt.set(sentAt)
+            val sentOk = sendJson(WireJson.encodeToString(HeartbeatFrame.serializer(), HeartbeatFrame()))
+            if (!sentOk) {
+                SecuritySanitizer.clearDohCache()
+                reconnectNow()
+                return@launch
+            }
+            delay(ackTimeoutMs)
+            if (isActive &&
+                shouldStayConnected &&
+                _connectionState.value.phase == ConnectionPhase.ONLINE &&
+                lastHbAckAt.get() < sentAt
+            ) {
+                SecuritySanitizer.clearDohCache()
+                reconnectNow()
+            }
+        }
     }
 
     fun onNetworkChangedReconnect() {
@@ -425,6 +472,8 @@ class BridgeClient(
         connectRaceJob?.cancel()
         reconnectJob?.cancel()
         heartbeatJob?.cancel()
+        livenessCheckJob?.cancel()
+        livenessCheckJob = null
         clearWsE2eeState()
         webSocket?.close(1000, "User disconnect")
         webSocket = null
@@ -551,15 +600,12 @@ class BridgeClient(
                 return res
             } catch (err: IOException) {
                 lastIoErr = err
-                val msg = err.message.orEmpty()
-                val terminal = msg.contains("отозван", ignoreCase = true) ||
-                    msg.contains("синхронизацию времени", ignoreCase = true)
-                if (terminal || epIdx == endpoints.lastIndex) {
+                if (err is TerminalEndpointException || epIdx == endpoints.lastIndex) {
                     throw err
                 }
             }
         }
-        throw lastIoErr ?: IOException("Не удалось выполнить запрос к ноутбуку")
+        throw lastIoErr ?: IOException(tr("Не удалось выполнить запрос к ПК", "Request to PC failed"))
     }
 
     private fun executeAuthenticatedRestSingleEndpoint(
@@ -597,7 +643,12 @@ class BridgeClient(
                         authErr == "nonce_replay"
                     val withinClamp = applyClampedDateSkewFrom401(resp)
                     if (!withinClamp) {
-                        throw IOException("Проверьте синхронизацию времени на телефоне и ноутбуке")
+                        throw TerminalEndpointException(
+                            tr(
+                                "Проверьте синхронизацию времени на телефоне и ПК",
+                                "Check clock synchronization on your phone and PC"
+                            )
+                        )
                     }
                     if (transientSkew) {
                         return@use null
@@ -607,15 +658,25 @@ class BridgeClient(
                     shouldStayConnected = false
                     _connectionState.value = _connectionState.value.copy(
                         phase = ConnectionPhase.DISCONNECTED,
-                        lastError = "Доступ устройства отозван на ноутбуке. Выполните привязку заново."
+                        lastError = tr(
+                            "Доступ устройства отозван на ПК. Выполните привязку заново.",
+                            "Device access was revoked on your PC. Please pair again."
+                        )
                     )
-                    throw IOException("Доступ устройства отозван на ноутбуке")
+                    throw TerminalEndpointException(
+                        tr("Доступ устройства отозван на ПК", "Device access was revoked on your PC")
+                    )
                 }
                 resp.code to bodyStr
             }
             if (result != null) return result
         }
-        throw IOException("Не удалось выполнить запрос после повторной подписи")
+        throw IOException(
+            tr(
+                "Не удалось выполнить запрос после повторной подписи",
+                "Request failed after re-signing"
+            )
+        )
     }
 
     // =========================================================================
@@ -626,6 +687,8 @@ class BridgeClient(
         val initialCfg = activeConfig ?: return
         val gen = connectAttemptGen.incrementAndGet()
         connectRaceJob?.cancel()
+        livenessCheckJob?.cancel()
+        livenessCheckJob = null
         clearWsE2eeState()
         webSocket?.cancel()
         webSocket = null
@@ -644,18 +707,21 @@ class BridgeClient(
             var udpHitRttMs: Long? = null
             val currentWifi = wifiNetwork
             val currentWifiBroadcasts = wifiBroadcastTargets
+            val hasWifiTransport = currentWifi != null
 
-            val shouldRunFreshDiscovery = bypassDiscoveryEtagOnce.get() &&
-                cfg.isPaired &&
-                !cfg.discoveryUrl.isNullOrBlank() &&
-                (cfg.deviceDiscKey.isNotBlank() || cfg.bearerToken.isNotBlank())
+            val shouldRunFreshDiscovery = bypassDiscoveryEtagOnce.get() && canRunRemoteDiscovery(cfg)
 
-            // Step 1: Run 350ms physical Wi-Fi UDP LAN probe and (on manual/foreground reconnect)
-            // ETag-bypassed Gist discovery CONCURRENTLY before dialing any stale remoteUrl:
+            // Step 1: Run 350ms physical Wi-Fi UDP LAN probe (skipped on pure cellular per NET-03) and
+            // (on manual/foreground reconnect) ETag-bypassed Gist + Eternal Relay discovery CONCURRENTLY:
             // - At home on Wi-Fi (even with VPN ON): UDP answers in ~5ms -> dial LAN at 0ms immediately!
-            // - Away from home: UDP misses in 350ms -> await fresh Gist URL (<= 3.5s) -> dial fresh remoteUrl on tap #1!
+            // - Away from home: UDP misses in 350ms (or 0ms on LTE) -> await fresh Gist/Relay URL (<= 3.5s) -> dial fresh remoteUrl!
             val udpDeferred = async {
-                if (runUdpProbe && cfg.isV2 && cfg.deviceDiscKey.isNotBlank() && cfg.serverIdPub.isNotBlank()) {
+                if (runUdpProbe &&
+                    hasWifiTransport &&
+                    cfg.isV2 &&
+                    cfg.deviceDiscKey.isNotBlank() &&
+                    cfg.serverIdPub.isNotBlank()
+                ) {
                     LanRendezvous.probe(
                         cfg = cfg,
                         adjustedNowMs = currentAdjustedTimeMs(),
@@ -723,14 +789,18 @@ class BridgeClient(
                 isV2 = cfg.isV2,
                 preferRemote = cfg.preferRemote,
                 isSystemVpnActive = isSystemVpnActive.get(),
-                udpHitRttMs = udpHitRttMs
+                udpHitRttMs = udpHitRttMs,
+                hasWifiTransport = hasWifiTransport
             )
 
             if (candidates.isEmpty()) {
                 shouldStayConnected = false
                 _connectionState.value = ConnectionUiState(
                     phase = ConnectionPhase.DISCONNECTED,
-                    lastError = "Небезопасный или пустой адрес сервера: требуется HTTPS"
+                    lastError = tr(
+                        "Небезопасный или пустой адрес сервера: требуется HTTPS",
+                        "Unsafe or empty server address: HTTPS is required"
+                    )
                 )
                 return@launch
             }
@@ -782,7 +852,10 @@ class BridgeClient(
                             cancelLosingSockets(null)
                             _connectionState.value = _connectionState.value.copy(
                                 phase = ConnectionPhase.DISCONNECTED,
-                                lastError = "Ошибка ключа устройства: ${err.message?.take(64) ?: "перепривяжите телефон"}"
+                                lastError = tr(
+                                    "Ошибка ключа устройства: ${err.message?.take(64) ?: "перепривяжите телефон"}",
+                                    "Device key error: ${err.message?.take(64) ?: "please pair your phone again"}"
+                                )
                             )
                             shouldStayConnected = false
                         }
@@ -981,7 +1054,10 @@ class BridgeClient(
                                 ws.close(WS_CLOSE_REVOKED, "Revoked")
                                 _connectionState.value = _connectionState.value.copy(
                                     phase = ConnectionPhase.DISCONNECTED,
-                                    lastError = "Доступ устройства отозван на ноутбуке (4001). Выполните привязку заново."
+                                    lastError = tr(
+                                        "Доступ устройства отозван на ПК (4001). Выполните привязку заново.",
+                                        "Device access was revoked on your PC (4001). Please pair again."
+                                    )
                                 )
                             }
                         }
@@ -1016,7 +1092,10 @@ class BridgeClient(
                                     shouldStayConnected = false
                                     _connectionState.value = _connectionState.value.copy(
                                         phase = ConnectionPhase.DISCONNECTED,
-                                        lastError = "Доступ устройства отозван на ноутбуке (403). Выполните привязку заново."
+                                        lastError = tr(
+                                            "Доступ устройства отозван на ПК (403). Выполните привязку заново.",
+                                            "Device access was revoked on your PC (403). Please pair again."
+                                        )
                                     )
                                 }
                                 return
@@ -1239,7 +1318,7 @@ class BridgeClient(
             WireJson.decodeFromString(WsServerEnvelope.serializer(), plainText)
         }.onSuccess { env ->
             if (env.type == "hb.ack") {
-                val now = System.currentTimeMillis()
+                val now = monotonicNowMs()
                 lastHbAckAt.set(now)
                 val sent = lastHbSentAt.get()
                 if (sent > 0L) {
@@ -1264,12 +1343,17 @@ class BridgeClient(
 
     private fun startHeartbeatLoop() {
         heartbeatJob?.cancel()
-        lastHbAckAt.set(System.currentTimeMillis())
+        lastHbAckAt.set(monotonicNowMs())
         heartbeatJob = scope.launch {
             while (isActive && shouldStayConnected) {
-                val sentAt = System.currentTimeMillis()
+                val sentAt = monotonicNowMs()
                 lastHbSentAt.set(sentAt)
-                sendJson(WireJson.encodeToString(HeartbeatFrame.serializer(), HeartbeatFrame()))
+                val sentOk = sendJson(WireJson.encodeToString(HeartbeatFrame.serializer(), HeartbeatFrame()))
+                if (!sentOk) {
+                    SecuritySanitizer.clearDohCache()
+                    reconnectNow()
+                    return@launch
+                }
                 delay(10_000L)
                 if (isActive && shouldStayConnected && lastHbAckAt.get() < sentAt) {
                     SecuritySanitizer.clearDohCache()
@@ -1295,15 +1379,13 @@ class BridgeClient(
             val curCfg = activeConfig
             val now = System.currentTimeMillis()
             val justProbedDiscovery = (now - lastDiscoveryProbeAt.get()) < DISCOVERY_MIN_BACKOFF_MS
-            // v0.4.0+: On FIRST unexpected disconnect (unless fresh reconnect discovery just ran),
-            // immediately refresh Gist + UDP (0ms delay), then enforce 5s..300s exponential discovery backoff.
+            // v1.0.8+: On FIRST unexpected disconnect (unless fresh reconnect discovery just ran),
+            // immediately refresh Gist + Eternal Relay + UDP (0ms delay), then enforce 5s..300s backoff.
             val canProbeDiscovery = curCfg != null &&
-                curCfg.isPaired &&
-                !curCfg.discoveryUrl.isNullOrBlank() &&
-                (curCfg.deviceDiscKey.isNotBlank() || curCfg.bearerToken.isNotBlank()) &&
+                canRunRemoteDiscovery(curCfg) &&
                 ((isFirstDrop && !justProbedDiscovery) || now >= nextDiscoveryAllowedAt.get())
 
-            if (canProbeDiscovery) {
+            if (canProbeDiscovery && curCfg != null) {
                 lastDiscoveryProbeAt.set(now)
                 val updated = runDiscoveryProbe(curCfg, now)
                 if (updated != null) {
@@ -1339,106 +1421,176 @@ class BridgeClient(
         }
     }
 
-    private fun runDiscoveryProbe(
+    private suspend fun runDiscoveryProbe(
         curCfg: BridgeConnectionConfig,
         nowMs: Long,
         fastReconnectMode: Boolean = false
-    ): BridgeConnectionConfig? {
-        val discUrl = curCfg.discoveryUrl ?: return null
-        val discClient = if (fastReconnectMode) {
-            clientForUrl(discUrl, null)
-                .newBuilder()
-                .pingInterval(0, TimeUnit.SECONDS)
-                .connectTimeout(1_600L, TimeUnit.MILLISECONDS)
-                .readTimeout(1_600L, TimeUnit.MILLISECONDS)
-                .callTimeout(1_700L, TimeUnit.MILLISECONDS)
-                .build()
-        } else {
-            clientForUrl(discUrl, null)
-                .newBuilder()
-                .pingInterval(0, TimeUnit.SECONDS)
-                .connectTimeout(4L, TimeUnit.SECONDS)
-                .readTimeout(5L, TimeUnit.SECONDS)
-                .callTimeout(6L, TimeUnit.SECONDS)
-                .build()
-        }
+    ): BridgeConnectionConfig? = coroutineScope {
+        val realGistId = TunnelDiscovery.extractGistId(curCfg.discoveryUrl)
+        val cleanDiscUrl = curCfg.discoveryUrl?.takeIf { realGistId != null }
+        val bypassEtag = bypassDiscoveryEtagOnce.getAndSet(false)
 
         if (curCfg.isV2 && curCfg.deviceDiscKey.isNotBlank()) {
-            val gistId = TunnelDiscovery.extractGistId(discUrl) ?: return null
-            val discKeyRaw = runCatching { E2eeCrypto.b64UrlDecode(curCfg.deviceDiscKey) }.getOrNull() ?: return null
-            if (discKeyRaw.size != 32) {
-                discKeyRaw.fill(0)
-                return null
+            val gistDeferred = if (realGistId != null && cleanDiscUrl != null) {
+                async {
+                    val discClient = if (fastReconnectMode) {
+                        clientForUrl(cleanDiscUrl, null)
+                            .newBuilder()
+                            .pingInterval(0, TimeUnit.SECONDS)
+                            .connectTimeout(1_600L, TimeUnit.MILLISECONDS)
+                            .readTimeout(1_600L, TimeUnit.MILLISECONDS)
+                            .callTimeout(1_700L, TimeUnit.MILLISECONDS)
+                            .build()
+                    } else {
+                        clientForUrl(cleanDiscUrl, null)
+                            .newBuilder()
+                            .pingInterval(0, TimeUnit.SECONDS)
+                            .connectTimeout(4L, TimeUnit.SECONDS)
+                            .readTimeout(5L, TimeUnit.SECONDS)
+                            .callTimeout(6L, TimeUnit.SECONDS)
+                            .build()
+                    }
+                    val discKeyRaw = runCatching { E2eeCrypto.b64UrlDecode(curCfg.deviceDiscKey) }.getOrNull()
+                        ?: return@async null
+                    if (discKeyRaw.size != 32) {
+                        discKeyRaw.fill(0)
+                        return@async null
+                    }
+                    val slotId = E2eeCrypto.deriveDevSlotId(realGistId, curCfg.deviceId)
+                    val devAesKey = E2eeCrypto.deriveDevDiscKey(discKeyRaw, realGistId, curCfg.deviceId)
+                    val effectiveEtag = if (bypassEtag) null else curCfg.discoveryEtag
+                    val fallbackBundle = dynamicDiscoveryBundle ?: bundledDiscoveryFallback
+                    val effectiveRawFallback = curCfg.discoveryRawFallbackUrl?.takeIf { it.isNotBlank() }
+                        ?: fallbackBundle
+                            ?.takeIf { it.gistId.equals(realGistId, ignoreCase = true) }
+                            ?.coldStartRawFallbackUrl
+                    try {
+                        TunnelDiscovery.fetchV2TunnelPointer(
+                            client = discClient,
+                            discoveryUrl = cleanDiscUrl,
+                            gistId = realGistId,
+                            slotId = slotId,
+                            aesKey = devAesKey,
+                            minSeq = curCfg.lastSeenDiscoverySeq,
+                            pinnedCustomHost = curCfg.pinnedCustomHost,
+                            cachedEtag = effectiveEtag,
+                            rawFallbackUrl = effectiveRawFallback,
+                            apiBlockedUntilEpochSec = githubApiBlockedUntilEpochSec.get()
+                        )
+                    } finally {
+                        discKeyRaw.fill(0)
+                        devAesKey.fill(0)
+                    }
+                }
+            } else {
+                null
             }
-            val slotId = E2eeCrypto.deriveDevSlotId(gistId, curCfg.deviceId)
-            val devAesKey = E2eeCrypto.deriveDevDiscKey(discKeyRaw, gistId, curCfg.deviceId)
-            val effectiveEtag = if (bypassDiscoveryEtagOnce.getAndSet(false)) null else curCfg.discoveryEtag
-            val fallbackBundle = dynamicDiscoveryBundle ?: bundledDiscoveryFallback
-            val effectiveRawFallback = curCfg.discoveryRawFallbackUrl?.takeIf { it.isNotBlank() }
-                ?: fallbackBundle
-                    ?.takeIf { it.gistId.equals(gistId, ignoreCase = true) }
-                    ?.coldStartRawFallbackUrl
-            try {
-                val res = TunnelDiscovery.fetchV2TunnelPointer(
-                    client = discClient,
-                    discoveryUrl = discUrl,
-                    gistId = gistId,
-                    slotId = slotId,
-                    aesKey = devAesKey,
-                    minSeq = curCfg.lastSeenDiscoverySeq,
-                    pinnedCustomHost = curCfg.pinnedCustomHost,
-                    cachedEtag = effectiveEtag,
-                    rawFallbackUrl = effectiveRawFallback,
-                    apiBlockedUntilEpochSec = githubApiBlockedUntilEpochSec.get()
-                )
-                if (
-                    res.httpStatus == 403 ||
-                    res.httpStatus == 429 ||
-                    (res.rateLimitRemaining != null && res.rateLimitRemaining <= 5)
-                ) {
-                    val resetEpoch = res.rateLimitResetEpochSec ?: ((nowMs / 1000L) + 300L)
-                    githubApiBlockedUntilEpochSec.set(resetEpoch)
-                }
 
-                val nextEtag = res.etag ?: curCfg.discoveryEtag
-                val nextRawFallback = res.rawFallbackUrl ?: curCfg.discoveryRawFallbackUrl
-                val pointer = res.pointer
-                return if (pointer != null) {
-                    curCfg.copy(
-                        remoteUrl = pointer.remoteUrl,
-                        lanUrl = pointer.lanUrl ?: curCfg.lanUrl,
-                        lanSpkiSha256 = pointer.lanSpkiSha256 ?: curCfg.lanSpkiSha256,
-                        serverName = pointer.serverName.ifBlank { curCfg.serverName },
-                        preferRemote = true,
-                        discoveryEtag = nextEtag,
-                        discoveryRawFallbackUrl = nextRawFallback,
-                        lastSeenDiscoverySeq = maxOf(curCfg.lastSeenDiscoverySeq, pointer.seq)
-                    )
-                } else if (nextEtag != curCfg.discoveryEtag || nextRawFallback != curCfg.discoveryRawFallbackUrl) {
-                    curCfg.copy(
-                        discoveryEtag = nextEtag,
-                        discoveryRawFallbackUrl = nextRawFallback
-                    )
-                } else {
-                    null
+            val relayDeferred = if (curCfg.serverIdPub.isNotBlank()) {
+                async {
+                    val slot = RelayDiscoveryClient.deriveDevSlot(
+                        deviceDiscKeyB64Url = curCfg.deviceDiscKey,
+                        serverIdPubSpkiB64 = curCfg.serverIdPub,
+                        deviceId = curCfg.deviceId
+                    ) ?: return@async null
+                    try {
+                        RelayDiscoveryClient.fetchPointer(
+                            client = remoteClient,
+                            slot = slot,
+                            lastSeenSeq = curCfg.lastSeenDiscoverySeq,
+                            currentRemoteUrl = curCfg.remoteUrl,
+                            pinnedCustomHost = curCfg.pinnedCustomHost,
+                            stripLanHints = false,
+                            timeoutMs = if (fastReconnectMode) {
+                                FRESH_DISCOVERY_RECONNECT_TIMEOUT_MS
+                            } else {
+                                RelayDiscoveryClient.DEFAULT_TIMEOUT_MS
+                            }
+                        )
+                    } finally {
+                        slot.zeroize()
+                    }
                 }
-            } finally {
-                discKeyRaw.fill(0)
-                devAesKey.fill(0)
+            } else {
+                null
+            }
+
+            val gistRes = gistDeferred?.await()
+            val relayPtr = relayDeferred?.await()
+
+            if (gistRes != null && (
+                gistRes.httpStatus == 403 ||
+                gistRes.httpStatus == 429 ||
+                (gistRes.rateLimitRemaining != null && gistRes.rateLimitRemaining <= 5)
+            )) {
+                val resetEpoch = gistRes.rateLimitResetEpochSec ?: ((nowMs / 1000L) + 300L)
+                githubApiBlockedUntilEpochSec.set(resetEpoch)
+            }
+
+            val nextEtag = gistRes?.etag ?: curCfg.discoveryEtag
+            val nextRawFallback = gistRes?.rawFallbackUrl ?: curCfg.discoveryRawFallbackUrl
+            val gistPtr = gistRes?.pointer
+            val winningPtr = pickFresherPointer(gistPtr, relayPtr)
+
+            return@coroutineScope if (winningPtr != null) {
+                val nextRemote = winningPtr.remoteUrl.takeIf { it.isNotBlank() } ?: curCfg.remoteUrl
+                curCfg.copy(
+                    remoteUrl = nextRemote,
+                    lanUrl = winningPtr.lanUrl ?: curCfg.lanUrl,
+                    lanSpkiSha256 = winningPtr.lanSpkiSha256 ?: curCfg.lanSpkiSha256,
+                    serverName = winningPtr.serverName.ifBlank { curCfg.serverName },
+                    preferRemote = !nextRemote.isNullOrBlank() || curCfg.preferRemote,
+                    discoveryUrl = cleanDiscUrl,
+                    discoveryEtag = nextEtag,
+                    discoveryRawFallbackUrl = nextRawFallback,
+                    lastSeenDiscoverySeq = maxOf(curCfg.lastSeenDiscoverySeq, winningPtr.seq)
+                )
+            } else if (
+                cleanDiscUrl != curCfg.discoveryUrl ||
+                nextEtag != curCfg.discoveryEtag ||
+                nextRawFallback != curCfg.discoveryRawFallbackUrl
+            ) {
+                curCfg.copy(
+                    discoveryUrl = cleanDiscUrl,
+                    discoveryEtag = nextEtag,
+                    discoveryRawFallbackUrl = nextRawFallback
+                )
+            } else {
+                null
             }
         }
 
-        // Legacy v1 fallback
+        // Legacy v1 fallback (real non-zero Gist only)
+        if (cleanDiscUrl == null) return@coroutineScope null
+        val discClient = clientForUrl(cleanDiscUrl, null)
+            .newBuilder()
+            .pingInterval(0, TimeUnit.SECONDS)
+            .connectTimeout(4L, TimeUnit.SECONDS)
+            .readTimeout(5L, TimeUnit.SECONDS)
+            .callTimeout(6L, TimeUnit.SECONDS)
+            .build()
         val pointer = TunnelDiscovery.fetchLatestTunnelUrl(
             client = discClient,
-            discoveryUrl = discUrl,
+            discoveryUrl = cleanDiscUrl,
             deviceId = curCfg.deviceId,
             bearerToken = curCfg.bearerToken
-        ) ?: return null
-        return curCfg.copy(
+        ) ?: return@coroutineScope null
+        curCfg.copy(
             remoteUrl = pointer.remoteUrl,
             preferRemote = true
         )
+    }
+
+    private fun pickFresherPointer(
+        a: app.antigravity.remote.security.DecryptedTunnelPointerDto?,
+        b: app.antigravity.remote.security.DecryptedTunnelPointerDto?
+    ): app.antigravity.remote.security.DecryptedTunnelPointerDto? = when {
+        a == null -> b
+        b == null -> a
+        b.seq > a.seq -> b
+        a.seq > b.seq -> a
+        b.ts > a.ts -> b
+        else -> a
     }
 
     // =========================================================================
@@ -1529,8 +1681,12 @@ class BridgeClient(
 
         var generatedKeyAlias: String? = null
         try {
+            val hasWifi = wifiNetwork != null
             val candidates = LinkedHashMap<String, Pair<String?, Boolean>>() // url -> (spkiPin, isRemote)
-            setup.lanHint?.let { candidates[it] = (setup.lanSpkiSha256 to false) }
+            val lanHint = setup.lanHint
+            if (lanHint != null && (hasWifi || isLoopbackBaseUrl(lanHint) || setup.remoteHint == null)) {
+                candidates[lanHint] = (setup.lanSpkiSha256 to false)
+            }
             setup.remoteHint?.let { candidates[it] = (null to true) }
 
             var discoveredRawFallback: String? = null
@@ -1539,30 +1695,63 @@ class BridgeClient(
             var discoveredLanUrl: String? = setup.lanHint
             var discoveredLanPin: String? = setup.lanSpkiSha256
 
-            // Resolve fresh tunnel URL via encrypted Gist bootstrap slot if hints absent or later unreachable
-            fun fetchBootstrapCandidates() {
+            // Resolve fresh tunnel URL via encrypted Gist bootstrap slot (only if real non-zero Gist)
+            // AND Eternal Relay Discovery `boot` slot concurrently if hints are absent or unreachable.
+            suspend fun fetchBootstrapCandidates() = coroutineScope {
                 onProgress(tr("Ищем ПК…", "Finding your PC…"))
-                val discClient = restClientForUrl(setup.discoveryUrl, null, readTimeoutSec = 10L)
-                val res = TunnelDiscovery.fetchV2TunnelPointer(
-                    client = discClient,
-                    discoveryUrl = setup.discoveryUrl,
-                    gistId = setup.gistId,
-                    slotId = bootSlotId,
-                    aesKey = kDisc,
-                    minSeq = 0L,
-                    pinnedCustomHost = setup.pinnedCustomHost
-                )
-                discoveredRawFallback = res.rawFallbackUrl ?: discoveredRawFallback
-                discoveredEtag = res.etag ?: discoveredEtag
-                val ptr = res.pointer
+                val gistDeferred = if (setup.hasRealGist) {
+                    async {
+                        val discClient = restClientForUrl(setup.discoveryUrl, null, readTimeoutSec = 10L)
+                        TunnelDiscovery.fetchV2TunnelPointer(
+                            client = discClient,
+                            discoveryUrl = setup.discoveryUrl,
+                            gistId = setup.gistId,
+                            slotId = bootSlotId,
+                            aesKey = kDisc,
+                            minSeq = 0L,
+                            pinnedCustomHost = setup.pinnedCustomHost
+                        )
+                    }
+                } else {
+                    null
+                }
+                val relayDeferred = async {
+                    val slot = RelayDiscoveryClient.deriveBootSlot(mkCopy, keyId) ?: return@async null
+                    try {
+                        RelayDiscoveryClient.fetchPointer(
+                            client = remoteClient,
+                            slot = slot,
+                            lastSeenSeq = 0L,
+                            currentRemoteUrl = null,
+                            pinnedCustomHost = setup.pinnedCustomHost,
+                            stripLanHints = false
+                        )
+                    } finally {
+                        slot.zeroize()
+                    }
+                }
+
+                val gistRes = gistDeferred?.await()
+                val relayPtr = relayDeferred.await()
+                if (gistRes != null) {
+                    discoveredRawFallback = gistRes.rawFallbackUrl ?: discoveredRawFallback
+                    discoveredEtag = gistRes.etag ?: discoveredEtag
+                }
+                val ptr = pickFresherPointer(gistRes?.pointer, relayPtr)
                 if (ptr != null) {
                     discoveredSeq = maxOf(discoveredSeq, ptr.seq)
-                    if (!ptr.lanUrl.isNullOrBlank()) {
-                        discoveredLanUrl = ptr.lanUrl
+                    val ptrLan = ptr.lanUrl?.takeIf { it.isNotBlank() }
+                    val ptrRemote = ptr.remoteUrl.takeIf { it.isNotBlank() }
+                    if (ptrLan != null) {
+                        discoveredLanUrl = ptrLan
                         discoveredLanPin = ptr.lanSpkiSha256 ?: discoveredLanPin
-                        candidates.putIfAbsent(ptr.lanUrl, (discoveredLanPin to false))
+                        if (wifiNetwork != null || isLoopbackBaseUrl(ptrLan) || (ptrRemote == null && setup.remoteHint == null)) {
+                            candidates.putIfAbsent(ptrLan, (discoveredLanPin to false))
+                        }
                     }
-                    candidates.putIfAbsent(ptr.remoteUrl, (null to true))
+                    if (ptrRemote != null) {
+                        candidates.putIfAbsent(ptrRemote, (null to true))
+                    }
                 }
             }
 
@@ -1626,15 +1815,15 @@ class BridgeClient(
                 break
             }
 
-            Result.failure(
-                lastErr ?: IOException("Не удалось найти ноутбук. Убедитесь, что мост запущен и есть интернет.")
-            )
+            Result.failure(formatFriendlyEnrollError(lastErr, isRussian = isRu))
         } finally {
             E2eeCrypto.zeroize(mkCopy, kAuth, kDisc)
         }
     }
 
     private class EnrollmentTerminalException(message: String) : IOException(message)
+
+    private class TerminalEndpointException(message: String) : IOException(message)
 
     private suspend fun performEnrollHandshakeOnEndpoint(
         baseUrl: String,
@@ -1652,9 +1841,18 @@ class BridgeClient(
         fallbackLanUrl: String?,
         fallbackLanPin: String?
     ): BridgeConnectionConfig {
-        require(SecuritySanitizer.isSafeBridgeUrl(baseUrl)) { "Небезопасный адрес сервера" }
+        require(SecuritySanitizer.isSafeBridgeUrl(baseUrl)) {
+            tr("Небезопасный адрес сервера", "Unsafe server address")
+        }
         val tempCfg = BridgeConnectionConfig(lanUrl = if (!isRemote) baseUrl else null, lanSpkiSha256 = lanPin)
-        val client = restClientForUrl(baseUrl, tempCfg, readTimeoutSec = 20L)
+        val baseClient = restClientForUrl(baseUrl, tempCfg, readTimeoutSec = 20L)
+        val client = if (!isRemote) {
+            baseClient.newBuilder()
+                .connectTimeout(LAN_RACE_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                .build()
+        } else {
+            baseClient
+        }
 
         val cPriv = E2eeCrypto.generateX25519PrivateKey()
         var dh: ByteArray? = null
@@ -1718,7 +1916,9 @@ class BridgeClient(
                 }
             }
 
-            val r1 = initResp ?: throw IOException("Сервер не ответил на шаг инициализации")
+            val r1 = initResp ?: throw IOException(
+                tr("Сервер не ответил на шаг инициализации", "Server did not respond to enrollment init")
+            )
             val sPubBytes = E2eeCrypto.b64UrlDecode(r1.sPub)
             dh = E2eeCrypto.x25519SharedSecret(cPriv, sPubBytes)
 
@@ -1733,7 +1933,12 @@ class BridgeClient(
 
             // Mandatory mutual server verification BEFORE generating Keystore key or calling /finish!
             if (!E2eeCrypto.verifyServerProof(enrollKeys.kS2c, transcript, r1.serverProof)) {
-                throw EnrollmentTerminalException("Подлинность ноутбука не подтверждена (serverProof mismatch).")
+                throw EnrollmentTerminalException(
+                    tr(
+                        "Подлинность ПК не подтверждена (serverProof mismatch).",
+                        "PC authenticity verification failed (serverProof mismatch)."
+                    )
+                )
             }
 
             // Generate non-exportable hardware ECDSA P-256 keypair inside AndroidKeyStore
@@ -1806,7 +2011,12 @@ class BridgeClient(
                 }
             }
             val finalEncryptedResp = encryptedResp
-                ?: throw IOException("Сервер не ответил на шаг завершения регистрации")
+                ?: throw IOException(
+                    tr(
+                        "Сервер не ответил на шаг завершения регистрации",
+                        "Server did not respond to enrollment finish"
+                    )
+                )
 
             val decryptedJson = E2eeCrypto.decryptEnrollResponse(
                 kWrap = enrollKeys.kWrap,
@@ -1816,13 +2026,18 @@ class BridgeClient(
             )
             val finishData = WireJson.decodeFromString(EnrollFinishPlainResponseDto.serializer(), decryptedJson)
             require(finishData.deviceId.isNotBlank() && finishData.serverIdPub.isNotBlank()) {
-                "Неполный ответ сервера при регистрации устройства"
+                tr(
+                    "Неполный ответ сервера при регистрации устройства",
+                    "Incomplete server response during device enrollment"
+                )
             }
 
             val finalLanUrl = finishData.lanUrl?.takeIf { SecuritySanitizer.isSafeBridgeUrl(it) } ?: fallbackLanUrl
             val finalLanPin = SecuritySanitizer.normalizeSpkiPin(finishData.lanSpkiSha256) ?: fallbackLanPin
             val finalRemoteUrl = if (isRemote) baseUrl else setup.remoteHint
-            val finalDiscoveryUrl = finishData.discoveryUrl?.takeIf { it.isNotBlank() } ?: setup.discoveryUrl
+            // ONB-02 Part A: NEVER persist synthetic all-zero placeholder Gist URL!
+            val validFinishDisc = finishData.discoveryUrl?.takeIf { TunnelDiscovery.extractGistId(it) != null }
+            val finalDiscoveryUrl = validFinishDisc ?: setup.discoveryUrl.takeIf { setup.hasRealGist }
 
             return BridgeConnectionConfig(
                 lanUrl = finalLanUrl,
@@ -1831,7 +2046,7 @@ class BridgeClient(
                 deviceId = finishData.deviceId,
                 bearerToken = "",
                 serverName = SecuritySanitizer.sanitizeSingleLine(
-                    finishData.serverName.ifBlank { "Ноутбук" },
+                    finishData.serverName.ifBlank { tr("Ноутбук", "PC") },
                     48
                 ),
                 preferRemote = isRemote || finalLanUrl.isNullOrBlank(),
@@ -1858,25 +2073,42 @@ class BridgeClient(
             code == 403 && (lower.contains("enrollment_locked") || lower.contains("enrollment_disabled")) ->
                 EnrollmentTerminalException(
                     tr(
-                        "Подключение новых телефонов сейчас заблокировано. Откройте карточку на ноутбуке.",
+                        "Подключение новых телефонов сейчас заблокировано. Откройте карточку на ПК.",
                         "Connecting new phones is currently locked. Open the setup window on your PC."
                     )
                 )
             code == 409 || lower.contains("max_devices") || lower.contains("device_limit") ->
                 EnrollmentTerminalException(
                     tr(
-                        "Достигнут лимит устройств на ноутбуке (3/3). Отвяжите старое устройство командой --revoke на ПК или войдите по паролю.",
+                        "Достигнут лимит устройств на ПК (3/3). Отвяжите старое устройство командой --revoke на ПК или войдите по паролю.",
                         "Device limit reached on PC (3/3). Revoke an old device on your PC (--revoke) or sign in with password."
                     )
                 )
             code == 429 ->
-                EnrollmentTerminalException("Слишком много попыток входа. Повторите через минуту.")
+                EnrollmentTerminalException(
+                    tr(
+                        "Слишком много попыток входа. Повторите через минуту.",
+                        "Too many sign-in attempts. Please wait a minute and try again."
+                    )
+                )
             code == 401 ->
-                EnrollmentTerminalException("Ключ настройки не принят сервером. Откройте актуальную карточку на ноутбуке.")
+                EnrollmentTerminalException(
+                    tr(
+                        "Ключ настройки не принят сервером. Проверьте синхронизацию времени и актуальность QR-кода на ПК.",
+                        "Setup key rejected by server. Check clock sync and make sure the QR code on your PC is current."
+                    )
+                )
             code == 403 ->
-                EnrollmentTerminalException("Доступ отклонён ноутбуком (403). Откройте карточку подключения.")
+                EnrollmentTerminalException(
+                    tr(
+                        "Доступ отклонён ПК (403). Откройте карточку подключения.",
+                        "Access denied by PC (403). Open the pairing window on your PC."
+                    )
+                )
             else ->
-                IOException("Ошибка подключения HTTP $code")
+                IOException(
+                    tr("Ошибка подключения (HTTP $code)", "Connection error (HTTP $code)")
+                )
         }
     }
 
@@ -1892,7 +2124,7 @@ class BridgeClient(
     ): Result<PairResponseDto> = withContext(Dispatchers.IO) {
         runCatching {
             require(SecuritySanitizer.isSafeBridgeUrl(baseUrl)) {
-                "Небезопасный адрес сервера: используйте HTTPS"
+                tr("Небезопасный адрес сервера: используйте HTTPS", "Unsafe server address: HTTPS is required")
             }
             val tempCfg = BridgeConnectionConfig(lanUrl = baseUrl, lanSpkiSha256 = lanSpkiSha256)
             val client = restClientForUrl(baseUrl, tempCfg, readTimeoutSec = PAIR_READ_TIMEOUT_SEC)
@@ -1911,9 +2143,18 @@ class BridgeClient(
                 if (!resp.isSuccessful) {
                     throw IOException(
                         when (resp.code) {
-                            404 -> "Окно привязки на ноутбуке не запущено. Откройте карточку подключения (v2)."
-                            401, 403 -> "Неверный или истёкший код привязки (${resp.code})."
-                            else -> "Ошибка привязки HTTP ${resp.code}: ${bodyStr.take(120)}"
+                            404 -> tr(
+                                "Окно привязки на ПК не запущено. Откройте карточку подключения (v2).",
+                                "Pairing window is not open on your PC. Open the setup wizard (v2)."
+                            )
+                            401, 403 -> tr(
+                                "Неверный или истёкший код привязки (${resp.code}).",
+                                "Invalid or expired pairing code (${resp.code})."
+                            )
+                            else -> tr(
+                                "Ошибка привязки HTTP ${resp.code}: ${bodyStr.take(120)}",
+                                "Pairing error HTTP ${resp.code}: ${bodyStr.take(120)}"
+                            )
                         }
                     )
                 }
@@ -1990,7 +2231,7 @@ class BridgeClient(
     suspend fun uploadImageUri(context: Context, uri: Uri): Result<AttachmentUploadResponseDto> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val compressed = ImageCompressor.compress(context, uri)
+                val compressed = ImageCompressor.compress(context, uri, isRussian = isRu)
                 uploadCompressedImage(compressed).getOrThrow()
             }
         }
@@ -2004,7 +2245,10 @@ class BridgeClient(
             runCatching {
                 val (baseUrl, cfg) = requireActiveEndpoint()
                 require(image.bytes.size <= ImageCompressor.MAX_UPLOAD_BYTES) {
-                    "Изображение превышает лимит 5 МБ даже после сжатия"
+                    tr(
+                        "Изображение превышает лимит 5 МБ даже после сжатия",
+                        "Image exceeds the 5 MB limit even after compression"
+                    )
                 }
 
                 val multipart = MultipartBody.Builder()
@@ -2041,7 +2285,9 @@ class BridgeClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val cleanId = attachmentId.trim().lowercase()
-                require(ATTACHMENT_ID_REGEX.matches(cleanId)) { "Некорректный идентификатор вложения" }
+                require(ATTACHMENT_ID_REGEX.matches(cleanId)) {
+                    tr("Некорректный идентификатор вложения", "Invalid attachment ID")
+                }
                 val (baseUrl, cfg) = requireActiveEndpoint()
                 val primaryClean = baseUrl.trim().trimEnd('/')
                 val altUrl = listOfNotNull(cfg.lanUrl, cfg.remoteUrl)
@@ -2059,16 +2305,14 @@ class BridgeClient(
                         return@runCatching bytes
                     } catch (err: IOException) {
                         lastErr = err
-                        val msg = err.message.orEmpty()
-                        val terminal = msg.contains("отозван", ignoreCase = true) ||
-                            msg.contains("синхронизацию времени", ignoreCase = true) ||
-                            msg.contains("HTTP 404", ignoreCase = true)
-                        if (terminal || epIdx == endpoints.lastIndex) {
+                        if (err is TerminalEndpointException || epIdx == endpoints.lastIndex) {
                             throw err
                         }
                     }
                 }
-                throw lastErr ?: IOException("Не удалось загрузить фото с ноутбука")
+                throw lastErr ?: IOException(
+                    tr("Не удалось загрузить фото с ПК", "Could not download photo from PC")
+                )
             }
         }
 
@@ -2095,7 +2339,12 @@ class BridgeClient(
                         authErr == "nonce_replay"
                     val withinClamp = applyClampedDateSkewFrom401(resp)
                     if (!withinClamp) {
-                        throw IOException("Проверьте синхронизацию времени на телефоне и ноутбуке")
+                        throw TerminalEndpointException(
+                            tr(
+                                "Проверьте синхронизацию времени на телефоне и ПК",
+                                "Check clock synchronization on your phone and PC"
+                            )
+                        )
                     }
                     if (transientSkew) return@use null
                 }
@@ -2103,18 +2352,32 @@ class BridgeClient(
                     shouldStayConnected = false
                     _connectionState.value = _connectionState.value.copy(
                         phase = ConnectionPhase.DISCONNECTED,
-                        lastError = "Доступ устройства отозван на ноутбуке. Выполните привязку заново."
+                        lastError = tr(
+                            "Доступ устройства отозван на ПК. Выполните привязку заново.",
+                            "Device access was revoked on your PC. Please pair again."
+                        )
                     )
-                    throw IOException("Доступ устройства отозван на ноутбуке")
+                    throw TerminalEndpointException(
+                        tr("Доступ устройства отозван на ПК", "Device access was revoked on your PC")
+                    )
+                }
+                if (resp.code == 404) {
+                    throw TerminalEndpointException(
+                        tr("Фото не найдено на ПК (HTTP 404)", "Photo not found on PC (HTTP 404)")
+                    )
                 }
                 if (!resp.isSuccessful) {
                     throw IOException("Attachment HTTP ${resp.code}")
                 }
                 val ct = resp.header("Content-Type")?.trim()?.lowercase().orEmpty()
                 if (!ct.startsWith("image/")) {
-                    throw IOException("Неожиданный тип файла вложения")
+                    throw TerminalEndpointException(
+                        tr("Неожиданный тип файла вложения", "Unexpected attachment content type")
+                    )
                 }
-                val body = resp.body ?: throw IOException("Пустой ответ при загрузке фото")
+                val body = resp.body ?: throw IOException(
+                    tr("Пустой ответ при загрузке фото", "Empty response while downloading photo")
+                )
                 val out = java.io.ByteArrayOutputStream()
                 body.byteStream().use { input ->
                     val buf = ByteArray(16_384)
@@ -2124,7 +2387,9 @@ class BridgeClient(
                         if (n <= 0) break
                         total += n
                         if (total > ImageCompressor.MAX_UPLOAD_BYTES) {
-                            throw IOException("Размер фото превышает лимит 5 МБ")
+                            throw TerminalEndpointException(
+                                tr("Размер фото превышает лимит 5 МБ", "Photo size exceeds the 5 MB limit")
+                            )
                         }
                         out.write(buf, 0, n)
                     }
@@ -2133,7 +2398,12 @@ class BridgeClient(
             }
             if (bytes != null) return bytes
         }
-        throw IOException("Не удалось загрузить фото после повторной подписи")
+        throw IOException(
+            tr(
+                "Не удалось загрузить фото после повторной подписи",
+                "Could not download photo after re-signing"
+            )
+        )
     }
 
     /**
@@ -2145,7 +2415,7 @@ class BridgeClient(
             runCatching {
                 val cleanId = artifactId.trim().lowercase()
                 require(ARTIFACT_ID_REGEX.matches(cleanId)) {
-                    "Некорректный идентификатор файла предпросмотра"
+                    tr("Некорректный идентификатор файла предпросмотра", "Invalid preview artifact ID")
                 }
                 val (baseUrl, cfg) = requireActiveEndpoint()
                 val primaryClean = baseUrl.trim().trimEnd('/')
@@ -2164,20 +2434,14 @@ class BridgeClient(
                         return@runCatching dto
                     } catch (err: IOException) {
                         lastErr = err
-                        val msg = err.message.orEmpty()
-                        val terminal = msg.contains("отозван", ignoreCase = true) ||
-                            msg.contains("синхронизацию времени", ignoreCase = true) ||
-                            msg.contains("не найден", ignoreCase = true) ||
-                            msg.contains("слишком большой", ignoreCase = true) ||
-                            msg.contains("превышает лимит", ignoreCase = true) ||
-                            msg.contains("Неподдерживаемый формат", ignoreCase = true) ||
-                            msg.contains("Некорректный запрос", ignoreCase = true)
-                        if (terminal || epIdx == endpoints.lastIndex) {
+                        if (err is TerminalEndpointException || epIdx == endpoints.lastIndex) {
                             throw err
                         }
                     }
                 }
-                throw lastErr ?: IOException("Не удалось загрузить файл предпросмотра с ноутбука")
+                throw lastErr ?: IOException(
+                    tr("Не удалось загрузить файл предпросмотра с ПК", "Could not load preview file from PC")
+                )
             }
         }
 
@@ -2204,7 +2468,12 @@ class BridgeClient(
                         authErr == "nonce_replay"
                     val withinClamp = applyClampedDateSkewFrom401(resp)
                     if (!withinClamp) {
-                        throw IOException("Проверьте синхронизацию времени на телефоне и ноутбуке")
+                        throw TerminalEndpointException(
+                            tr(
+                                "Проверьте синхронизацию времени на телефоне и ПК",
+                                "Check clock synchronization on your phone and PC"
+                            )
+                        )
                     }
                     if (transientSkew) return@use null
                 }
@@ -2212,20 +2481,38 @@ class BridgeClient(
                     shouldStayConnected = false
                     _connectionState.value = _connectionState.value.copy(
                         phase = ConnectionPhase.DISCONNECTED,
-                        lastError = "Доступ устройства отозван на ноутбуке. Выполните привязку заново."
+                        lastError = tr(
+                            "Доступ устройства отозван на ПК. Выполните привязку заново.",
+                            "Device access was revoked on your PC. Please pair again."
+                        )
                     )
-                    throw IOException("Доступ устройства отозван на ноутбуке")
+                    throw TerminalEndpointException(
+                        tr("Доступ устройства отозван на ПК", "Device access was revoked on your PC")
+                    )
                 }
                 if (!resp.isSuccessful) {
-                    throw IOException(mapArtifactHttpError(resp.code))
+                    val mapped = mapArtifactHttpError(resp.code, isRussian = isRu)
+                    if (resp.code in listOf(400, 404, 413, 415)) {
+                        throw TerminalEndpointException(mapped)
+                    }
+                    throw IOException(mapped)
                 }
-                val body = resp.body ?: throw IOException("Пустой ответ при загрузке предпросмотра")
+                val body = resp.body ?: throw IOException(
+                    tr("Пустой ответ при загрузке предпросмотра", "Empty response while loading preview")
+                )
                 val rawBytes = body.byteStream().use { input ->
-                    readBoundedStreamBytes(
-                        input = input,
-                        maxBytes = MAX_ARTIFACT_RESPONSE_BYTES,
-                        limitErrorMsg = "Ответ предпросмотра превышает лимит 8 МБ"
-                    )
+                    try {
+                        readBoundedStreamBytes(
+                            input = input,
+                            maxBytes = MAX_ARTIFACT_RESPONSE_BYTES,
+                            limitErrorMsg = tr(
+                                "Ответ предпросмотра превышает лимит 8 МБ",
+                                "Preview payload exceeds the 8 MB limit"
+                            )
+                        )
+                    } catch (limitErr: IOException) {
+                        throw TerminalEndpointException(limitErr.message ?: tr("Файл слишком большой", "File is too large"))
+                    }
                 }
                 val decoded = WireJson.decodeFromString(
                     ArtifactPreviewDto.serializer(),
@@ -2233,13 +2520,23 @@ class BridgeClient(
                 )
                 val respId = decoded.artifactId.trim().lowercase()
                 if (respId.isNotEmpty() && respId != artifactId) {
-                    throw IOException("Идентификатор файла предпросмотра не совпал с запрошенным")
+                    throw TerminalEndpointException(
+                        tr(
+                            "Идентификатор файла предпросмотра не совпал с запрошенным",
+                            "Preview artifact ID did not match the requested ID"
+                        )
+                    )
                 }
                 decoded.copy(artifactId = artifactId)
             }
             if (dto != null) return dto
         }
-        throw IOException("Не удалось загрузить файл предпросмотра после повторной подписи")
+        throw IOException(
+            tr(
+                "Не удалось загрузить файл предпросмотра после повторной подписи",
+                "Could not load preview file after re-signing"
+            )
+        )
     }
 
     // =========================================================================
@@ -2257,35 +2554,74 @@ class BridgeClient(
         withContext(Dispatchers.IO) {
             runCatching {
                 val now = System.currentTimeMillis()
-                val discClient = restClientForUrl(bundle.discoveryUrl, null, readTimeoutSec = 10L)
-                val res = TunnelDiscovery.fetchV3LocatorPointer(
-                    client = discClient,
-                    bundle = bundle,
-                    minSeq = 0L,
-                    apiBlockedUntilEpochSec = githubApiBlockedUntilEpochSec.get()
-                )
-                if (
-                    res.httpStatus == 403 ||
-                    res.httpStatus == 429 ||
-                    (res.rateLimitRemaining != null && res.rateLimitRemaining <= 5)
-                ) {
-                    val resetEpoch = res.rateLimitResetEpochSec ?: ((now / 1000L) + 300L)
+                val (gistRes, relayPtr) = coroutineScope {
+                    val gistDeferred = if (bundle.hasRealGist) {
+                        async {
+                            val discClient = restClientForUrl(bundle.discoveryUrl, null, readTimeoutSec = 10L)
+                            TunnelDiscovery.fetchV3LocatorPointer(
+                                client = discClient,
+                                bundle = bundle,
+                                minSeq = 0L,
+                                apiBlockedUntilEpochSec = githubApiBlockedUntilEpochSec.get()
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    val relayDeferred = async {
+                        val slot = RelayDiscoveryClient.deriveLocSlot(
+                            kLocB64Url = bundle.kLoc,
+                            serverIdPubSpkiB64 = bundle.serverIdPub
+                        ) ?: return@async null
+                        try {
+                            RelayDiscoveryClient.fetchPointer(
+                                client = remoteClient,
+                                slot = slot,
+                                lastSeenSeq = 0L,
+                                currentRemoteUrl = null,
+                                pinnedCustomHost = null,
+                                stripLanHints = true
+                            )
+                        } finally {
+                            slot.zeroize()
+                        }
+                    }
+                    gistDeferred?.await() to relayDeferred.await()
+                }
+
+                if (gistRes != null && (
+                    gistRes.httpStatus == 403 ||
+                    gistRes.httpStatus == 429 ||
+                    (gistRes.rateLimitRemaining != null && gistRes.rateLimitRemaining <= 5)
+                )) {
+                    val resetEpoch = gistRes.rateLimitResetEpochSec ?: ((now / 1000L) + 300L)
                     githubApiBlockedUntilEpochSec.set(resetEpoch)
                 }
-                val ptr = res.pointer
-                    ?: throw LoginV3Exception.LaptopUnreachable(
+
+                val ptr = pickFresherPointer(gistRes?.pointer, relayPtr)
+                if (ptr != null && ptr.remoteUrl.isNotBlank()) {
+                    V3LocatorProbeResult(
+                        remoteUrl = ptr.remoteUrl,
+                        seq = ptr.seq,
+                        etag = gistRes?.etag,
+                        rawFallbackUrl = gistRes?.rawFallbackUrl ?: bundle.coldStartRawFallbackUrl
+                    )
+                } else if (!bundle.remoteHint.isNullOrBlank()) {
+                    V3LocatorProbeResult(
+                        remoteUrl = bundle.remoteHint!!,
+                        seq = 0L,
+                        etag = gistRes?.etag,
+                        rawFallbackUrl = gistRes?.rawFallbackUrl ?: bundle.coldStartRawFallbackUrl
+                    )
+                } else {
+                    throw LoginV3Exception.LaptopUnreachable(
                         detail = tr(
                             "Не удалось найти адрес ПК. Проверьте интернет и повторите.",
                             "Could not locate your PC. Check your internet and retry."
                         ),
                         isRussian = isRu
                     )
-                V3LocatorProbeResult(
-                    remoteUrl = ptr.remoteUrl,
-                    seq = ptr.seq,
-                    etag = res.etag,
-                    rawFallbackUrl = res.rawFallbackUrl ?: bundle.coldStartRawFallbackUrl
-                )
+                }
             }
         }
 
@@ -2325,7 +2661,7 @@ class BridgeClient(
 
         try {
             var activeUrl = cachedRemoteUrl?.trim()?.trimEnd('/')
-                ?.takeIf { SecuritySanitizer.isSafeDiscoveryRemoteUrl(it) }
+                ?.takeIf { SecuritySanitizer.isSafeRelayRemoteUrl(it) }
             var discoveredSeq = cachedSeq
             var discoveredEtag: String? = null
             var discoveredRawFallback: String? = bundle.coldStartRawFallbackUrl
@@ -2340,11 +2676,15 @@ class BridgeClient(
             }
 
             val cPubB64 = E2eeCrypto.b64UrlEncode(E2eeCrypto.x25519PublicFromPrivate(cPriv))
-            val clientNonce = E2eeCrypto.b64UrlEncode(E2eeCrypto.randomBytes(16))
 
-            // RTT 1: POST /api/auth/login/init (with 1 Gist-refresh retry on 530/502/network + 1 clock-skew retry on 401)
+            // RTT 1: POST /api/auth/login/init
+            // - Fresh `clientNonce` per attempt inside loop (`ONB-06`: prevents 401 NONCE_REPLAY on dropped 200)
+            // - Refreshes locator via Gist + Eternal Relay once on 502/503(transient)/504/530/network
+            // - Keeps 503 + PASSWORD_NOT_CONFIGURED strictly terminal
+            // - 1 bounded clock-skew retry on 401 TIMESTAMP_SKEW
             onProgress(tr("Проверка подписи ПК и вход E2EE…", "Verifying PC signature & E2EE sign-in…"))
             var initResp: LoginV3InitResponseDto? = null
+            var winningClientNonce = ""
             var loginTsOffsetMs = 0L
             var refreshedLocator = cachedRemoteUrl == null
             var retriedSkew = false
@@ -2352,6 +2692,7 @@ class BridgeClient(
             var attempt = 0
             while (attempt < 3 && initResp == null) {
                 attempt++
+                val clientNonce = E2eeCrypto.b64UrlEncode(E2eeCrypto.randomBytes(16))
                 val targetUrl = activeUrl ?: throw LoginV3Exception.LaptopUnreachable(isRussian = isRu)
                 val client = restClientForUrl(targetUrl, null, readTimeoutSec = 15L)
                 val tsMs = System.currentTimeMillis() + loginTsOffsetMs
@@ -2385,7 +2726,13 @@ class BridgeClient(
                     null
                 }
 
-                if (stepResult == null || stepResult.first in listOf(502, 504, 530)) {
+                val isPasswordNotConfigured = stepResult?.first == 503 &&
+                    stepResult.second.contains("PASSWORD_NOT_CONFIGURED", ignoreCase = true)
+                val isTransientEdge = stepResult == null ||
+                    stepResult.first in listOf(502, 504, 530) ||
+                    (stepResult.first == 503 && !isPasswordNotConfigured)
+
+                if (isTransientEdge) {
                     if (!refreshedLocator) {
                         refreshedLocator = true
                         onProgress(tr("Обновляем адрес ПК…", "Refreshing PC address…"))
@@ -2398,14 +2745,19 @@ class BridgeClient(
                             continue
                         }
                     }
+                    if (attempt < 3) {
+                        delay(ENROLL_TRANSIENT_RETRY_DELAY_MS)
+                        continue
+                    }
                     throw LoginV3Exception.LaptopUnreachable(isRussian = isRu)
                 }
 
-                val (code, bodyStr, meta) = stepResult
+                val (code, bodyStr, meta) = stepResult!!
                 val (serverDateMs, authErr) = meta
                 val isSkewError = authErr.equals("timestamp_skew", ignoreCase = true) ||
                     bodyStr.contains("TIMESTAMP_SKEW", ignoreCase = true)
                 if (code == 200) {
+                    winningClientNonce = clientNonce
                     initResp = WireJson.decodeFromString(LoginV3InitResponseDto.serializer(), bodyStr)
                 } else if (code == 401 && !retriedSkew && serverDateMs != null && isSkewError) {
                     retriedSkew = true
@@ -2424,7 +2776,7 @@ class BridgeClient(
                 challengeId = r1.challengeId,
                 cPubB64Url = cPubB64,
                 sPubB64Url = r1.sPub,
-                clientNonceB64Url = clientNonce,
+                clientNonceB64Url = winningClientNonce,
                 serverNonceB64Url = r1.serverNonce,
                 kdfSaltB64Url = r1.kdfSalt,
                 kdfIter = r1.kdfIter
@@ -2474,7 +2826,8 @@ class BridgeClient(
                 plaintextJson = plainReqJson
             )
 
-            // RTT 2: POST /api/auth/login/finish
+            // RTT 2: POST /api/auth/login/finish (with bounded retries on transient 502/503/504/530,
+            // matching Bridge's 15s finish idempotency cache per ONB-06)
             val finishBodyStr = WireJson.encodeToString(
                 LoginV3FinishRequestDto.serializer(),
                 LoginV3FinishRequestDto(
@@ -2493,23 +2846,46 @@ class BridgeClient(
                 .post(finishBodyBytes.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
 
-            val encryptedResp = finishClient.newCall(finishReq).execute().use { resp ->
-                val bodyStr = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    throw mapLoginV3HttpError(resp.code, bodyStr, isInitRoute = false)
+            var encryptedResp: LoginV3FinishEncryptedResponseDto? = null
+            var finishTransientRetries = 0
+            while (encryptedResp == null) {
+                var shouldDelayRetry = false
+                finishClient.newCall(finishReq).execute().use { resp ->
+                    val bodyStr = resp.body?.string().orEmpty()
+                    val isFinishPwdMissing = resp.code == 503 &&
+                        bodyStr.contains("PASSWORD_NOT_CONFIGURED", ignoreCase = true)
+                    if (resp.isSuccessful) {
+                        encryptedResp = WireJson.decodeFromString(
+                            LoginV3FinishEncryptedResponseDto.serializer(),
+                            bodyStr
+                        )
+                    } else if (
+                        isTransientEnrollHttpStatus(resp.code) &&
+                        !isFinishPwdMissing &&
+                        finishTransientRetries < ENROLL_TRANSIENT_MAX_RETRIES
+                    ) {
+                        finishTransientRetries++
+                        shouldDelayRetry = true
+                    } else {
+                        throw mapLoginV3HttpError(resp.code, bodyStr, isInitRoute = false)
+                    }
                 }
-                WireJson.decodeFromString(LoginV3FinishEncryptedResponseDto.serializer(), bodyStr)
+                if (shouldDelayRetry) {
+                    delay(ENROLL_TRANSIENT_RETRY_DELAY_MS)
+                }
             }
+            val finalEncryptedResp = encryptedResp
+                ?: throw LoginV3Exception.LaptopUnreachable(isRussian = isRu)
 
             val decryptedJson = E2eeCrypto.decryptLoginV3Response(
                 kRespWrap = kRespWrap,
                 challengeId = r1.challengeId,
-                ivB64Url = encryptedResp.iv,
-                ctB64Url = encryptedResp.ct
+                ivB64Url = finalEncryptedResp.iv,
+                ctB64Url = finalEncryptedResp.ct
             )
             val finishData = WireJson.decodeFromString(EnrollFinishPlainResponseDto.serializer(), decryptedJson)
             require(finishData.deviceId.isNotBlank() && finishData.serverIdPub.isNotBlank()) {
-                "Неполный ответ сервера при входе"
+                tr("Неполный ответ сервера при входе", "Incomplete server response during sign-in")
             }
 
             // Pinning invariant: serverIdPub in decrypted payload MUST match pinned bundle key
@@ -2519,7 +2895,9 @@ class BridgeClient(
 
             val finalLanUrl = finishData.lanUrl?.takeIf { SecuritySanitizer.isSafeBridgeUrl(it) }
             val finalLanPin = SecuritySanitizer.normalizeSpkiPin(finishData.lanSpkiSha256)
-            val finalDiscoveryUrl = finishData.discoveryUrl?.takeIf { it.isNotBlank() } ?: bundle.discoveryUrl
+            // ONB-02 Part A: NEVER persist synthetic all-zero placeholder Gist URL!
+            val validFinishDisc = finishData.discoveryUrl?.takeIf { TunnelDiscovery.extractGistId(it) != null }
+            val finalDiscoveryUrl = validFinishDisc ?: bundle.discoveryUrl.takeIf { bundle.hasRealGist }
 
             // Success — keep hardware key alias
             val confirmedAlias = alias
@@ -2533,7 +2911,7 @@ class BridgeClient(
                     deviceId = finishData.deviceId,
                     bearerToken = "",
                     serverName = SecuritySanitizer.sanitizeSingleLine(
-                        finishData.serverName.ifBlank { "Ноутбук" },
+                        finishData.serverName.ifBlank { tr("Ноутбук", "PC") },
                         48
                     ),
                     preferRemote = true,
@@ -2611,11 +2989,21 @@ class BridgeClient(
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw IOException("GitHub Releases HTTP ${resp.code}")
+                    throw IOException(
+                        tr(
+                            "Не удалось получить список релизов GitHub (HTTP ${resp.code})",
+                            "GitHub Releases error (HTTP ${resp.code})"
+                        )
+                    )
                 }
                 val raw = resp.body?.string().orEmpty()
                 parsePublicGitHubReleaseApk(raw)
-                    ?: throw IOException("Public APK asset not found in latest release")
+                    ?: throw IOException(
+                        tr(
+                            "Файл APK не найден в последнем релизе GitHub",
+                            "Public APK asset not found in latest release"
+                        )
+                    )
             }
         }
     }
@@ -2623,13 +3011,21 @@ class BridgeClient(
     suspend fun downloadPublicGitHubApk(
         downloadUrl: String,
         targetFile: File,
-        expectedSha256: String
+        expectedSha256: String,
+        onProgress: (Int) -> Unit = {}
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
             val expectedNorm = normalizeRequiredApkSha256(expectedSha256)
-                ?: throw IOException("Missing valid SHA-256 digest for release APK")
+                ?: throw IOException(
+                    tr(
+                        "Отсутствует корректная контрольная сумма SHA-256 релиза APK",
+                        "Missing valid SHA-256 digest for release APK"
+                    )
+                )
             if (!downloadUrl.startsWith(ALLOWED_PUBLIC_GITHUB_DOWNLOAD_PREFIX)) {
-                throw IOException("Rejected untrusted APK download URL")
+                throw IOException(
+                    tr("Отклонён недоверенный адрес загрузки APK", "Rejected untrusted APK download URL")
+                )
             }
             val dlClient = remoteClient.newBuilder()
                 .connectTimeout(12L, TimeUnit.SECONDS)
@@ -2647,10 +3043,20 @@ class BridgeClient(
                     .build()
                 dlClient.newCall(req).execute().use { resp ->
                     if (!resp.isSuccessful) {
-                        throw IOException("HTTP ${resp.code}")
+                        throw IOException(
+                            tr(
+                                "Не удалось скачать обновление (HTTP ${resp.code})",
+                                "Could not download update (HTTP ${resp.code})"
+                            )
+                        )
                     }
-                    val body = resp.body ?: throw IOException("Empty APK response")
+                    val body = resp.body ?: throw IOException(
+                        tr("Пустой ответ при загрузке APK", "Empty APK response")
+                    )
+                    val contentLength = body.contentLength()
                     val digest = MessageDigest.getInstance("SHA-256")
+                    var lastReportedPct = -1
+                    var lastReportMs = 0L
                     body.byteStream().use { input ->
                         FileOutputStream(tmpFile).use { output ->
                             val buf = ByteArray(16_384)
@@ -2660,17 +3066,38 @@ class BridgeClient(
                                 if (read <= 0) break
                                 totalBytes += read
                                 if (totalBytes > MAX_APK_UPDATE_BYTES) {
-                                    throw IOException("APK update exceeds 50 MB limit")
+                                    throw IOException(
+                                        tr(
+                                            "Размер файла обновления превышает лимит 50 МБ",
+                                            "APK update exceeds 50 MB limit"
+                                        )
+                                    )
                                 }
                                 digest.update(buf, 0, read)
                                 output.write(buf, 0, read)
+                                if (contentLength > 0L) {
+                                    val pct = ((totalBytes * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                    val nowMs = monotonicNowMs()
+                                    if (pct != lastReportedPct &&
+                                        (pct == 100 || pct - lastReportedPct >= 5 || nowMs - lastReportMs >= 250L)
+                                    ) {
+                                        lastReportedPct = pct
+                                        lastReportMs = nowMs
+                                        onProgress(pct)
+                                    }
+                                }
                             }
                         }
                     }
                     val actualSha = E2eeCrypto.toLowerHex(digest.digest())
                     if (actualSha != expectedNorm) {
                         tmpFile.delete()
-                        throw IOException("APK SHA-256 checksum mismatch")
+                        throw IOException(
+                            tr(
+                                "Контрольная сумма APK не совпала с ожидаемой — загрузка отменена",
+                                "APK SHA-256 checksum mismatch — download aborted"
+                            )
+                        )
                     }
                     if (targetFile.exists()) targetFile.delete()
                     if (!tmpFile.renameTo(targetFile)) {
@@ -2686,89 +3113,209 @@ class BridgeClient(
         }
     }
 
-    suspend fun downloadAppUpdateApk(targetFile: File, expectedSha256: String?): Result<File> =
+    suspend fun downloadAppUpdateApk(
+        targetFile: File,
+        expectedSha256: String?,
+        onProgress: (Int) -> Unit = {}
+    ): Result<File> =
         withContext(Dispatchers.IO) {
             runCatching {
                 // RT-V4-04: Fail closed before hitting the network if a valid 64-hex SHA-256 digest is absent
                 val expectedNorm = normalizeRequiredApkSha256(expectedSha256)
-                    ?: throw IOException("Отсутствует корректная контрольная сумма SHA-256 обновления — загрузка отменена")
+                    ?: throw TerminalEndpointException(
+                        tr(
+                            "Отсутствует корректная контрольная сумма SHA-256 обновления — загрузка отменена",
+                            "Missing valid update SHA-256 checksum — download aborted"
+                        )
+                    )
 
                 val (baseUrl, cfg) = requireActiveEndpoint()
-                val fullUrl = "${baseUrl.trimEnd('/')}/api/app/update-apk"
-                val client = restClientForUrl(baseUrl, cfg, readTimeoutSec = 90L)
-                targetFile.parentFile?.mkdirs()
-                val tmpFile = File(targetFile.parentFile, "${targetFile.name}.part")
+                val primaryClean = baseUrl.trim().trimEnd('/')
+                val altUrl = listOfNotNull(cfg.lanUrl, cfg.remoteUrl)
+                    .map { it.trim().trimEnd('/') }
+                    .firstOrNull { it.isNotBlank() && it != primaryClean && SecuritySanitizer.isSafeBridgeUrl(it) }
+                val endpoints = if (altUrl != null) listOf(primaryClean, altUrl) else listOf(primaryClean)
 
-                try {
-                    for (attempt in 0..1) {
-                        val (req, _) = buildSignedRequest("GET", fullUrl, cfg)
-                        val downloaded: Boolean = client.newCall(req).execute().use { resp ->
-                            val authErr = resp.header("X-ARL-Auth-Error")?.trim()?.lowercase()
-                            if (cfg.isV2 && resp.code == 401 && attempt == 0) {
-                                val withinClamp = applyClampedDateSkewFrom401(resp)
-                                if (!withinClamp) {
-                                    throw IOException("Проверьте синхронизацию времени на телефоне и ноутбуке")
+                var lastErr: IOException? = null
+                for ((epIdx, epBase) in endpoints.withIndex()) {
+                    try {
+                        val file = downloadAppUpdateApkFromSingleEndpoint(
+                            baseUrl = epBase,
+                            cfg = cfg,
+                            targetFile = targetFile,
+                            expectedNorm = expectedNorm,
+                            onProgress = onProgress
+                        )
+                        if (epIdx > 0) {
+                            activeBaseUrl = epBase
+                        }
+                        return@runCatching file
+                    } catch (err: IOException) {
+                        lastErr = err
+                        if (err is TerminalEndpointException || epIdx == endpoints.lastIndex) {
+                            throw err
+                        }
+                    }
+                }
+                throw lastErr ?: IOException(
+                    tr("Не удалось скачать обновление APK", "Could not download APK update")
+                )
+            }
+        }
+
+    private fun downloadAppUpdateApkFromSingleEndpoint(
+        baseUrl: String,
+        cfg: BridgeConnectionConfig,
+        targetFile: File,
+        expectedNorm: String,
+        onProgress: (Int) -> Unit
+    ): File {
+        val fullUrl = "${baseUrl.trimEnd('/')}/api/app/update-apk"
+        val isLanTarget = !cfg.lanUrl.isNullOrBlank() && baseUrl.trimEnd('/') == cfg.lanUrl.trimEnd('/')
+        val client = restClientForUrl(baseUrl, cfg, readTimeoutSec = 90L).let { base ->
+            if (isLanTarget) base.newBuilder().connectTimeout(LAN_RACE_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS).build()
+            else base
+        }
+        targetFile.parentFile?.mkdirs()
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.part")
+
+        try {
+            for (attempt in 0..1) {
+                val (req, _) = buildSignedRequest("GET", fullUrl, cfg)
+                val downloaded: Boolean = client.newCall(req).execute().use { resp ->
+                    val authErr = resp.header("X-ARL-Auth-Error")?.trim()?.lowercase()
+                    if (cfg.isV2 && resp.code == 401 && attempt == 0) {
+                        val withinClamp = applyClampedDateSkewFrom401(resp)
+                        if (!withinClamp) {
+                            throw TerminalEndpointException(
+                                tr(
+                                    "Проверьте синхронизацию времени на телефоне и ПК",
+                                    "Check clock synchronization on your phone and PC"
+                                )
+                            )
+                        }
+                        if (authErr == null || authErr == "epoch_reset" || authErr == "timestamp_skew" || authErr == "nonce_replay") {
+                            return@use false
+                        }
+                    }
+                    if (cfg.isV2 && resp.code == 403 && authErr == "revoked") {
+                        shouldStayConnected = false
+                        _connectionState.value = _connectionState.value.copy(
+                            phase = ConnectionPhase.DISCONNECTED,
+                            lastError = tr(
+                                "Доступ устройства отозван на ПК. Выполните привязку заново.",
+                                "Device access was revoked on your PC. Please pair again."
+                            )
+                        )
+                        throw TerminalEndpointException(
+                            tr("Доступ устройства отозван на ПК", "Device access was revoked on your PC")
+                        )
+                    }
+                    if (resp.code == 404) {
+                        throw TerminalEndpointException(
+                            tr(
+                                "Файл обновления не найден на ПК (HTTP 404)",
+                                "Update APK not found on PC (HTTP 404)"
+                            )
+                        )
+                    }
+                    if (!resp.isSuccessful) {
+                        throw IOException(
+                            tr(
+                                "Не удалось скачать обновление (HTTP ${resp.code})",
+                                "Could not download update (HTTP ${resp.code})"
+                            )
+                        )
+                    }
+                    val rawHeaderSha = resp.header("X-APK-SHA256")?.trim()
+                    val headerSha = if (!rawHeaderSha.isNullOrEmpty()) {
+                        normalizeRequiredApkSha256(rawHeaderSha)
+                            ?: throw TerminalEndpointException(
+                                tr(
+                                    "Некорректный заголовок контрольной суммы APK — загрузка отменена",
+                                    "Invalid APK checksum header — download aborted"
+                                )
+                            )
+                    } else {
+                        null
+                    }
+                    if (headerSha != null && headerSha != expectedNorm) {
+                        throw TerminalEndpointException(
+                            tr(
+                                "Контрольная сумма APK не совпала с ожидаемой — загрузка отменена",
+                                "APK checksum mismatch — download aborted"
+                            )
+                        )
+                    }
+                    val body = resp.body ?: throw IOException(
+                        tr("Пустой ответ при загрузке APK", "Empty APK response")
+                    )
+                    val contentLength = body.contentLength()
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var lastReportedPct = -1
+                    var lastReportMs = 0L
+                    body.byteStream().use { input ->
+                        FileOutputStream(tmpFile).use { output ->
+                            val buf = ByteArray(16_384)
+                            var totalBytes = 0L
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                totalBytes += read
+                                if (totalBytes > MAX_APK_UPDATE_BYTES) {
+                                    throw TerminalEndpointException(
+                                        tr(
+                                            "Размер файла обновления превышает лимит 50 МБ",
+                                            "APK update exceeds 50 MB limit"
+                                        )
+                                    )
                                 }
-                                if (authErr == null || authErr == "epoch_reset" || authErr == "timestamp_skew" || authErr == "nonce_replay") {
-                                    return@use false
-                                }
-                            }
-                            if (!resp.isSuccessful) {
-                                throw IOException("Не удалось скачать обновление (HTTP ${resp.code})")
-                            }
-                            val rawHeaderSha = resp.header("X-APK-SHA256")?.trim()
-                            val headerSha = if (!rawHeaderSha.isNullOrEmpty()) {
-                                normalizeRequiredApkSha256(rawHeaderSha)
-                                    ?: throw IOException("Некорректный заголовок контрольной суммы APK — загрузка отменена")
-                            } else {
-                                null
-                            }
-                            if (headerSha != null && headerSha != expectedNorm) {
-                                throw IOException("Контрольная сумма APK не совпала с ожидаемой — загрузка отменена")
-                            }
-                            val body = resp.body ?: throw IOException("Пустой ответ при загрузке APK")
-                            val digest = MessageDigest.getInstance("SHA-256")
-                            body.byteStream().use { input ->
-                                FileOutputStream(tmpFile).use { output ->
-                                    val buf = ByteArray(16_384)
-                                    var totalBytes = 0L
-                                    while (true) {
-                                        val read = input.read(buf)
-                                        if (read <= 0) break
-                                        totalBytes += read
-                                        if (totalBytes > MAX_APK_UPDATE_BYTES) {
-                                            throw IOException("Размер файла обновления превышает лимит 50 МБ")
-                                        }
-                                        digest.update(buf, 0, read)
-                                        output.write(buf, 0, read)
+                                digest.update(buf, 0, read)
+                                output.write(buf, 0, read)
+                                if (contentLength > 0L) {
+                                    val pct = ((totalBytes * 100L) / contentLength).toInt().coerceIn(0, 100)
+                                    val nowMs = monotonicNowMs()
+                                    if (pct != lastReportedPct &&
+                                        (pct == 100 || pct - lastReportedPct >= 5 || nowMs - lastReportMs >= 250L)
+                                    ) {
+                                        lastReportedPct = pct
+                                        lastReportMs = nowMs
+                                        onProgress(pct)
                                     }
                                 }
                             }
-                            val actualSha = E2eeCrypto.toLowerHex(digest.digest())
-                            if (actualSha != expectedNorm) {
-                                tmpFile.delete()
-                                throw IOException("Контрольная сумма APK не совпала с ожидаемой — загрузка отменена")
-                            }
-                            if (headerSha != null && actualSha != headerSha) {
-                                tmpFile.delete()
-                                throw IOException("Контрольная сумма APK не совпала — загрузка отменена")
-                            }
-                            if (targetFile.exists()) targetFile.delete()
-                            if (!tmpFile.renameTo(targetFile)) {
-                                tmpFile.copyTo(targetFile, overwrite = true)
-                                tmpFile.delete()
-                            }
-                            true
                         }
-                        if (downloaded) return@runCatching targetFile
                     }
-                    throw IOException("Не удалось загрузить обновление после повторной подписи")
-                } catch (err: Throwable) {
-                    runCatching { tmpFile.delete() }
-                    throw err
+                    val actualSha = E2eeCrypto.toLowerHex(digest.digest())
+                    if (actualSha != expectedNorm || (headerSha != null && actualSha != headerSha)) {
+                        tmpFile.delete()
+                        throw TerminalEndpointException(
+                            tr(
+                                "Контрольная сумма APK не совпала с ожидаемой — загрузка отменена",
+                                "APK SHA-256 checksum mismatch — download aborted"
+                            )
+                        )
+                    }
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!tmpFile.renameTo(targetFile)) {
+                        tmpFile.copyTo(targetFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    true
                 }
+                if (downloaded) return targetFile
             }
+            throw IOException(
+                tr(
+                    "Не удалось загрузить обновление после повторной подписи",
+                    "Could not download update after re-signing"
+                )
+            )
+        } catch (err: Throwable) {
+            runCatching { tmpFile.delete() }
+            throw err
         }
+    }
 
     suspend fun unlockPasswordLoginOnLaptop(): Result<Boolean> = withContext(Dispatchers.IO) {
         runCatching {
@@ -2786,8 +3333,12 @@ class BridgeClient(
     }
 
     private fun requireActiveEndpoint(): Pair<String, BridgeConnectionConfig> {
-        val cfg = activeConfig ?: throw IllegalStateException("Приложение не подключено к ноутбуку")
-        val url = activeBaseUrl ?: cfg.primaryUrl() ?: throw IllegalStateException("Нет адреса сервера")
+        val cfg = activeConfig ?: throw IllegalStateException(
+            tr("Приложение не подключено к ПК", "App is not connected to your PC")
+        )
+        val url = activeBaseUrl ?: cfg.primaryUrl() ?: throw IllegalStateException(
+            tr("Нет адреса сервера", "Server address is missing")
+        )
         return url to cfg
     }
 
@@ -2881,12 +3432,12 @@ class BridgeClient(
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
         private val RAW_SOCKET_ADDR_REGEX = Regex("(/\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d+)?|\\b\\d{1,3}(?:\\.\\d{1,3}){3}:\\d+\\b)")
 
-        internal fun mapArtifactHttpError(code: Int): String = when (code) {
-            400 -> "Некорректный запрос предпросмотра"
-            404 -> "Файл предпросмотра не найден на ноутбуке"
-            413 -> "Файл слишком большой для предпросмотра"
-            415 -> "Неподдерживаемый формат файла"
-            else -> "Ошибка загрузки предпросмотра (HTTP $code)"
+        internal fun mapArtifactHttpError(code: Int, isRussian: Boolean = true): String = when (code) {
+            400 -> if (isRussian) "Некорректный запрос предпросмотра" else "Invalid preview request"
+            404 -> if (isRussian) "Файл предпросмотра не найден на ПК" else "Preview file not found on PC"
+            413 -> if (isRussian) "Файл слишком большой для предпросмотра" else "File is too large to preview"
+            415 -> if (isRussian) "Неподдерживаемый формат файла" else "Unsupported file format"
+            else -> if (isRussian) "Ошибка загрузки предпросмотра (HTTP $code)" else "Preview load error (HTTP $code)"
         }
 
         internal fun readBoundedStreamBytes(
@@ -2916,6 +3467,7 @@ class BridgeClient(
 
         /**
          * Pure Happy-Eyeballs candidate ordering helper:
+         * - On pure cellular (`!hasWifiTransport`), skips unreachable non-loopback LAN candidates when `remoteUrl` exists (`NET-03`).
          * - When `udpHitRttMs != null` (physical Wi-Fi UDP pong verified!), ALWAYS prioritizes
          *   the verified LAN candidate at 0ms ahead of remote even if Android VpnService is active.
          * - Otherwise, when `preferRemote || isSystemVpnActive`, tries remote at 0ms and staggers LAN by 150ms.
@@ -2927,25 +3479,86 @@ class BridgeClient(
             isV2: Boolean,
             preferRemote: Boolean,
             isSystemVpnActive: Boolean,
-            udpHitRttMs: Long?
+            udpHitRttMs: Long?,
+            hasWifiTransport: Boolean = true
         ): List<WsRaceCandidate> {
+            val effectiveLanUrl = if (
+                !hasWifiTransport &&
+                remoteUrl != null &&
+                lanUrl != null &&
+                !isLoopbackBaseUrl(lanUrl)
+            ) {
+                null
+            } else {
+                lanUrl
+            }
             val preferRemoteOrder = (preferRemote || isSystemVpnActive) && udpHitRttMs == null
             return buildList {
-                if (lanUrl != null && remoteUrl != null && lanUrl != remoteUrl) {
+                if (effectiveLanUrl != null && remoteUrl != null && effectiveLanUrl != remoteUrl) {
                     if (preferRemoteOrder) {
                         add(WsRaceCandidate(remoteUrl, isRemote = true, staggerMs = 0L))
                         if (hasLanPin || !isV2) {
-                            add(WsRaceCandidate(lanUrl, isRemote = false, staggerMs = REMOTE_FIRST_LAN_STAGGER_MS))
+                            add(WsRaceCandidate(effectiveLanUrl, isRemote = false, staggerMs = REMOTE_FIRST_LAN_STAGGER_MS))
                         }
                     } else {
-                        add(WsRaceCandidate(lanUrl, isRemote = false, staggerMs = 0L))
+                        add(WsRaceCandidate(effectiveLanUrl, isRemote = false, staggerMs = 0L))
                         add(WsRaceCandidate(remoteUrl, isRemote = true, staggerMs = HAPPY_EYEBALLS_STAGGER_MS))
                     }
-                } else if (lanUrl != null) {
-                    add(WsRaceCandidate(lanUrl, isRemote = false, staggerMs = 0L))
+                } else if (effectiveLanUrl != null) {
+                    add(WsRaceCandidate(effectiveLanUrl, isRemote = false, staggerMs = 0L))
                 } else if (remoteUrl != null) {
                     add(WsRaceCandidate(remoteUrl, isRemote = true, staggerMs = 0L))
                 }
+            }
+        }
+
+        /**
+         * Sanitizes non-terminal `enrollV2` failures (`ONB-04`), stripping raw private IP/port
+         * socket addresses and returning localized RU/EN troubleshooting copy.
+         */
+        internal fun formatFriendlyEnrollError(
+            err: Throwable?,
+            isRussian: Boolean = true
+        ): IOException {
+            if (err is EnrollmentTerminalException) return err
+            val raw = err?.message.orEmpty()
+            val lower = raw.lowercase()
+            return when {
+                err is UnknownHostException || lower.contains("unable to resolve host") -> IOException(
+                    if (isRussian) {
+                        "Не удалось найти адрес ПК. Проверьте интернет на телефоне и ПК."
+                    } else {
+                        "Could not resolve your PC address. Check internet access on both devices."
+                    }
+                )
+                err is SSLException || lower.contains("ssl") || lower.contains("tls") || lower.contains("certificate") -> IOException(
+                    if (isRussian) {
+                        "Ошибка защищённого соединения. Если включён VPN или сеть блокирует туннель, попробуйте переключить сеть."
+                    } else {
+                        "Secure connection failed. If a VPN or network filter is active, try switching networks."
+                    }
+                )
+                err is SocketTimeoutException || lower.contains("timed out") || lower.contains("timeout") -> IOException(
+                    if (isRussian) {
+                        "ПК не ответил вовремя. Убедитесь, что мост запущен и QR-код на экране актуален."
+                    } else {
+                        "PC did not respond in time. Make sure the bridge is running and the QR code is current."
+                    }
+                )
+                RAW_SOCKET_ADDR_REGEX.containsMatchIn(raw) || err is ConnectException || err is SocketException -> IOException(
+                    if (isRussian) {
+                        "Не удалось подключиться к ПК. Убедитесь, что мост запущен и есть интернет."
+                    } else {
+                        "Could not reach your PC. Make sure the bridge is running and online."
+                    }
+                )
+                else -> IOException(
+                    if (isRussian) {
+                        "Не удалось подключиться к ПК. Убедитесь, что мост запущен и есть интернет."
+                    } else {
+                        "Could not reach your PC. Make sure the bridge is running and online."
+                    }
+                )
             }
         }
 

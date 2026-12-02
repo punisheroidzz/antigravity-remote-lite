@@ -5,10 +5,9 @@ import https from 'node:https';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AcpManager, type AcpManagerInterface } from './acp-manager.js';
+import { AcpManager, type AcpManagerInterface, type AntigravityStatusDto } from './acp-manager.js';
 import {
   ARTIFACT_ID_REGEX,
   ArtifactPreviewError,
@@ -30,7 +29,7 @@ import {
   isLoopbackHost,
 } from './config.js';
 import { DesktopAppRefresher } from './desktop-reload.js';
-import { GistDiscoveryPublisher } from './discovery.js';
+import { DEFAULT_DISCOVERY_RELAYS, GistDiscoveryPublisher } from './discovery.js';
 import {
   BridgeIdentityStore,
   buildArl2CanonicalString,
@@ -42,8 +41,13 @@ import {
   verifyArl2Signature,
   WS_E2EE_MAX_INNER_BYTES,
   WS_E2EE_MAX_OUTER_BYTES,
+  ZERO_GIST_ID,
   type WsE2eeChannel,
 } from './e2ee.js';
+import {
+  RelayDiscoveryPublisher,
+  type RelayPublisherStatus,
+} from './nostr-relay.js';
 import {
   computeFileSha256,
   downloadVerifiedReleaseAssetToFile,
@@ -213,6 +217,7 @@ export class BridgeServer {
   private readonly sleepInhibitor: SleepInhibitor;
   private readonly desktopRefresher: DesktopAppRefresher;
   private readonly discoveryPublisher: GistDiscoveryPublisher | null;
+  private readonly relayPublisher: RelayDiscoveryPublisher;
   private readonly allowedHosts: Set<string>;
   private readonly clients = new Set<ConnectedClient>();
 
@@ -353,6 +358,16 @@ export class BridgeServer {
       this.config.enableGistDiscovery && !options.disableAdminControl
         ? new GistDiscoveryPublisher(this.config.dataDir)
         : null;
+    const effectiveRelays =
+      this.config.discoveryRelays !== undefined
+        ? this.config.discoveryRelays
+        : isAutomatedTestEnvironment()
+          ? []
+          : [...DEFAULT_DISCOVERY_RELAYS];
+    this.relayPublisher = new RelayDiscoveryPublisher({
+      relayUrls: effectiveRelays,
+      nextCreatedAt: () => this.storage.nextRelayCreatedAt(),
+    });
     this.discoveryUrl = this.discoveryPublisher?.getDiscoveryUrl() ?? null;
     this.allowedHosts = buildAllowedHostSet(this.config);
     if (this.config.tunnelHostname) {
@@ -360,6 +375,10 @@ export class BridgeServer {
         ? this.config.tunnelHostname
         : `https://${this.config.tunnelHostname}`;
       this.redactor.registerEphemeralSecret(this.config.tunnelHostname);
+    }
+    if (this.config.tunnelToken) {
+      // RT-R1-06: Always register named Cloudflare TUNNEL_TOKEN in redactor even for non-standard formats
+      this.redactor.registerEphemeralSecret(this.config.tunnelToken);
     }
 
     const loopbackTiming = resolveLoopbackTestTimingOverrides();
@@ -374,7 +393,11 @@ export class BridgeServer {
       hasRunningTurns: () => this.acpManager.hasRunningTurns(),
       hasLiveSwarm: () => this.swarmWatcher.hasLiveSwarm(),
       hasGistDiscovery: () =>
-        Boolean(this.discoveryPublisher?.getGistId() || this.options.testGistId),
+        Boolean(
+          this.discoveryPublisher?.getGistId() ||
+            this.options.testGistId ||
+            this.relayPublisher.getStatus().acceptedRelays > 0
+        ),
       hasPinnedTunnelHost: () => Boolean(this.config.tunnelHostname?.trim()),
       hasRemoteTunnel: () => Boolean(this.remoteTunnelUrl),
       hasConnectedLanClient: () =>
@@ -401,11 +424,13 @@ export class BridgeServer {
       this.broadcast(this.journal.append('window.closed', { windowId }, windowId));
     });
     this.acpManager.on('chatMessage', (windowId: string, message) => {
-      this.broadcast(this.journal.append('chat.message', { windowId, message }, windowId));
+      const safeMsg = this.fitChatMessagePayloadUnderFrameCap(windowId, message);
+      this.broadcast(this.journal.append('chat.message', { windowId, message: safeMsg }, windowId));
     });
     this.acpManager.on('chatDelta', (windowId: string, messageId: string, role: string, delta: string) => {
+      const safeDelta = this.fitChatDeltaUnderFrameCap(delta);
       this.broadcast(
-        this.journal.append('chat.delta', { windowId, messageId, role, delta }, windowId)
+        this.journal.append('chat.delta', { windowId, messageId, role, delta: safeDelta }, windowId)
       );
     });
     this.acpManager.on('chatTurnEnd', (windowId: string, stopReason: string, error: string | null) => {
@@ -443,10 +468,13 @@ export class BridgeServer {
           return;
         }
       }
-      const wireDto: SwarmStateWireDto = {
-        ...dto,
-        windowId: boundWindowId,
-      };
+      const wireDto: SwarmStateWireDto = this.fitSwarmStatePayloadUnderFrameCap(
+        {
+          ...dto,
+          windowId: boundWindowId,
+        },
+        boundWindowId
+      );
       this.broadcast(this.journal.append('swarm.state', wireDto, boundWindowId ?? dto.swarm.aliasId));
       if (convId && boundWindowId) {
         this.acpManager.notifySwarmChangedForSession(convId);
@@ -587,7 +615,14 @@ export class BridgeServer {
   }
 
   async syncDiscoveryGist(): Promise<string | null> {
-    if (!this.discoveryPublisher || !this.remoteTunnelUrl) return this.discoveryUrl;
+    const canAttemptGist = Boolean(
+      this.discoveryPublisher && this.discoveryPublisher.canAttemptPublish()
+    );
+    const canAttemptRelay = this.relayPublisher.isEnabled();
+    if (!this.remoteTunnelUrl || (!canAttemptGist && !canAttemptRelay)) {
+      return this.discoveryUrl;
+    }
+
     const activeV2Devices: Array<{ deviceId: string; deviceDiscKey: Buffer }> = [];
     for (const dev of this.storage.listDevices()) {
       if (dev.revokedAt !== null || dev.authScheme !== 'ecdsa_p256_v2') continue;
@@ -596,22 +631,52 @@ export class BridgeServer {
         activeV2Devices.push({ deviceId: dev.deviceId, deviceDiscKey: keyBuf });
       }
     }
+
+    // FRT-10: Only increment discovery_seq when at least one discovery channel can actually publish
     const seq = this.storage.nextDiscoverySeq();
     const mk = this.identity.getMasterKey();
     const kLoc = this.identity.getLocatorKey();
+    const lanUrl = this.buildLanUrl();
+    const lanSpkiSha256 = this.lanSpkiSha256;
+    const remoteUrl = this.remoteTunnelUrl;
+
     try {
-      const url = await this.discoveryPublisher.publishV2({
-        remoteUrl: this.remoteTunnelUrl,
-        lanUrl: this.buildLanUrl(),
-        lanSpkiSha256: this.lanSpkiSha256,
-        serverName: this.config.serverName,
-        seq,
-        masterKey: mk,
-        locatorKey: kLoc,
-        activeV2Devices,
-      });
-      if (url) {
-        this.discoveryUrl = url;
+      const gistTask = canAttemptGist
+        ? this.discoveryPublisher!.publishV2({
+            remoteUrl,
+            lanUrl,
+            lanSpkiSha256,
+            serverName: this.config.serverName,
+            seq,
+            masterKey: mk,
+            locatorKey: kLoc,
+            activeV2Devices,
+          }).catch(() => null)
+        : Promise.resolve(null);
+
+      const relayTask = canAttemptRelay
+        ? this.relayPublisher
+            .publishEndpoints({
+              remoteUrl,
+              lanUrl,
+              lanSpkiSha256,
+              seq,
+              serverIdPriv: this.identity.getServerIdPriv(),
+              serverIdPubSpkiB64: this.identity.getServerIdPubSpkiB64(),
+              activeV2Devices,
+              maxDevices: this.config.maxPairedDevices ?? 3,
+              locatorKey: kLoc,
+              includeLocatorSlot: this.identity.hasAccessPassword(),
+              masterKey: mk,
+              keyId: this.identity.getKeyId(),
+              includeBootstrapSlot: this.enrollmentManager.isEnrollmentOpen(),
+            })
+            .catch(() => ({ attemptedRelays: 0, acceptedRelays: 0, eventCount: 0 }))
+        : Promise.resolve({ attemptedRelays: 0, acceptedRelays: 0, eventCount: 0 });
+
+      const [gistUrl] = await Promise.all([gistTask, relayTask]);
+      if (gistUrl) {
+        this.discoveryUrl = gistUrl;
       }
       return this.discoveryUrl;
     } finally {
@@ -619,6 +684,10 @@ export class BridgeServer {
       kLoc.fill(0);
       for (const d of activeV2Devices) d.deviceDiscKey.fill(0);
     }
+  }
+
+  getRelayDiscoveryStatus(): RelayPublisherStatus {
+    return this.relayPublisher.getStatus();
   }
 
   getDiscoveryUrl(): string | null {
@@ -2246,12 +2315,8 @@ export class BridgeServer {
             hasProjectFolder = true;
           } else {
             try {
-              const bridgeInstallDir = path.resolve(
-                path.dirname(fileURLToPath(import.meta.url)),
-                '..',
-                '..'
-              );
-              const repoRootDir = path.resolve(bridgeInstallDir, '..');
+              const { bridgeDir: bridgeInstallDir, installRootDir: repoRootDir } =
+                resolveBridgeInstallPaths(import.meta.url);
               resolvedProjectCwd = resolveQuickChatDirectory(this.config.quickChatDir, {
                 extraDeniedSegments: this.config.extraDeniedSegments,
                 forbiddenDirs: [this.config.dataDir, bridgeInstallDir, repoRootDir],
@@ -2296,8 +2361,8 @@ export class BridgeServer {
 
         if (workspaceFree) {
           try {
-            const bridgeInstallDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-            const repoRootDir = path.resolve(bridgeInstallDir, '..');
+            const { bridgeDir: bridgeInstallDir, installRootDir: repoRootDir } =
+              resolveBridgeInstallPaths(import.meta.url);
             // Safe jail fallback strictly for local PathJail / offline CLI fallback — NEVER passed as workspaceUris to Desktop LS!
             resolvedCwd = resolveQuickChatDirectory(this.config.quickChatDir, {
               extraDeniedSegments: this.config.extraDeniedSegments,
@@ -2701,15 +2766,53 @@ export class BridgeServer {
     }
   }
 
+  private static readonly MAX_WS_BUFFERED_BYTES = 4 * 1024 * 1024;
+
   private sendEnvelope(client: ConnectedClient, envelope: ServerEnvelope): void {
     if (client.ws.readyState !== WebSocket.OPEN) return;
-    const rawJson = JSON.stringify(envelope);
+    if (client.ws.bufferedAmount > BridgeServer.MAX_WS_BUFFERED_BYTES) {
+      // BRG-18: Protect daemon RAM against stalled/slow mobile links by forcing clean reconnect & resume
+      this.cleanupClient(client);
+      try {
+        client.ws.close(1008, 'Client buffer overflow');
+      } catch {}
+      return;
+    }
+
+    let wireEnvelope = envelope;
+    let rawJson = JSON.stringify(wireEnvelope);
+    // FRT-04 / BRG-18: Never pass an oversized (>256 KiB) envelope into encryptFrame(),
+    // which would misclassify oversize as `1000 Rekey required` and cause an infinite resume poison loop!
+    if (Buffer.byteLength(rawJson, 'utf8') > WS_E2EE_MAX_INNER_BYTES) {
+      console.warn(
+        `[ws] Capped oversized envelope type=${envelope.type} seq=${envelope.seq} bytes=${Buffer.byteLength(rawJson, 'utf8')}`
+      );
+      wireEnvelope = {
+        v: 1,
+        seq: envelope.seq,
+        ts: envelope.ts,
+        sessionId: envelope.sessionId,
+        type: 'error',
+        payload: {
+          code: 'FRAME_TRUNCATED',
+          message: 'Event payload exceeded maximum frame size and was truncated.',
+          windowId: envelope.sessionId,
+        },
+      };
+      rawJson = JSON.stringify(wireEnvelope);
+    }
+
     if (client.e2eeRequired) {
       if (!client.e2eeChannel) return; // Never transmit cleartext before E2EE established!
       try {
         const encrypted = client.e2eeChannel.encryptFrame(rawJson);
         client.ws.send(encrypted);
-      } catch {
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err ?? '');
+        if (/exceeds/i.test(msg)) {
+          console.warn(`[ws] Dropped oversized E2EE frame seq=${envelope.seq}: ${msg}`);
+          return;
+        }
         this.cleanupClient(client);
         try {
           client.ws.close(1000, 'Rekey required');
@@ -2739,25 +2842,170 @@ export class BridgeServer {
 
   private static readonly MAX_WS_ENVELOPE_UTF8_BYTES = 220 * 1024;
 
-  private fitSwarmStateUnderFrameCap(dto: SwarmStateWireDto, windowId: string): ServerEnvelope {
-    let deltas = dto.boardDelta;
-    let env = this.journal.makeControlEnvelope(
-      'swarm.state',
-      { ...dto, boardDelta: deltas, windowId },
-      windowId
+  private jsonStringUtf8Bytes(text: string): number {
+    return Buffer.byteLength(JSON.stringify(text), 'utf8');
+  }
+
+  private safeSliceNoLoneSurrogate(text: string, end: number): string {
+    if (end <= 0) return '';
+    if (end >= text.length) return text;
+    let safeEnd = end;
+    const lastCode = text.charCodeAt(safeEnd - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      safeEnd -= 1;
+    }
+    return text.slice(0, safeEnd);
+  }
+
+  /**
+   * RT-R1-04 / RT-R1-05: Truncates `text` so `JSON.stringify(result)` fits strictly within
+   * `maxBytes` UTF-8 bytes (accounting for 2x..6x JSON escaping of `\`, `"`, `\n`, control chars,
+   * and 4-byte UTF-8 characters) while NEVER splitting UTF-16 surrogate pairs.
+   */
+  private truncateUtf8ToBytes(text: string, maxBytes: number, suffix: string): string {
+    if (this.jsonStringUtf8Bytes(text) <= maxBytes) return text;
+    if (maxBytes <= 2) return '';
+    if (this.jsonStringUtf8Bytes(suffix) > maxBytes) return '';
+
+    let lo = 0;
+    let hi = Math.min(text.length, maxBytes);
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = this.safeSliceNoLoneSurrogate(text, mid) + suffix;
+      if (this.jsonStringUtf8Bytes(candidate) <= maxBytes) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return this.safeSliceNoLoneSurrogate(text, lo) + suffix;
+  }
+
+  private fitChatDeltaUnderFrameCap(delta: string): string {
+    const maxDeltaBytes = BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES - 8 * 1024;
+    return this.truncateUtf8ToBytes(delta, maxDeltaBytes, '\n… [truncated]');
+  }
+
+  private fitChatMessagePayloadUnderFrameCap(
+    windowId: string,
+    message: import('./types.js').ChatMessageDto
+  ): import('./types.js').ChatMessageDto {
+    const cap = BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES - 4 * 1024;
+    if (Buffer.byteLength(JSON.stringify({ windowId, message }), 'utf8') <= cap) {
+      return message;
+    }
+
+    let next: import('./types.js').ChatMessageDto = { ...message };
+    // 1. Cap large diff text first
+    if (next.diff) {
+      next = {
+        ...next,
+        diff: {
+          ...next.diff,
+          oldText: this.truncateUtf8ToBytes(next.diff.oldText, 16 * 1024, '\n… [diff truncated]'),
+          newText: this.truncateUtf8ToBytes(next.diff.newText, 16 * 1024, '\n… [diff truncated]'),
+        },
+      };
+    }
+    if (Buffer.byteLength(JSON.stringify({ windowId, message: next }), 'utf8') <= cap) {
+      return next;
+    }
+
+    // 2. Cap thought steps & thought summary if oversized
+    if (Array.isArray(next.thoughtSteps) && next.thoughtSteps.length > 0) {
+      next = {
+        ...next,
+        thoughtSteps: next.thoughtSteps
+          .slice(-24)
+          .map((s) => this.truncateUtf8ToBytes(s, 512, '…')),
+      };
+    }
+    if (
+      typeof next.thoughtSummary === 'string' &&
+      this.jsonStringUtf8Bytes(next.thoughtSummary) > 2048
+    ) {
+      next = {
+        ...next,
+        thoughtSummary: this.truncateUtf8ToBytes(next.thoughtSummary, 2048, '…'),
+      };
+    }
+    if (Buffer.byteLength(JSON.stringify({ windowId, message: next }), 'utf8') <= cap) {
+      return next;
+    }
+
+    // 3. Truncate message text to guarantee total JSON-serialized payload fits strictly under cap
+    const overhead = Buffer.byteLength(
+      JSON.stringify({ windowId, message: { ...next, text: '' } }),
+      'utf8'
     );
+    const textBudget = Math.max(256, cap - overhead - 512);
+    next = {
+      ...next,
+      text: this.truncateUtf8ToBytes(next.text, textBudget, '\n… [truncated to fit frame limit]'),
+    };
+    if (Buffer.byteLength(JSON.stringify({ windowId, message: next }), 'utf8') > cap) {
+      next = {
+        ...next,
+        diff: null,
+        thoughtSteps: [],
+        thoughtSummary: undefined,
+      };
+      const minOverhead = Buffer.byteLength(
+        JSON.stringify({ windowId, message: { ...next, text: '' } }),
+        'utf8'
+      );
+      next = {
+        ...next,
+        text: this.truncateUtf8ToBytes(
+          next.text,
+          Math.max(256, cap - minOverhead - 256),
+          '\n… [truncated to fit frame limit]'
+        ),
+      };
+    }
+    return next;
+  }
+
+  private fitSwarmStatePayloadUnderFrameCap(
+    dto: SwarmStateWireDto,
+    windowId: string | null
+  ): SwarmStateWireDto {
+    const cap = BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES - 4 * 1024;
+    let deltas = dto.boardDelta;
+    let candidate: SwarmStateWireDto = { ...dto, boardDelta: deltas, windowId };
     while (
       deltas.length > 0 &&
-      Buffer.byteLength(JSON.stringify(env), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES
+      Buffer.byteLength(JSON.stringify(candidate), 'utf8') > cap
     ) {
       deltas = deltas.slice(Math.max(1, Math.ceil(deltas.length / 4)));
-      env = this.journal.makeControlEnvelope(
-        'swarm.state',
-        { ...dto, boardDelta: deltas, windowId },
-        windowId
-      );
+      candidate = { ...dto, boardDelta: deltas, windowId };
     }
-    return env;
+    if (Buffer.byteLength(JSON.stringify(candidate), 'utf8') > cap) {
+      candidate = {
+        ...candidate,
+        boardDelta: [],
+        swarm: {
+          ...candidate.swarm,
+          goalLine: this.truncateUtf8ToBytes(candidate.swarm.goalLine, 512, '…'),
+          liveStatusBanner: this.truncateUtf8ToBytes(candidate.swarm.liveStatusBanner, 512, '…'),
+          agents: candidate.swarm.agents.map((a) => ({
+            ...a,
+            assignedTask: this.truncateUtf8ToBytes(a.assignedTask, 512, '…'),
+            liveMicroAction: this.truncateUtf8ToBytes(a.liveMicroAction, 256, '…'),
+          })),
+          hexCells: candidate.swarm.hexCells.map((h) => ({
+            ...h,
+            goal: this.truncateUtf8ToBytes(h.goal, 256, '…'),
+          })),
+        },
+      };
+    }
+    return candidate;
+  }
+
+  private fitSwarmStateUnderFrameCap(dto: SwarmStateWireDto, windowId: string): ServerEnvelope {
+    const fitted = this.fitSwarmStatePayloadUnderFrameCap(dto, windowId);
+    return this.journal.makeControlEnvelope('swarm.state', fitted, windowId);
   }
 
   private makeHelloEnvelope(fullSwarms?: Record<string, SwarmStateWireDto>): ServerEnvelope {
@@ -2904,19 +3152,40 @@ export class BridgeServer {
       }
       if (
         thoughtSummary &&
-        thoughtSummary.length > 256 &&
+        this.jsonStringUtf8Bytes(thoughtSummary) > 256 &&
         Buffer.byteLength(JSON.stringify(snapEnv), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES
       ) {
-        thoughtSummary = thoughtSummary.slice(0, 256);
+        // RT-R1-05: Surrogate-safe JSON-byte truncation prevents splitting UTF-16 emoji pairs
+        thoughtSummary = this.truncateUtf8ToBytes(thoughtSummary, 256, '…');
         snapEnv = rebuildSingle();
       }
-      let maxChars = text.length;
-      while (
-        maxChars > 0 &&
-        Buffer.byteLength(JSON.stringify(snapEnv), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES
-      ) {
-        maxChars = Math.floor(maxChars * 0.65);
-        text = maxChars > 0 ? text.slice(0, maxChars) + suffix : '[truncated]';
+      if (Buffer.byteLength(JSON.stringify(snapEnv), 'utf8') > BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES) {
+        const emptyEnvBytes = Buffer.byteLength(
+          JSON.stringify(
+            this.journal.makeControlEnvelope(
+              'chat.snapshot',
+              {
+                windowId,
+                messages: [
+                  {
+                    ...orig,
+                    text: '',
+                    ...(thoughtSummary !== undefined ? { thoughtSummary } : {}),
+                    ...(thoughtSteps !== undefined ? { thoughtSteps } : {}),
+                    ...(diff !== undefined ? { diff } : {}),
+                  },
+                ],
+              },
+              windowId
+            )
+          ),
+          'utf8'
+        );
+        const textBudget = Math.max(
+          256,
+          BridgeServer.MAX_WS_ENVELOPE_UTF8_BYTES - emptyEnvBytes - 256
+        );
+        text = this.truncateUtf8ToBytes(text, textBudget, suffix);
         snapEnv = rebuildSingle();
       }
     }
@@ -3225,6 +3494,9 @@ export class BridgeServer {
     lanReady: boolean;
     tunnelReady: boolean;
     locatorUri: string | null;
+    discoveryStatus: string;
+    relayStatus: RelayPublisherStatus;
+    antigravityStatus: AntigravityStatusDto;
     devices: Array<{
       deviceId: string;
       deviceName: string;
@@ -3254,7 +3526,8 @@ export class BridgeServer {
       (this.options.testGistId && /^[0-9a-f]{16,64}$/i.test(this.options.testGistId.trim())
         ? this.options.testGistId.trim().toLowerCase()
         : null);
-    if (rawGistId && !/^0+$/.test(rawGistId)) {
+    const hasRealGist = Boolean(rawGistId && !/^0+$/.test(rawGistId));
+    if (hasRealGist) {
       const gistOwner =
         this.discoveryPublisher?.getGistOwner() ??
         (this.discoveryPublisher
@@ -3262,7 +3535,7 @@ export class BridgeServer {
           : null);
       try {
         locatorUri = buildLocatorUriV3({
-          gistId: rawGistId,
+          gistId: rawGistId!,
           gistOwner: gistOwner ?? '',
           kLoc: this.identity.getLocatorKeyB64Url(),
           serverIdPub: this.identity.getServerIdPubSpkiB64(),
@@ -3270,7 +3543,32 @@ export class BridgeServer {
       } catch {
         locatorUri = null;
       }
+    } else if (this.relayPublisher.isEnabled() || this.remoteTunnelUrl) {
+      // v1.0.8: Zero-config eternal relay discovery allows arl-loc:// password login WITHOUT gh CLI!
+      try {
+        locatorUri = buildLocatorUriV3({
+          gistId: ZERO_GIST_ID,
+          gistOwner: '',
+          kLoc: this.identity.getLocatorKeyB64Url(),
+          serverIdPub: this.identity.getServerIdPubSpkiB64(),
+          remoteUrl: this.remoteTunnelUrl,
+        });
+      } catch {
+        locatorUri = null;
+      }
     }
+
+    const relayStatus = this.relayPublisher.getStatus();
+    const discoveryStatus = this.config.tunnelHostname
+      ? 'static_tunnel'
+      : hasRealGist
+        ? 'gist_ready'
+        : relayStatus.enabled
+          ? 'relay_ready'
+          : (this.discoveryPublisher?.getHealthState() ?? 'disabled');
+    const antigravityStatus: AntigravityStatusDto = this.acpManager.getAntigravityStatus
+      ? this.acpManager.getAntigravityStatus()
+      : { desktopConnected: false, desktopLsVersion: null, agyAvailable: false, mode: 'not_detected' };
 
     return {
       setupUri,
@@ -3286,6 +3584,9 @@ export class BridgeServer {
       lanReady: Boolean(this.buildLanUrl()),
       tunnelReady: Boolean(this.remoteTunnelUrl),
       locatorUri,
+      discoveryStatus,
+      relayStatus,
+      antigravityStatus,
       devices,
     };
   }
@@ -3367,6 +3668,7 @@ export class BridgeServer {
           this.passwordLoginManager.clearPendingChallenges();
           this.passwordLoginManager.resetLockout('admin-api');
           this.storage.appendAudit('auth.v3_password_updated', 'operator', `kdfIter=${resSet.kdfIter}`);
+          void this.syncDiscoveryGist().catch(() => {});
           this.sendJson(res, 200, {
             ok: true,
             hasPassword: true,
@@ -3461,15 +3763,17 @@ export class BridgeServer {
         const needsInitialGist =
           Boolean(this.discoveryPublisher) &&
           !this.discoveryPublisher?.getGistId() &&
+          this.discoveryPublisher!.canAttemptPublish() &&
           Boolean(this.remoteTunnelUrl);
 
         if (forceRefresh) {
+          this.discoveryPublisher?.resetBackoff();
           if (this.ensureTunnelHealthyHook) {
             await this.ensureTunnelHealthyHook({ force: true }).catch(() => {});
           }
           await this.syncDiscoveryGist().catch(() => {});
         } else if (isPoll) {
-          // v1.0.7: Background 2.5s TUI poll MUST NOT probe/disturb live cloudflared or hammer Gist API.
+          // v1.0.8 (FRT-10): Background 2.5s TUI poll MUST NOT probe cloudflared or spawn gh.exe during cooldown!
           if (needsInitialGist) {
             void this.syncDiscoveryGist().catch(() => {});
           }
@@ -3480,7 +3784,7 @@ export class BridgeServer {
           await this.syncDiscoveryGist().catch(() => {});
         } else {
           // Respond in <30ms so the native Windows Setup Card appears instantaneously,
-          // while verifying tunnel health (throttled) & refreshing Gist in the background!
+          // while verifying tunnel health (throttled) & refreshing discovery in the background!
           void (async () => {
             if (this.ensureTunnelHealthyHook) {
               await this.ensureTunnelHealthyHook().catch(() => {});
@@ -3521,6 +3825,7 @@ export class BridgeServer {
           this.enrollmentManager.openEnrollmentWindow(
             typeof body.windowMs === 'number' ? body.windowMs : 15 * 60 * 1000
           );
+          void this.syncDiscoveryGist().catch(() => {});
         } else if (body.open === false) {
           this.enrollmentManager.lockEnrollmentWindow();
         }

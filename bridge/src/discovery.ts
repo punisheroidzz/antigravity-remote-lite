@@ -10,8 +10,27 @@ import {
   deriveDeviceDiscoveryKeyV2,
   deriveLocatorDiscoveryKeyV3,
   deriveMasterKeyId,
+  writeFileAtomicWithRetrySync,
 } from './e2ee.js';
 import type { PairedDeviceRecord } from './types.js';
+
+export const DEFAULT_DISCOVERY_RELAYS: readonly string[] = [
+  'wss://nos.lol',
+  'wss://relay.primal.net',
+  'wss://nostr.mom',
+  'wss://nostr.oxtr.dev',
+  'wss://relay.snort.social',
+  'wss://offchain.pub',
+];
+
+export type DiscoveryHealthState =
+  | 'ready'
+  | 'idle'
+  | 'gh_missing'
+  | 'gh_unauthenticated'
+  | 'api_error';
+
+const GH_UNAVAILABLE_COOLDOWN_MS = 5 * 60_000;
 
 export interface EncryptedDiscoverySlot {
   s: string; // 16-hex anonymized slot ID
@@ -71,9 +90,18 @@ export function isSafeDiscoveryRemoteUrl(rawUrl: string, pinnedCustomHost?: stri
     if (u.port && u.port !== '443') return false;
     if ((u.pathname && u.pathname !== '/') || u.search || u.hash) return false;
     const host = u.hostname.toLowerCase();
-    if (TRYCLOUDFLARE_HOST_REGEX.test(host)) return true;
-    if (pinnedCustomHost && host === pinnedCustomHost.trim().toLowerCase()) return true;
-    return false;
+    // RT-R1-07: When pinnedCustomHost is configured, strictly enforce ONLY that exact host (no *.trycloudflare.com fallback!)
+    const pinned = pinnedCustomHost
+      ? pinnedCustomHost
+          .trim()
+          .toLowerCase()
+          .replace(/^https?:\/\//, '')
+          .replace(/\/.*$/, '')
+      : '';
+    if (pinned) {
+      return host === pinned;
+    }
+    return TRYCLOUDFLARE_HOST_REGEX.test(host);
   } catch {
     return false;
   }
@@ -409,7 +437,11 @@ function runGhApiJson(args: string[], inputFilePath: string): Promise<string> {
       { windowsHide: true, timeout: 15_000 },
       (err, stdout, stderr) => {
         if (err) {
-          reject(new Error(stderr?.trim() || err.message));
+          const wrapped = new Error(stderr?.trim() || err.message) as NodeJS.ErrnoException;
+          if ((err as NodeJS.ErrnoException).code) {
+            wrapped.code = (err as NodeJS.ErrnoException).code;
+          }
+          reject(wrapped);
           return;
         }
         resolve(stdout);
@@ -450,19 +482,27 @@ function extractOwnerLoginFromGistJson(rawJson: string): string | null {
 export class GistDiscoveryPublisher {
   private readonly metaPath: string;
   private readonly ghApiJsonRunner: (args: string[], inputFilePath: string) => Promise<string>;
+  private readonly cooldownMs: number;
   private gistId: string | null = null;
   private gistOwner: string | null = null;
+  private healthState: DiscoveryHealthState = 'idle';
+  private backoffUntilMs = 0;
   private publishChain: Promise<unknown> = Promise.resolve();
 
   constructor(
     private readonly dataDir: string,
     options?: {
       ghApiJsonRunner?: (args: string[], inputFilePath: string) => Promise<string>;
+      cooldownMs?: number;
     }
   ) {
     this.metaPath = path.join(dataDir, 'discovery.json');
     this.ghApiJsonRunner = options?.ghApiJsonRunner ?? runGhApiJson;
+    this.cooldownMs = options?.cooldownMs ?? GH_UNAVAILABLE_COOLDOWN_MS;
     this.loadExistingMeta();
+    if (this.gistId) {
+      this.healthState = 'ready';
+    }
   }
 
   private enqueuePublish<T>(task: () => Promise<T>): Promise<T> {
@@ -478,7 +518,7 @@ export class GistDiscoveryPublisher {
     try {
       if (!fs.existsSync(this.metaPath)) return;
       const raw = JSON.parse(fs.readFileSync(this.metaPath, 'utf8')) as Partial<StoredDiscoveryMeta>;
-      if (typeof raw.gistId === 'string' && /^[0-9a-f]{16,64}$/i.test(raw.gistId.trim())) {
+      if (typeof raw.gistId === 'string' && /^[0-9a-f]{16,64}$/i.test(raw.gistId.trim()) && !/^0+$/.test(raw.gistId.trim())) {
         this.gistId = raw.gistId.trim().toLowerCase();
       }
       if (typeof raw.gistOwner === 'string' && /^[A-Za-z0-9-]{1,64}$/.test(raw.gistOwner.trim())) {
@@ -493,7 +533,7 @@ export class GistDiscoveryPublisher {
     const meta: StoredDiscoveryMeta = this.gistOwner
       ? { gistId: this.gistId, gistOwner: this.gistOwner }
       : { gistId: this.gistId };
-    fs.writeFileSync(this.metaPath, JSON.stringify(meta), { mode: 0o600 });
+    writeFileAtomicWithRetrySync(this.metaPath, JSON.stringify(meta), { mode: 0o600 });
   }
 
   getGistId(): string | null {
@@ -502,6 +542,43 @@ export class GistDiscoveryPublisher {
 
   getGistOwner(): string | null {
     return this.gistOwner;
+  }
+
+  getHealthState(): DiscoveryHealthState {
+    if (this.gistId) return 'ready';
+    return this.healthState;
+  }
+
+  isInCooldown(now = Date.now()): boolean {
+    return !this.gistId && now < this.backoffUntilMs;
+  }
+
+  canAttemptPublish(now = Date.now()): boolean {
+    return Boolean(this.gistId) || now >= this.backoffUntilMs;
+  }
+
+  resetBackoff(): void {
+    this.backoffUntilMs = 0;
+  }
+
+  private classifyGhFailure(err: unknown): DiscoveryHealthState {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    if (code === 'ENOENT' || /spawn gh ENOENT|not recognized|cannot find the file/i.test(msg)) {
+      return 'gh_missing';
+    }
+    if (/not logged in|gh auth login|401|Requires authentication|Bad credentials|HTTP 401/i.test(msg)) {
+      return 'gh_unauthenticated';
+    }
+    return 'api_error';
+  }
+
+  private recordGhFailure(err: unknown): void {
+    const state = this.classifyGhFailure(err);
+    this.healthState = state;
+    if (!this.gistId && (state === 'gh_missing' || state === 'gh_unauthenticated')) {
+      this.backoffUntilMs = Date.now() + this.cooldownMs;
+    }
   }
 
   async resolveGistOwner(): Promise<string | null> {
@@ -525,6 +602,7 @@ export class GistDiscoveryPublisher {
 
   private async ensureGistExists(initialContent: string): Promise<string | null> {
     if (this.gistId) return this.gistId;
+    if (this.isInCooldown()) return null;
     fs.mkdirSync(this.dataDir, { recursive: true });
     const tmpReqPath = path.join(
       this.dataDir,
@@ -541,15 +619,19 @@ export class GistDiscoveryPublisher {
       fs.writeFileSync(tmpReqPath, JSON.stringify(createBody), 'utf8');
       const out = await this.ghApiJsonRunner(['api', '--method', 'POST', '/gists'], tmpReqPath);
       const parsed = JSON.parse(out) as { id?: unknown };
-      if (typeof parsed.id === 'string' && /^[0-9a-f]{16,64}$/i.test(parsed.id)) {
+      if (typeof parsed.id === 'string' && /^[0-9a-f]{16,64}$/i.test(parsed.id) && !/^0+$/.test(parsed.id)) {
         this.gistId = parsed.id.toLowerCase();
+        this.healthState = 'ready';
+        this.backoffUntilMs = 0;
         const owner = extractOwnerLoginFromGistJson(out);
         if (owner) this.gistOwner = owner;
         this.persistMeta();
         return this.gistId;
       }
+      this.healthState = 'api_error';
       return null;
-    } catch {
+    } catch (err) {
+      this.recordGhFailure(err);
       return null;
     } finally {
       try {

@@ -23,6 +23,8 @@ import {
   generateX25519Keypair,
   signLoginServerTranscriptV3,
   validateEcP256SpkiPublicKey,
+  writeFileAtomicWithRetrySync,
+  ZERO_GIST_ID,
   type BridgeIdentityStore,
 } from './e2ee.js';
 import type { BridgeStorage } from './storage.js';
@@ -356,8 +358,10 @@ const WINDOWS_GENERIC_TOAST_PS_SCRIPT = [
 ].join('\n');
 
 /**
- * Detects automated test runners (`node --test`, Vitest, Jest, NODE_ENV=test, or explicit override)
- * so Windows desktop toast notifications never pop up during automated test runs.
+ * Detects automated test runners (`node --test`, Vitest, Jest, NODE_ENV=test, or explicit `ARL_TEST_MODE=1`)
+ * so unit/integration tests stay isolated from live external services and OS UI.
+ * FRT-14: Strictly decoupled from `ARL_DISABLE_TOAST` / `ARL_SUPPRESS_TOASTS` so disabling desktop
+ * toast notifications never silently disables auto-updates, cloudflared bootstrap, or clipboard copy.
  */
 export function isAutomatedTestEnvironment(overrides?: {
   env?: NodeJS.ProcessEnv;
@@ -367,7 +371,7 @@ export function isAutomatedTestEnvironment(overrides?: {
   const env = overrides?.env ?? process.env;
   const argv = overrides?.argv ?? process.argv;
   const execArgv = overrides?.execArgv ?? process.execArgv;
-  if (env.ARL_DISABLE_TOAST === '1' || env.ARL_SUPPRESS_TOASTS === '1') return true;
+  if (env.ARL_TEST_MODE === '1') return true;
   if (env.VITEST) return true;
   if (env.NODE_ENV === 'test') return true;
   if (env.NODE_TEST_CONTEXT) return true;
@@ -386,11 +390,21 @@ export function isAutomatedTestEnvironment(overrides?: {
   return false;
 }
 
+export function isToastSuppressed(overrides?: {
+  env?: NodeJS.ProcessEnv;
+  argv?: string[];
+  execArgv?: string[];
+}): boolean {
+  const env = overrides?.env ?? process.env;
+  if (env.ARL_DISABLE_TOAST === '1' || env.ARL_SUPPRESS_TOASTS === '1') return true;
+  return isAutomatedTestEnvironment(overrides);
+}
+
 /**
  * Non-blocking sanitized Windows Toast notification (RT-P2-01 safe: passes text strictly via env + XML Escape/InnerText).
  */
 export function fireWindowsSecurityToast(message: string): void {
-  if (process.platform !== 'win32' || isAutomatedTestEnvironment()) return;
+  if (process.platform !== 'win32' || isToastSuppressed()) return;
   const safeMsg = String(message || '')
     .replace(/[\u0000-\u001F\u007F\u2018-\u201F\u2032-\u2037<>&"'`]/g, '')
     .trim()
@@ -425,7 +439,7 @@ export function fireWindowsSecurityToast(message: string): void {
  * RT-P2-01: Never interpolates untrusted deviceName into PowerShell -Command; passes strictly via env + XML Escape/InnerText.
  */
 export function fireWindowsEnrollmentToast(deviceName: string): void {
-  if (process.platform !== 'win32' || isAutomatedTestEnvironment()) return;
+  if (process.platform !== 'win32' || isToastSuppressed()) return;
   const safeName = normalizePairingDeviceName(deviceName).replace(/[<>&"'`]/g, '');
   try {
     execFile(
@@ -1207,8 +1221,26 @@ export type LoginFinishOutcomeV3 =
       oldestDeviceName?: string;
     };
 
+const LOGIN_V3_FINISH_CACHE_TTL_MS = 15_000;
+const LOGIN_V3_FINISH_CACHE_MAX = 32;
+
+interface CompletedLoginFinishEntry {
+  reqDigest: Buffer;
+  expiresAt: number;
+  response: {
+    iv: string;
+    ct: string;
+    deviceId: string;
+    deviceName: string;
+    evictedDeviceId: string | null;
+    legacyRevokedCount: number;
+  };
+}
+
 export class PasswordLoginManager {
   private readonly pendingChallenges = new Map<string, PendingLoginChallengeV3>();
+  private readonly completedFinishCache = new Map<string, CompletedLoginFinishEntry>();
+  private finishCacheEpoch = 0;
   private readonly seenInitNonces = new Map<string, number>();
   private bucketTokens = LOGIN_V3_TOKEN_BUCKET_PER_SEC;
   private bucketLastRefillMs = Date.now();
@@ -1244,6 +1276,17 @@ export class PasswordLoginManager {
       ch.kReqWrap.fill(0);
     }
     this.pendingChallenges.clear();
+    // RT-R1-11: Bump epoch so any in-flight handleLoginFinish awaiting syncDiscovery() never repopulates cache
+    this.finishCacheEpoch += 1;
+    this.completedFinishCache.clear();
+  }
+
+  private sweepCompletedFinishCache(now: number): void {
+    for (const [id, entry] of this.completedFinishCache.entries()) {
+      if (now > entry.expiresAt) {
+        this.completedFinishCache.delete(id);
+      }
+    }
   }
 
   resetLockout(actor: string): void {
@@ -1344,11 +1387,33 @@ export class PasswordLoginManager {
     }
 
     const kLoc = this.identity.getLocatorKey();
-    const kGate = deriveLoginGateKeyV3(kLoc, gistId);
+    const kGatePrimary = deriveLoginGateKeyV3(kLoc, gistId);
+    const expectedGatePrimary = computeLoginAppGateV3(
+      kGatePrimary,
+      body.cPub,
+      body.clientNonce,
+      body.ts
+    );
+    kGatePrimary.fill(0);
+    const matchesPrimary = constantTimeEqualString(body.appGate, expectedGatePrimary);
+
+    // v1.0.8: Also accept ZERO_GIST_ID gate in constant time so relay-only arl-loc:// locators
+    // continue working seamlessly even if GitHub Gist sync is later enabled on the same PC.
+    let matchesZero = false;
+    if (gistId.trim().toLowerCase() !== ZERO_GIST_ID) {
+      const kGateZero = deriveLoginGateKeyV3(kLoc, ZERO_GIST_ID);
+      const expectedGateZero = computeLoginAppGateV3(
+        kGateZero,
+        body.cPub,
+        body.clientNonce,
+        body.ts
+      );
+      kGateZero.fill(0);
+      matchesZero = constantTimeEqualString(body.appGate, expectedGateZero);
+    }
     kLoc.fill(0);
-    const expectedGate = computeLoginAppGateV3(kGate, body.cPub, body.clientNonce, body.ts);
-    kGate.fill(0);
-    if (!constantTimeEqualString(body.appGate, expectedGate)) {
+
+    if (!matchesPrimary && !matchesZero) {
       return { ok: false, status: 404, bareNotFound: true, code: 'NOT_FOUND', message: '' };
     }
 
@@ -1492,11 +1557,32 @@ export class PasswordLoginManager {
       return { ok: false, status: 404, bareNotFound: true, code: 'NOT_FOUND', message: '' };
     }
 
+    this.sweepCompletedFinishCache(now);
     const ch = this.pendingChallenges.get(body.challengeId);
     // Strictly single-use: delete immediately regardless of outcome!
     this.pendingChallenges.delete(body.challengeId);
 
     if (!ch) {
+      // BRG-14: 15-second idempotency cache for dropped LTE/tunnel responses on /api/auth/login/finish
+      const cached = this.completedFinishCache.get(body.challengeId);
+      if (cached && now <= cached.expiresAt) {
+        const reqDigest = crypto
+          .createHash('sha256')
+          .update(`${body.challengeId}|${body.iv}:${body.ct}`, 'utf8')
+          .digest();
+        if (
+          reqDigest.length === cached.reqDigest.length &&
+          crypto.timingSafeEqual(reqDigest, cached.reqDigest)
+        ) {
+          if (this.storage.isDeviceActive(cached.response.deviceId)) {
+            return {
+              ok: true,
+              data: { ...cached.response },
+            };
+          }
+          this.completedFinishCache.delete(body.challengeId);
+        }
+      }
       // RT-V3-P4-03: Unknown challengeId returns bare 404 (matches login/init scanner stealth)
       return { ok: false, status: 404, bareNotFound: true, code: 'NOT_FOUND', message: '' };
     }
@@ -1723,6 +1809,9 @@ export class PasswordLoginManager {
         }
       }
 
+      // RT-R1-11: Capture epoch before awaiting syncDiscovery so clearPendingChallenges() during password change/clear
+      // prevents a stale mid-flight finish from populating completedFinishCache.
+      const finishEpoch = this.finishCacheEpoch;
       const synced = await ctx.syncDiscovery();
       const respPlain: EnrollFinishPlainResponse = {
         deviceId,
@@ -1753,16 +1842,35 @@ export class PasswordLoginManager {
         fireWindowsEnrollmentToast(deviceName);
       }
 
+      const finishData = {
+        iv: encryptedResp.iv,
+        ct: encryptedResp.ct,
+        deviceId,
+        deviceName,
+        evictedDeviceId,
+        legacyRevokedCount,
+      };
+
+      // Cache successful finish response for 15s (max 32 entries) so transient LTE retries recover cleanly
+      if (finishEpoch === this.finishCacheEpoch && this.storage.isDeviceActive(deviceId)) {
+        while (this.completedFinishCache.size >= LOGIN_V3_FINISH_CACHE_MAX) {
+          const oldestKey = this.completedFinishCache.keys().next().value;
+          if (oldestKey === undefined) break;
+          this.completedFinishCache.delete(oldestKey);
+        }
+        this.completedFinishCache.set(ch.challengeId, {
+          reqDigest: crypto
+            .createHash('sha256')
+            .update(`${body.challengeId}|${body.iv}:${body.ct}`, 'utf8')
+            .digest(),
+          expiresAt: now + LOGIN_V3_FINISH_CACHE_TTL_MS,
+          response: { ...finishData },
+        });
+      }
+
       return {
         ok: true,
-        data: {
-          iv: encryptedResp.iv,
-          ct: encryptedResp.ct,
-          deviceId,
-          deviceName,
-          evictedDeviceId,
-          legacyRevokedCount,
-        },
+        data: finishData,
       };
     } finally {
       ch.dh.fill(0);
@@ -1949,20 +2057,52 @@ export interface LanTlsBundle {
   lanSpkiSha256: string;
 }
 
+function validateLanTlsPair(keyPem: string, certPem: string): { x509: crypto.X509Certificate } {
+  const x509 = new crypto.X509Certificate(certPem);
+  const privKey = crypto.createPrivateKey(keyPem);
+  const derivedPubSpki = crypto.createPublicKey(privKey).export({ type: 'spki', format: 'der' });
+  const certPubSpki = x509.publicKey.export({ type: 'spki', format: 'der' });
+  if (!Buffer.from(derivedPubSpki).equals(Buffer.from(certPubSpki))) {
+    throw new Error('LAN TLS private key does not match certificate public key.');
+  }
+  const validToMs = Date.parse(x509.validTo);
+  if (!Number.isFinite(validToMs) || validToMs <= Date.now() + 7 * 24 * 60 * 60 * 1000) {
+    throw new Error('LAN TLS certificate is expired or nearing expiry.');
+  }
+  return { x509 };
+}
+
 /**
  * Loads or generates a self-signed LAN TLS certificate and computes its exact
  * SPKI SHA-256 fingerprint (`sha256/<base64>`) for `lanHttpClient` single-cert pinning (RT-05).
+ * FRT-06: Validates existing PEMs (X509Certificate + private key match + expiry) inside try/catch
+ * and atomically regenerates if 0-byte, truncated, corrupted, mismatched, or expired.
  */
 export function ensureLanTlsCert(dataDir: string, lanIp?: string): LanTlsBundle {
   const keyPath = path.join(dataDir, 'lan-tls.key');
   const certPath = path.join(dataDir, 'lan-tls.crt');
-  let keyPem: string;
-  let certPem: string;
+  let keyPem = '';
+  let certPem = '';
+  let validX509: crypto.X509Certificate | null = null;
 
   if (fs.existsSync(keyPath) && fs.existsSync(certPath)) {
-    keyPem = fs.readFileSync(keyPath, 'utf8');
-    certPem = fs.readFileSync(certPath, 'utf8');
-  } else {
+    try {
+      const candidateKey = fs.readFileSync(keyPath, 'utf8');
+      const candidateCert = fs.readFileSync(certPath, 'utf8');
+      if (candidateKey.trim() && candidateCert.trim()) {
+        const checked = validateLanTlsPair(candidateKey, candidateCert);
+        keyPem = candidateKey;
+        certPem = candidateCert;
+        validX509 = checked.x509;
+      }
+    } catch (err) {
+      console.warn(
+        `[security] Existing LAN TLS certificate/key invalid (${(err as Error).message}); regenerating atomically.`
+      );
+    }
+  }
+
+  if (!validX509) {
     const altNames: { type: number; value?: string; ip?: string }[] = [
       { type: 2, value: 'localhost' },
       { type: 7, ip: '127.0.0.1' },
@@ -1981,12 +2121,12 @@ export function ensureLanTlsCert(dataDir: string, lanIp?: string): LanTlsBundle 
     );
     keyPem = pems.private;
     certPem = pems.cert;
-    fs.writeFileSync(keyPath, keyPem, { mode: 0o600 });
-    fs.writeFileSync(certPath, certPem, { mode: 0o644 });
+    validX509 = new crypto.X509Certificate(certPem);
+    writeFileAtomicWithRetrySync(keyPath, keyPem, { mode: 0o600 });
+    writeFileAtomicWithRetrySync(certPath, certPem, { mode: 0o644 });
   }
 
-  const x509 = new crypto.X509Certificate(certPem);
-  const spkiDer = x509.publicKey.export({ type: 'spki', format: 'der' });
+  const spkiDer = validX509.publicKey.export({ type: 'spki', format: 'der' });
   const lanSpkiSha256 = `sha256/${crypto.createHash('sha256').update(spkiDer).digest('base64')}`;
 
   return { keyPem, certPem, lanSpkiSha256 };

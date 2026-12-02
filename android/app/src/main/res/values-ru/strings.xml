@@ -88,7 +88,7 @@
 
     <!-- APK Installer -->
     <string name="apk_error_missing">Файл обновления не найден</string>
-    <string name="apk_error_unknown_sources">Разрешите установку обновлений и нажмите «Проверить обновление APK» ещё раз</string>
+    <string name="apk_error_unknown_sources">Разрешите установку обновлений — после возврата в приложение установка продолжится автоматически</string>
     <string name="apk_error_prepare">Не удалось подготовить установку APK</string>
     <string name="apk_error_launch">Не удалось запустить установщик Android</string>
 
@@ -280,4 +280,15 @@
     <string name="chat_lightbox_counter">%1$d из %2$d</string>
     <string name="chat_cd_prev_photo">Предыдущее фото</string>
     <string name="chat_cd_next_photo">Следующее фото</string>
+
+    <!-- v1.0.8 Onboarding, Queue, Share, Updater & Preview Reliability -->
+    <string name="pairing_scanner_loading_pct">Загружаем модуль QR-сканера… %1$d%%</string>
+    <string name="pairing_scanner_gms_missing">Сервисы Google Play недоступны на этом устройстве. Нажмите «Вставить ключ из буфера».</string>
+    <string name="pairing_clipboard_corrupted_key">Ключ в буфере обмена повреждён или скопирован не полностью. Скопируйте его с ПК ещё раз.</string>
+    <string name="vm_err_held_queue_full">Очередь заполнена (максимум %1$d сообщений). Дождитесь ответа или отправьте одно сейчас.</string>
+    <string name="share_err_not_paired">Сначала подключите приложение к ПК, чтобы делиться фото</string>
+    <string name="vm_update_downloading_pct">Скачиваем v%1$s… %2$d%%</string>
+    <string name="artifact_webview_unavailable_title">Системный WebView недоступен</string>
+    <string name="artifact_webview_unavailable_body">Компонент Android System WebView сейчас обновляется или отключён. Попробуйте открыть превью чуть позже.</string>
+    <string name="chat_photo_tap_retry">Фото на ПК · повторить</string>
 </resources>

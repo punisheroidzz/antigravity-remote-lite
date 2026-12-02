@@ -204,6 +204,9 @@ export interface BridgeConfig {
   watchAllowlist: string[];
   allowedHosts: string[];
   tunnelHostname?: string;
+  tunnelToken?: string;
+  discoveryRelays?: string[];
+  antigravityInstallDir?: string;
   allowRemoteAuto: boolean;
   allowRemoteTurbo: boolean;
   turboTtlMs: number;

@@ -42,6 +42,7 @@ import app.antigravity.remote.network.LanPongResponseDto
 import app.antigravity.remote.network.LanProbeRequestDto
 import app.antigravity.remote.network.LanRendezvous
 import app.antigravity.remote.security.E2eeCrypto
+import app.antigravity.remote.security.RelayDiscoveryClient
 import app.antigravity.remote.security.SecuritySanitizer
 import app.antigravity.remote.security.TunnelDiscovery
 import app.antigravity.remote.swarm.SwarmHiveUiState
@@ -63,6 +64,7 @@ import app.antigravity.remote.viewmodel.AppTab
 import app.antigravity.remote.viewmodel.ArtifactPreviewLruCache
 import app.antigravity.remote.viewmodel.ArtifactPreviewSheetState
 import app.antigravity.remote.viewmodel.BiometricRelockSuppression
+import app.antigravity.remote.viewmodel.MAX_HELD_PROMPTS_PER_WINDOW
 import app.antigravity.remote.viewmodel.MAX_STAGED_ATTACHMENTS
 import app.antigravity.remote.viewmodel.MainUiState
 import app.antigravity.remote.viewmodel.PROJECT_FILTER_ALL
@@ -71,6 +73,8 @@ import app.antigravity.remote.viewmodel.appendStagedAttachments
 import app.antigravity.remote.viewmodel.applyChatDeltaToMessages
 import app.antigravity.remote.viewmodel.bumpWindowAndSort
 import app.antigravity.remote.viewmodel.canSendPromptNow
+import app.antigravity.remote.viewmodel.deduplicateMessagesKeepingLatest
+import app.antigravity.remote.viewmodel.deduplicatePermissions
 import app.antigravity.remote.viewmodel.deriveProjectsWithLiveCounts
 import app.antigravity.remote.viewmodel.deriveWindowLastActivityMs
 import app.antigravity.remote.viewmodel.extractCleanNotificationPreview
@@ -2479,9 +2483,20 @@ class WireModelsAndSecurityTest {
         val badVerJson = """{"v":2,"gistId":"$gistId","gistOwner":"$gistOwner","kLoc":"$kLoc","serverIdPub":"$serverIdPub"}"""
         assertNull(DiscoveryBundleParser.parseLocatorUri("arl-loc://${E2eeCrypto.b64UrlEncode(badVerJson.toByteArray(StandardCharsets.UTF_8))}"))
 
-        // RT-V1-03: All-zero gistId, oversized SPKI, and secp384r1 / secp521r1 curves MUST be rejected
-        val allZeroGistJson = """{"v":3,"gistId":"${"0".repeat(32)}","gistOwner":"$gistOwner","kLoc":"$kLoc","serverIdPub":"$serverIdPub"}"""
-        assertNull(DiscoveryBundleParser.parse(allZeroGistJson))
+        // v1.0.8 Zero-Config Relay Discovery: exact 32-zero synthetic placeholder gistId is accepted
+        // with hasRealGist=false & empty discoveryUrl (never calls GitHub API), while malformed/short
+        // gistIds, oversized SPKI, and secp384r1 / secp521r1 curves MUST still be rejected.
+        val allZeroGistJson = """{"v":3,"gistId":"${"0".repeat(32)}","gistOwner":"","kLoc":"$kLoc","serverIdPub":"$serverIdPub"}"""
+        val relayOnlyBundle = DiscoveryBundleParser.parse(allZeroGistJson)
+        assertNotNull(relayOnlyBundle)
+        assertFalse(relayOnlyBundle!!.hasRealGist)
+        assertEquals("", relayOnlyBundle.discoveryUrl)
+        assertNull(relayOnlyBundle.coldStartRawFallbackUrl)
+        assertFalse(SecuritySanitizer.isSafeDiscoveryGistUrl("https://api.github.com/gists/${"0".repeat(32)}"))
+        assertNull(TunnelDiscovery.extractGistId("https://api.github.com/gists/${"0".repeat(32)}"))
+
+        val shortZeroGistJson = """{"v":3,"gistId":"${"0".repeat(16)}","gistOwner":"","kLoc":"$kLoc","serverIdPub":"$serverIdPub"}"""
+        assertNull(DiscoveryBundleParser.parse(shortZeroGistJson))
 
         for (wrongCurve in listOf("secp384r1", "secp521r1")) {
             val kpg = KeyPairGenerator.getInstance("EC")
@@ -3116,5 +3131,522 @@ class WireModelsAndSecurityTest {
                 BridgeClient.isTransientEnrollHttpStatus(nonTransientCode)
             )
         }
+    }
+
+    @Test
+    fun v108RelayDiscoveryCrossLanguageVectorAndReplayGuards() {
+        // Exact default public WSS relays contract (matching Bridge)
+        assertEquals(
+            listOf(
+                "wss://nos.lol",
+                "wss://relay.primal.net",
+                "wss://nostr.mom",
+                "wss://nostr.oxtr.dev",
+                "wss://relay.snort.social",
+                "wss://offchain.pub"
+            ),
+            TunnelDiscovery.DEFAULT_DISCOVERY_RELAYS
+        )
+
+        // Exact cross-language deterministic ARL Relay Discovery v1 vector from Bridge (#14)
+        val ikmB64Url = "ABEiM0RVZneImaq7zN3u_xAhMkNUZXaHmKm6y9zt_g8"
+        val ikmBytes = E2eeCrypto.fromHex("00112233445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f")
+        assertEquals(ikmB64Url, E2eeCrypto.b64UrlEncode(ikmBytes))
+        val serverIdPubSpkiB64 =
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpezXEXex9F+05NnwV1KSl1j6aflbdr7ld5rh1k5gLKtmmT5uP0bmjofek3iGyxyZYj4RPEgPHW9OvWM6kw/Tgg=="
+        val deviceId = "dev_0123456789abcdef"
+        val keyId = "a1b2c3d4e5f60718"
+
+        val devSlot = RelayDiscoveryClient.deriveDevSlot(ikmB64Url, serverIdPubSpkiB64, deviceId)
+        assertNotNull(devSlot)
+        assertEquals("arl-relay-v1|dev|dev_0123456789abcdef", devSlot!!.domain)
+        assertEquals("9840076b47a1c0b0b9cbc1b58168259b33275c7e6ca7c8ef27e447cd39570b5a", devSlot.pubKeyHex)
+        assertEquals("2272ab0ad204a999fbf9cd57a76cd87e", devSlot.dTagHex)
+        assertEquals(
+            "93964f3ed245054aca5cae4162ae37914954bdefc0c11439afc7298c997e9375",
+            E2eeCrypto.toLowerHex(devSlot.aesKey)
+        )
+
+        val locSlot = RelayDiscoveryClient.deriveLocSlot(ikmB64Url, serverIdPubSpkiB64)
+        assertNotNull(locSlot)
+        assertEquals("arl-relay-v1|loc", locSlot!!.domain)
+        assertEquals("9f388eb12115df1a0f369f2bdd6026f26d5301d57389cf88cc136cfb7cf0543a", locSlot.pubKeyHex)
+        assertEquals("dac385555d151d60905f5502b8d3545e", locSlot.dTagHex)
+        assertEquals(
+            "608159f72a72c0e53865b8787fafc05b6605c6eae4c1d8ffc044cc253397216b",
+            E2eeCrypto.toLowerHex(locSlot.aesKey)
+        )
+
+        val bootSlot = RelayDiscoveryClient.deriveBootSlot(ikmBytes, keyId)
+        assertNotNull(bootSlot)
+        assertEquals("arl-relay-v1|boot|a1b2c3d4e5f60718", bootSlot!!.domain)
+        assertEquals("8ac844c94e66542b455595db6a427f4f81fe2def90643e41d1b409fb2c74a6e6", bootSlot.pubKeyHex)
+        assertEquals("15df7b27f15a7cf5e2fb1b516edef44f", bootSlot.dTagHex)
+        assertEquals(
+            "45199b4b4243b08abf61d1d11e639ce920c6dc962fea9f5d64bace3332f29e2c",
+            E2eeCrypto.toLowerHex(bootSlot.aesKey)
+        )
+
+        // NIP-33 REQ frame wire format
+        assertEquals(
+            """["REQ","r1",{"kinds":[30078],"authors":["${devSlot.pubKeyHex}"],"#d":["${devSlot.dTagHex}"],"limit":1}]""",
+            RelayDiscoveryClient.buildReqFrame(devSlot)
+        )
+
+        // Decrypt & verify exact Bridge-signed NIP-33 event from #14
+        val bridgeEventContent =
+            "arl1:AQIDBAUGBwgJCgsM.hYe7Lh_rDIjLt__-H-L9tac9RQEsSYRfnjrwykgBpbjVSUjlgMxPomUsPPWPv1MGvLtnwXSlw4itujPfTTI_fyZC4reP8QIsPBWvZ67DVQ8V_ZatTdhCyLLc9xS92s68MI69T81bo1kZIB9nP13tlK2gwK6i2VypMaD65ucQ75-nCt_XQEYt-ERc9SjOKOqhElRxZw4pyENaX6oJioAegfzwEyG1H9TO3Ta5OdA6satuDn162e8T-Ob0iWqucS2Ri_1zPYm1jXTYX_IeWvpsEajaVVY1iADDlp7jn0BE0RQgMMjSefB8kb8rS6NS-k2ISfntM_DMCHmtAA"
+        val wireEventFrame = """
+            [
+              "EVENT",
+              "r1",
+              {
+                "id": "536e4c2645d601e929ee8d6afc71b8c15fae4fbe0ef1d5ba63ae131c1da5bc23",
+                "pubkey": "${devSlot.pubKeyHex}",
+                "created_at": 1775000000,
+                "kind": 30078,
+                "tags": [["d", "${devSlot.dTagHex}"]],
+                "content": "$bridgeEventContent",
+                "sig": "45200d4d42f6ef76d4050bb85ec0281a6c0e23b17cfafe909974768cf1e74c16c2c62c7bee15e2a93f997060c88dfc48457d5038b8d7c7eb5a4a906088c5ffd9"
+              }
+            ]
+        """.trimIndent()
+
+        val decoded = RelayDiscoveryClient.parseRelayEventMessage(wireEventFrame, devSlot)
+        assertNotNull("Expected Bridge #14 relay event to decrypt and verify ECDSA signature", decoded)
+        assertEquals("https://steady-owl-example.trycloudflare.com", decoded!!.remoteUrl)
+        assertNull(decoded.lanUrl)
+        assertNull(decoded.lanSpkiSha256)
+        assertEquals(42L, decoded.seq)
+        assertEquals(1_775_000_000_000L, decoded.ts)
+
+        // Replay protection checks
+        assertNull(
+            "Older seq (42 < 43) MUST be rejected",
+            RelayDiscoveryClient.parseRelayEventMessage(wireEventFrame, devSlot, lastSeenSeq = 43L)
+        )
+        assertNull(
+            "Equal seq (42 == 42) with unchanged remoteUrl MUST be rejected",
+            RelayDiscoveryClient.parseRelayEventMessage(
+                wireEventFrame,
+                devSlot,
+                lastSeenSeq = 42L,
+                currentRemoteUrl = "https://steady-owl-example.trycloudflare.com"
+            )
+        )
+        assertNotNull(
+            "Equal seq (42 == 42) after tunnel rotation (different remoteUrl) MUST be accepted",
+            RelayDiscoveryClient.parseRelayEventMessage(
+                wireEventFrame,
+                devSlot,
+                lastSeenSeq = 42L,
+                currentRemoteUrl = "https://stale-tunnel-before-reboot.trycloudflare.com"
+            )
+        )
+        assertNotNull(
+            "Equal seq (42 == 42) when currentRemoteUrl is blank MUST be accepted",
+            RelayDiscoveryClient.parseRelayEventMessage(
+                wireEventFrame,
+                devSlot,
+                lastSeenSeq = 42L,
+                currentRemoteUrl = ""
+            )
+        )
+
+        // Fail-closed checks: wrong pubkey, wrong kind, tampered ciphertext, wrong slot key
+        assertNull(RelayDiscoveryClient.parseRelayEventMessage(wireEventFrame.replace(devSlot.pubKeyHex, locSlot.pubKeyHex), devSlot))
+        assertNull(RelayDiscoveryClient.parseRelayEventMessage(wireEventFrame.replace("\"kind\": 30078", "\"kind\": 1"), devSlot))
+        assertNull(RelayDiscoveryClient.parseRelayEventMessage(wireEventFrame.replace("hYe7", "hYe8"), devSlot))
+        assertNull(RelayDiscoveryClient.parseRelayEventMessage(wireEventFrame, locSlot))
+
+        // Relay URL safety allowlist (RT-R1-08: loopback ws:// strictly test-only)
+        assertTrue(RelayDiscoveryClient.isValidRelayWsUrl("wss://nos.lol"))
+        assertFalse(RelayDiscoveryClient.isValidRelayWsUrl("ws://127.0.0.1:41234"))
+        assertTrue(RelayDiscoveryClient.isValidRelayWsUrl("ws://127.0.0.1:41234", allowLoopbackWsForTest = true))
+        assertFalse(RelayDiscoveryClient.isValidRelayWsUrl("ws://nos.lol"))
+        assertFalse(RelayDiscoveryClient.isValidRelayWsUrl("https://nos.lol"))
+        assertFalse(RelayDiscoveryClient.isValidRelayWsUrl("wss://user@nos.lol"))
+
+        devSlot.zeroize()
+        locSlot.zeroize()
+        bootSlot.zeroize()
+    }
+
+    @Test
+    fun v108ZeroGistLocatorPathFormWhitespaceNormalizationAndClipboardClassification() {
+        val kLoc = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        val serverIdPub =
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpezXEXex9F+05NnwV1KSl1j6aflbdr7ld5rh1k5gLKtmmT5uP0bmjofek3iGyxyZYj4RPEgPHW9OvWM6kw/Tgg=="
+        val encodedPub = java.net.URLEncoder.encode(serverIdPub, "UTF-8")
+        val hintUrl = "https://fresh-owl.trycloudflare.com"
+        val encodedHint = java.net.URLEncoder.encode(hintUrl, "UTF-8")
+
+        // 1. Path-form arl-loc://0000.../<kLoc>?pub=...&u=... with Windows terminal line-wraps
+        val wrappedPathLoc =
+            "arl-loc://${TunnelDiscovery.SYNTHETIC_PLACEHOLDER_GIST_ID}/\r\n  $kLoc?pub=$encodedPub&u=$encodedHint"
+        val parsedPath = DiscoveryBundleParser.parseLocatorUri(wrappedPathLoc)
+        assertNotNull("Expected path-form arl-loc with 0000... placeholder and wraps to parse", parsedPath)
+        assertFalse(parsedPath!!.hasRealGist)
+        assertEquals("", parsedPath.discoveryUrl)
+        assertEquals(kLoc, parsedPath.kLoc)
+        assertEquals(serverIdPub, parsedPath.serverIdPub)
+        assertEquals(hintUrl, parsedPath.remoteHint)
+
+        // 2. Base64url-JSON arl-loc:// with embedded `u` hint & synthetic 0000... gistId
+        val jsonLocPayload =
+            """{"v":3,"gistId":"${TunnelDiscovery.SYNTHETIC_PLACEHOLDER_GIST_ID}","gistOwner":"","kLoc":"$kLoc","serverIdPub":"$serverIdPub","u":"$hintUrl"}"""
+        val b64LocUri = "arl-loc://${E2eeCrypto.b64UrlEncode(jsonLocPayload.toByteArray(StandardCharsets.UTF_8))}"
+        val parsedJsonLoc = DiscoveryBundleParser.parseLocatorUri(b64LocUri)
+        assertEquals(parsedPath, parsedJsonLoc)
+
+        // 3. Setup URI ag2:// with synthetic 0000... gistId & terminal line wrap
+        val wrappedSetupUri = "ag2://${TunnelDiscovery.SYNTHETIC_PLACEHOLDER_GIST_ID}/\r\n$kLoc?u=$encodedHint"
+        val parsedSetup = SetupUriV2Parser.parse(wrappedSetupUri, isRussian = false).getOrNull()
+        assertNotNull("Expected wrapped zero-gist ag2:// to parse cleanly", parsedSetup)
+        assertFalse(parsedSetup!!.hasRealGist)
+        assertEquals("", parsedSetup.discoveryUrl)
+        assertEquals(hintUrl, parsedSetup.remoteHint)
+        parsedSetup.zeroize()
+
+        // 4. Corrupted key classification vs unrelated user clipboard text (ONB-03 / ONB-05)
+        assertEquals(
+            ClipboardPayloadKind.InvalidKey(isSetupUri = true),
+            DiscoveryBundleParser.classifyClipboardPayload("ag2://truncated-corrupted-key")
+        )
+        assertEquals(
+            ClipboardPayloadKind.InvalidKey(isSetupUri = false),
+            DiscoveryBundleParser.classifyClipboardPayload("arl-loc://!!!broken!!!")
+        )
+        assertEquals(
+            ClipboardPayloadKind.Unknown,
+            DiscoveryBundleParser.classifyClipboardPayload("unrelated user note kept intact")
+        )
+
+        // 5. Localized English parser error
+        val enErr = SetupUriV2Parser.parse("ag2://bad", isRussian = false).exceptionOrNull()?.message.orEmpty()
+        assertTrue("Expected English SetupUriV2Parser error, got: $enErr", enErr.contains("Invalid", ignoreCase = true) || enErr.contains("format", ignoreCase = true))
+    }
+
+    @Test
+    fun v108StabilizationCellularSkipDedupPerWindowDraftsMarkdownAndI18n() {
+        // 1. NET-03: Pure cellular (hasWifiTransport=false) skips non-loopback LAN candidate
+        val remoteUrl = "https://demo-vector.trycloudflare.com"
+        val lanUrl = "https://192.168.1.42:3219"
+        val wifiCandidates = BridgeClient.buildHappyEyeballsCandidates(
+            lanUrl = lanUrl,
+            remoteUrl = remoteUrl,
+            hasLanPin = true,
+            isV2 = true,
+            preferRemote = false,
+            isSystemVpnActive = false,
+            udpHitRttMs = null,
+            hasWifiTransport = true
+        )
+        assertTrue(wifiCandidates.any { !it.isRemote })
+
+        val cellularCandidates = BridgeClient.buildHappyEyeballsCandidates(
+            lanUrl = lanUrl,
+            remoteUrl = remoteUrl,
+            hasLanPin = true,
+            isV2 = true,
+            preferRemote = false,
+            isSystemVpnActive = false,
+            udpHitRttMs = null,
+            hasWifiTransport = false
+        )
+        assertFalse("Pure cellular MUST skip non-loopback LAN candidate", cellularCandidates.any { !it.isRemote })
+        assertEquals(listOf(remoteUrl), cellularCandidates.map { it.baseUrl })
+
+        val loopbackOnCellular = BridgeClient.buildHappyEyeballsCandidates(
+            lanUrl = "http://127.0.0.1:3219",
+            remoteUrl = remoteUrl,
+            hasLanPin = false,
+            isV2 = true,
+            preferRemote = false,
+            isSystemVpnActive = false,
+            udpHitRttMs = null,
+            hasWifiTransport = false
+        )
+        assertTrue("Loopback 127.0.0.1 remains allowed for ADB reverse / local tests", loopbackOnCellular.any { !it.isRemote })
+
+        // 2. ONB-04 & CHAT-05: Friendly localized errors strip raw socket IPs
+        val rawSocketErr = RuntimeException("Failed to connect to /192.168.1.42:3219")
+        val friendlyEn = BridgeClient.formatFriendlyEnrollError(rawSocketErr, isRussian = false).message.orEmpty()
+        assertFalse("Friendly error must never leak raw IP: $friendlyEn", friendlyEn.contains("192.168.1.42"))
+        assertTrue(friendlyEn.contains("PC", ignoreCase = true) || friendlyEn.contains("reach", ignoreCase = true))
+        val friendlyRu = BridgeClient.formatFriendlyEnrollError(rawSocketErr, isRussian = true).message.orEmpty()
+        assertFalse(friendlyRu.contains("192.168.1.42"))
+        assertTrue(BridgeClient.mapArtifactHttpError(404, isRussian = false).contains("not found", ignoreCase = true))
+        val enSlash = filterSlashCommands("/sw", CapabilitiesDto(), isRussian = false)
+        assertTrue(enSlash.any { it.command == "/swarm" && it.title == "Agent swarm" })
+
+        // 3. NET-02: ForegroundServiceCoordinator.isRunning() lifecycle
+        val coord = app.antigravity.remote.service.ForegroundServiceCoordinator()
+        assertFalse(coord.isRunning())
+        assertTrue(coord.onRequestStart())
+        assertFalse(coord.onServiceStartCommand(isExplicitStopAction = false))
+        assertTrue(coord.isRunning())
+        coord.onServiceDestroyed()
+        assertFalse(coord.isRunning())
+
+        // 4. CHAT-01: Duplicate messageId & permId deduplication keeping freshest message
+        val dedupMsgs = deduplicateMessagesKeepingLatest(
+            listOf(
+                ChatMessageDto("m1", "agent", "old draft"),
+                ChatMessageDto("m2", "user", "hi"),
+                ChatMessageDto("m1", "agent", "final answer")
+            )
+        )
+        assertEquals(2, dedupMsgs.size)
+        assertEquals("final answer", dedupMsgs.first { it.messageId == "m1" }.text)
+        val dedupPerms = deduplicatePermissions(
+            listOf(
+                PermissionRequestDto(permId = "p1", windowId = "w1", title = "Run A"),
+                PermissionRequestDto(permId = "p1", windowId = "w1", title = "Run A dup"),
+                PermissionRequestDto(permId = "p2", windowId = "w1", title = "Run B")
+            )
+        )
+        assertEquals(listOf("p1", "p2"), dedupPerms.map { it.permId })
+        assertEquals(10, MAX_HELD_PROMPTS_PER_WINDOW)
+
+        // 5. CHAT-04: Per-window draft & staged attachments isolation
+        val dummyImg = CompressedImage(
+            bytes = byteArrayOf(1, 2, 3),
+            width = 10,
+            height = 10,
+            displayName = "shot.jpg",
+            sizeBytes = 3
+        )
+        val w1 = WindowSummaryDto(windowId = "w1", title = "One")
+        val w2 = WindowSummaryDto(windowId = "w2", title = "Two")
+        val uiStateW1 = MainUiState(
+            windows = listOf(w1, w2),
+            activeWindowId = "w1",
+            draftsByWindow = mapOf("w1" to "Draft for W1"),
+            stagedAttachmentsByWindow = mapOf("w1" to listOf(dummyImg)),
+            stagedAttachments = listOf(dummyImg)
+        )
+        assertEquals("Draft for W1", uiStateW1.activeDraft)
+        assertEquals(1, uiStateW1.activeStagedAttachments.size)
+        val uiStateW2 = uiStateW1.copy(activeWindowId = "w2")
+        assertEquals("", uiStateW2.activeDraft)
+        assertTrue(uiStateW2.activeStagedAttachments.isEmpty())
+
+        // 6. CHAT-06: Tilde ~~~ code fences & ##### / ###### headings
+        val mdV108 = """
+            ##### Level Five
+            ###### Level Six
+            ~~~kotlin
+            val backticks = "```kept inside tilde fence```"
+            ~~~
+        """.trimIndent()
+        val blocks = parseMarkdownBlocks(mdV108)
+        assertEquals(3, blocks.size)
+        assertEquals(MarkdownBlock.Heading(5, "Level Five"), blocks[0])
+        assertEquals(MarkdownBlock.Heading(6, "Level Six"), blocks[1])
+        val codeBlock = blocks[2] as MarkdownBlock.CodeBlock
+        assertEquals("kotlin", codeBlock.lang)
+        assertTrue(codeBlock.code.contains("```kept inside tilde fence```"))
+    }
+
+    @Test
+    fun v108RedTeamRound1RemediationGuards() {
+        // 1. RT-R1-03: Strict isSafeRelayRemoteUrl (blocks cleartext loopback, private/metadata IPs, non-443 ports)
+        assertTrue(SecuritySanitizer.isSafeRelayRemoteUrl("https://steady-owl-example.trycloudflare.com"))
+        assertTrue(SecuritySanitizer.isSafeRelayRemoteUrl("https://steady-owl-example.trycloudflare.com:443"))
+        assertTrue(
+            SecuritySanitizer.isSafeRelayRemoteUrl(
+                "https://bridge.my-domain.example",
+                pinnedCustomHost = "bridge.my-domain.example"
+            )
+        )
+        assertFalse(
+            "Pinned custom host must NOT fall back to *.trycloudflare.com",
+            SecuritySanitizer.isSafeRelayRemoteUrl(
+                "https://steady-owl-example.trycloudflare.com",
+                pinnedCustomHost = "bridge.my-domain.example"
+            )
+        )
+        val blockedRemoteUrls = listOf(
+            "http://127.0.0.1:8787",
+            "http://localhost:8787",
+            "http://steady-owl-example.trycloudflare.com",
+            "https://127.0.0.1",
+            "https://127.0.0.1:8443",
+            "https://localhost",
+            "https://bridge.local",
+            "https://bridge.internal",
+            "https://192.168.1.1",
+            "https://10.0.0.1:443",
+            "https://169.254.169.254",
+            "https://[::1]",
+            "https://0x7f000001",
+            "https://0177.0.0.1",
+            "https://2130706433",
+            "https://evil.example.com",
+            "https://steady-owl-example.trycloudflare.com:8443",
+            "https://user@steady-owl-example.trycloudflare.com",
+            "https://steady-owl-example.trycloudflare.com/api",
+            "https://steady-owl-example.trycloudflare.com?x=1"
+        )
+        for (badUrl in blockedRemoteUrls) {
+            assertFalse("Expected isSafeRelayRemoteUrl to reject '$badUrl'", SecuritySanitizer.isSafeRelayRemoteUrl(badUrl))
+        }
+        assertTrue(SecuritySanitizer.isSafeRelayRemoteUrl("http://127.0.0.1:8787", allowLoopbackHttpForTest = true))
+        assertFalse(SecuritySanitizer.isSafeRelayRemoteUrl("http://192.168.1.50:8787", allowLoopbackHttpForTest = true))
+
+        // RT-R1-03: Unauthenticated ?u= hints on arl-loc:// MUST obey strict isSafeDiscoveryRemoteUrl
+        val kLoc = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        val serverIdPub =
+            "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEpezXEXex9F+05NnwV1KSl1j6aflbdr7ld5rh1k5gLKtmmT5uP0bmjofek3iGyxyZYj4RPEgPHW9OvWM6kw/Tgg=="
+        val baseLocJson =
+            """{"v":3,"gistId":"${TunnelDiscovery.SYNTHETIC_PLACEHOLDER_GIST_ID}","gistOwner":"","kLoc":"$kLoc","serverIdPub":"$serverIdPub"}"""
+        val baseLocUri = "arl-loc://${E2eeCrypto.b64UrlEncode(baseLocJson.toByteArray(StandardCharsets.UTF_8))}"
+        for (hostileHint in listOf("http://127.0.0.1:8787", "https://169.254.169.254", "https://evil.example.com", "https://steady-owl.trycloudflare.com:8443")) {
+            val encoded = java.net.URLEncoder.encode(hostileHint, "UTF-8")
+            val parsed = DiscoveryBundleParser.parseLocatorUri("$baseLocUri?u=$encoded")
+            assertNotNull(parsed)
+            assertNull("Hostile ?u=$hostileHint MUST be stripped to null", parsed!!.remoteHint)
+        }
+        val goodEncoded = java.net.URLEncoder.encode("https://steady-owl.trycloudflare.com", "UTF-8")
+        assertEquals(
+            "https://steady-owl.trycloudflare.com",
+            DiscoveryBundleParser.parseLocatorUri("$baseLocUri?u=$goodEncoded")!!.remoteHint
+        )
+
+        // RT-R1-03: Frame cap & max raw frame size constants
+        assertEquals(16, RelayDiscoveryClient.MAX_RX_FRAMES_PER_SOCKET)
+        assertEquals(16_384, RelayDiscoveryClient.MAX_RAW_WS_FRAME_CHARS)
+
+        // 2. RT-R1-07: Strict LAN origin validator + missing/string kind rejection + forced loc LAN strip
+        for (goodLan in listOf("https://192.168.1.50:3219", "https://10.0.0.5:8443", "https://172.16.0.1:9443", "https://172.31.255.1:443", "https://127.0.0.1:3219")) {
+            assertTrue("Expected isSafeLanOriginUrl to accept '$goodLan'", SecuritySanitizer.isSafeLanOriginUrl(goodLan))
+        }
+        for (badLan in listOf(
+            "javascript:alert(1)",
+            "http://192.168.1.50:3219",
+            "https://192.168.1.50",
+            "https://192.168.1.50:3219/evil",
+            "https://192.168.1.50:3219?x=1",
+            "https://user@192.168.1.50:3219",
+            "https://169.254.169.254:443",
+            "https://172.15.0.1:3219",
+            "https://172.32.0.1:3219",
+            "https://8.8.8.8:443",
+            "https://evil.example.com:443",
+            "https://010.0.0.1:3219"
+        )) {
+            assertFalse("Expected isSafeLanOriginUrl to reject '$badLan'", SecuritySanitizer.isSafeLanOriginUrl(badLan))
+        }
+
+        // Synthesize signed relay events with a fresh EC P-256 server keypair to verify RT-R1-07 live
+        val kpg = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val serverKp = kpg.generateKeyPair()
+        val serverSpkiB64 = Base64.getEncoder().encodeToString(serverKp.public.encoded)
+        val devSlot = RelayDiscoveryClient.deriveDevSlot(kLoc, serverSpkiB64, "dev_rt_test_01")!!
+        val locSlot = RelayDiscoveryClient.deriveLocSlot(kLoc, serverSpkiB64)!!
+
+        fun buildSignedEventFrame(
+            slot: RelayDiscoveryClient.RelaySlotSpec,
+            remoteUrl: String,
+            lanUrl: String?,
+            lanPin: String?,
+            kindFieldJson: String = "\"kind\":30078,"
+        ): String {
+            val seq = 7L
+            val ts = 1_775_000_000_000L
+            val canonical = RelayDiscoveryClient.buildCanonicalSigInput(slot.domain, seq, ts, remoteUrl, lanUrl, lanPin)
+            val signer = java.security.Signature.getInstance("SHA256withECDSA")
+            signer.initSign(serverKp.private)
+            signer.update(E2eeCrypto.utf8(canonical))
+            val sigB64Url = E2eeCrypto.b64UrlEncode(signer.sign())
+            val lanJson = lanUrl?.let { "\"$it\"" } ?: "null"
+            val pinJson = lanPin?.let { "\"$it\"" } ?: "null"
+            val innerJson = """{"v":1,"seq":$seq,"ts":$ts,"remoteUrl":"$remoteUrl","lanUrl":$lanJson,"lanSpkiSha256":$pinJson,"sig":"$sigB64Url"}"""
+            val iv = ByteArray(12) { (it + 1).toByte() }
+            val aad = E2eeCrypto.utf8("arl-relay-gcm-v1|${slot.pubKeyHex}|${slot.dTagHex}")
+            val ct = E2eeCrypto.aesGcmEncrypt(slot.aesKey, iv, E2eeCrypto.utf8(innerJson), aad)
+            val content = "arl1:${E2eeCrypto.b64UrlEncode(iv)}.${E2eeCrypto.b64UrlEncode(ct)}"
+            return """["EVENT","r1",{${kindFieldJson}"pubkey":"${slot.pubKeyHex}","content":"$content"}]"""
+        }
+
+        val validPin = "sha256/${"a".repeat(43)}="
+        // Missing kind & string kind MUST be rejected
+        assertNull(
+            "Missing kind field MUST be rejected",
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", null, null, kindFieldJson = ""),
+                devSlot
+            )
+        )
+        assertNull(
+            "String kind field MUST be rejected",
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", null, null, kindFieldJson = "\"kind\":\"30078\","),
+                devSlot
+            )
+        )
+        // Oversized raw WS frame MUST be rejected
+        assertNull(RelayDiscoveryClient.parseRelayEventMessage("x".repeat(RelayDiscoveryClient.MAX_RAW_WS_FRAME_CHARS + 1), devSlot))
+
+        // Hostile lanUrl (`javascript:alert(1)`) MUST be stripped to null on dev slot
+        val devWithJsLan = RelayDiscoveryClient.parseRelayEventMessage(
+            buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", "javascript:alert(1)", validPin),
+            devSlot
+        )
+        assertNotNull(devWithJsLan)
+        assertNull(devWithJsLan!!.lanUrl)
+        assertNull(devWithJsLan.lanSpkiSha256)
+
+        // Valid RFC1918 HTTPS lanUrl preserved on dev slot
+        val devWithGoodLan = RelayDiscoveryClient.parseRelayEventMessage(
+            buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", "https://192.168.1.50:3219", validPin),
+            devSlot
+        )
+        assertNotNull(devWithGoodLan)
+        assertEquals("https://192.168.1.50:3219", devWithGoodLan!!.lanUrl)
+        assertEquals(SecuritySanitizer.normalizeSpkiPin(validPin), devWithGoodLan.lanSpkiSha256)
+
+        // loc slot MUST unconditionally strip lanUrl & lanSpkiSha256 even if stripLanHints=false!
+        val locWithLan = RelayDiscoveryClient.parseRelayEventMessage(
+            buildSignedEventFrame(locSlot, "https://steady-owl.trycloudflare.com", "https://192.168.1.50:3219", validPin),
+            locSlot,
+            stripLanHints = false
+        )
+        assertNotNull(locWithLan)
+        assertNull("loc slot MUST force lanUrl=null (RT-V3-01 / RT-R1-07)", locWithLan!!.lanUrl)
+        assertNull("loc slot MUST force lanSpkiSha256=null", locWithLan.lanSpkiSha256)
+
+        // 3. RT-R1-08: Strict relay WebSocket URL allowlist
+        for (defaultRelay in TunnelDiscovery.DEFAULT_DISCOVERY_RELAYS) {
+            assertTrue("Default relay '$defaultRelay' must pass isValidRelayWsUrl", RelayDiscoveryClient.isValidRelayWsUrl(defaultRelay))
+        }
+        assertTrue(RelayDiscoveryClient.isValidRelayWsUrl("wss://nos.lol:443"))
+        assertTrue(RelayDiscoveryClient.isValidRelayWsUrl("wss://xn--bcher-kva.example"))
+        val blockedRelays = listOf(
+            "ws://127.0.0.1:41234",
+            "ws://localhost:41234",
+            "ws://nos.lol",
+            "wss://127.0.0.1",
+            "wss://127.0.0.1:443",
+            "wss://169.254.169.254/latest/meta-data",
+            "wss://192.168.1.1",
+            "wss://10.0.0.1:443",
+            "wss://[::1]:443",
+            "wss://localhost",
+            "wss://relay.local",
+            "wss://relay.internal",
+            "wss://nos.lol:8443",
+            "wss://user@nos.lol",
+            "https://nos.lol"
+        )
+        for (badRelay in blockedRelays) {
+            assertFalse("Expected isValidRelayWsUrl to reject '$badRelay'", RelayDiscoveryClient.isValidRelayWsUrl(badRelay))
+        }
+        assertTrue(RelayDiscoveryClient.isValidRelayWsUrl("ws://127.0.0.1:41234", allowLoopbackWsForTest = true))
+        assertFalse(RelayDiscoveryClient.isValidRelayWsUrl("ws://192.168.1.1:41234", allowLoopbackWsForTest = true))
+
+        devSlot.zeroize()
+        locSlot.zeroize()
     }
 }

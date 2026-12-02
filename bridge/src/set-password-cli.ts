@@ -219,7 +219,9 @@ export async function runSetPasswordCli(argv = process.argv.slice(2)): Promise<v
     if (reloaded) {
       console.log('✓ Запущенный Bridge подхватил новый пароль без перезапуска.');
     }
-    console.log('✓ Пароль доступа сохранён (защищён Windows DPAPI). Откройте приложение на телефоне и войдите.');
+    console.log(
+      '✓ Пароль доступа сохранён (защищён Windows DPAPI). Откройте Setup Wizard (Start-Remote-Lite.cmd) и нажмите [L], чтобы скопировать код-локатор для входа на телефоне.'
+    );
   } finally {
     storage.close();
   }

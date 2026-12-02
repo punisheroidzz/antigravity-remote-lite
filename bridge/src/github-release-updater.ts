@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { renameWithRetrySync } from './e2ee.js';
 import { isAutomatedTestEnvironment } from './security.js';
 
 export const PUBLIC_GITHUB_REPO = 'punisheroidzz/antigravity-remote-lite';
@@ -567,7 +568,7 @@ export async function downloadVerifiedReleaseAssetToFile(
       throw new Error('SHA-256 checksum mismatch on downloaded release asset.');
     }
 
-    fs.renameSync(tmpPath, targetFilePath);
+    renameWithRetrySync(tmpPath, targetFilePath);
     return targetFilePath;
   } catch (err) {
     rejectWaiter = null;
@@ -1121,7 +1122,7 @@ function copyFileAtomicSameVolume(srcFile: string, dstFile: string, suffix: stri
   const tmpFile = `${dstFile}.new-${suffix}`;
   try {
     fs.copyFileSync(srcFile, tmpFile);
-    fs.renameSync(tmpFile, dstFile);
+    renameWithRetrySync(tmpFile, dstFile);
   } catch (err) {
     try {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);

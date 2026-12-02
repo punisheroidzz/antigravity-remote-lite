@@ -1,8 +1,10 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { BRIDGE_VERSION } from './config.js';
+import { renameWithRetrySync } from './e2ee.js';
+import { isAutomatedTestEnvironment } from './security.js';
 import {
   applyPcBridgeZipFileUpdate,
   compareSemver,
@@ -192,8 +194,27 @@ export function writePendingPcUpdateMarker(
     createdAt: Date.now(),
   };
   fs.writeFileSync(tmpPath, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
-  fs.renameSync(tmpPath, markerPath);
+  renameWithRetrySync(tmpPath, markerPath);
   return markerPath;
+}
+
+/**
+ * FRT-13: Refreshes `%LOCALAPPDATA%\antigravity-remote-lite\run-bridge-daemon.ps1` (and hidden VBS)
+ * in-place after an auto-update without touching Task Scheduler registration or restarting tasks.
+ */
+function refreshInstalledDaemonScriptsBestEffort(installRootDir: string): void {
+  if (process.platform !== 'win32' || isAutomatedTestEnvironment()) return;
+  try {
+    const installScript = path.join(installRootDir, 'bridge', 'scripts', 'install-autostart.ps1');
+    if (!fs.existsSync(installScript)) return;
+    execFileSync(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', installScript, '-RefreshScriptsOnly'],
+      { stdio: 'ignore', windowsHide: true, timeout: 10_000 }
+    );
+  } catch {
+    // Non-fatal: daemon can still launch with existing wrapper
+  }
 }
 
 export function readPendingPcUpdateMarker(dataDir: string): PendingUpdateMarker | null {
@@ -315,6 +336,7 @@ export async function applyDeferredPendingUpdateOnBoot(options: {
       skipTaskRestart: true,
       allowInTest: options.allowInTest,
     });
+    refreshInstalledDaemonScriptsBestEffort(guard.installRootDir);
     clearPendingPcUpdateMarker(options.dataDir);
     return { applied: true, versionName: marker.versionName, reason: 'applied' };
   } catch {
@@ -1019,6 +1041,7 @@ export class PcAutoUpdater {
           releaseApkPath: this.options.releaseApkPath,
           allowInTest: this.options.allowInTest,
         });
+        refreshInstalledDaemonScriptsBestEffort(this.eligibility.installRootDir);
 
         clearPendingPcUpdateMarker(this.options.dataDir);
         this.state = 'restarting';

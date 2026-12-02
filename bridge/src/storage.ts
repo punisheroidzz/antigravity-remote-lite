@@ -137,7 +137,7 @@ export class EventJournal {
 }
 
 export class BridgeStorage {
-  private readonly db: DatabaseSync;
+  private db!: DatabaseSync;
   public readonly dbPath: string;
   private txDepth = 0;
 
@@ -148,11 +148,54 @@ export class BridgeStorage {
       fs.mkdirSync(dataDir, { recursive: true });
     }
     this.dbPath = path.join(dataDir, 'bridge.db');
-    this.db = new DatabaseSync(this.dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA foreign_keys = ON;');
-    this.initSchema();
+    this.db = this.openOrRecoverDatabase();
     this.purgeOldRecords();
+  }
+
+  private openOrRecoverDatabase(): DatabaseSync {
+    const attemptOpen = (): DatabaseSync => {
+      const handle = new DatabaseSync(this.dbPath);
+      try {
+        handle.exec('PRAGMA journal_mode = WAL;');
+        handle.exec('PRAGMA foreign_keys = ON;');
+        this.db = handle;
+        this.initSchema();
+        return handle;
+      } catch (err) {
+        try {
+          handle.close();
+        } catch {}
+        throw err;
+      }
+    };
+
+    try {
+      return attemptOpen();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err ?? '');
+      const isCorrupt =
+        /not a database|malformed|SQLITE_NOTADB|SQLITE_CORRUPT|disk image|file is encrypted/i.test(msg);
+      if (!isCorrupt || !fs.existsSync(this.dbPath)) {
+        throw err;
+      }
+      // FRT-11: Quarantine corrupt bridge.db + WAL/SHM sidecars so Bridge never enters an infinite boot crash loop
+      const stamp = Date.now();
+      for (const suffix of ['', '-wal', '-shm']) {
+        const src = `${this.dbPath}${suffix}`;
+        if (!fs.existsSync(src)) continue;
+        try {
+          fs.renameSync(src, `${src}.corrupt-${stamp}`);
+        } catch {
+          try {
+            fs.unlinkSync(src);
+          } catch {}
+        }
+      }
+      console.warn(
+        `[storage] Quarantined corrupted SQLite database (${path.basename(this.dbPath)}.corrupt-${stamp}): ${msg}`
+      );
+      return attemptOpen();
+    }
   }
 
   private initSchema(): void {
@@ -276,8 +319,21 @@ export class BridgeStorage {
     this.db.prepare('DELETE FROM windows WHERE closed = 1 AND updated_at < ?').run(cutoff);
     this.db.prepare('DELETE FROM audit_log WHERE ts < ?').run(cutoff);
     this.db.prepare('DELETE FROM artifact_previews WHERE last_accessed_at < ?').run(cutoff);
+    // BRG-23: Gate synchronous VACUUM behind freelist threshold or 7-day cadence to keep startup fast
     try {
-      this.db.exec('VACUUM;');
+      const freelistRow = this.db.prepare('PRAGMA freelist_count;').get() as
+        | { freelist_count?: number }
+        | undefined;
+      const freelistCount = Number(freelistRow?.freelist_count ?? 0);
+      const lastVacuumRaw = this.getMeta('last_vacuum_at');
+      const lastVacuumAt = lastVacuumRaw ? Number(lastVacuumRaw) : 0;
+      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+      if (freelistCount >= 128 || (lastVacuumAt > 0 && now - lastVacuumAt >= sevenDaysMs)) {
+        this.db.exec('VACUUM;');
+        this.setMeta('last_vacuum_at', String(now));
+      } else if (!lastVacuumRaw) {
+        this.setMeta('last_vacuum_at', String(now));
+      }
     } catch {}
   }
 
@@ -377,6 +433,19 @@ export class BridgeStorage {
   nextDiscoverySeq(): number {
     const next = this.getCurrentDiscoverySeq() + 1;
     this.setMeta('discovery_seq', String(next));
+    return next;
+  }
+
+  /**
+   * Strictly monotonic NIP-33 `created_at` integer seconds persisted across rapid restarts
+   * so events published within the same wall-clock second always overwrite previous slots on relays.
+   */
+  nextRelayCreatedAt(nowSec = Math.floor(Date.now() / 1000)): number {
+    const raw = this.getMeta('relay_last_created_at');
+    const prev = raw ? Number(raw) : 0;
+    const safePrev = Number.isSafeInteger(prev) && prev > 0 ? prev : 0;
+    const next = Math.max(nowSec, safePrev + 1);
+    this.setMeta('relay_last_created_at', String(next));
     return next;
   }
 

@@ -8,6 +8,7 @@ import {
   expandLocalEnvVars,
   hasSensitivePathSegment,
   isSensitiveFilename,
+  resolveWindowsDocumentsDir,
 } from './path-jail.js';
 import { stripUnsafeDisplayChars, type Redactor } from './redactor.js';
 import { RETENTION_MS, type BridgeStorage } from './storage.js';
@@ -281,7 +282,7 @@ export class ArtifactPreviewStore {
       addRoot(ws.path, 'workspace');
     }
     if (options.includeDocumentsRoot !== false) {
-      addRoot(path.join(userProfile, 'Documents'), 'workspace');
+      addRoot(resolveWindowsDocumentsDir(userProfile), 'workspace');
     }
   }
 

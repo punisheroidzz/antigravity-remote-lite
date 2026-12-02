@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Message
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
@@ -54,6 +55,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -74,6 +76,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -208,6 +211,7 @@ fun ArtifactPreviewModal(
     var previewDark by rememberSaveable(activeArtifactId) { mutableStateOf(appIsDarkTheme) }
     var webViewCrashCount by remember(activeArtifactId) { mutableIntStateOf(0) }
     var webViewCrashed by remember(activeArtifactId) { mutableStateOf(false) }
+    var webViewUnavailable by remember(activeArtifactId) { mutableStateOf(false) }
 
     val readyPreview = (state as? ArtifactPreviewSheetState.Ready)?.preview
     val fallbackTitleStr = stringResource(R.string.artifact_preview_fallback_title)
@@ -415,7 +419,17 @@ fun ArtifactPreviewModal(
                             val preview = state.preview
                             when {
                                 preview.isHtml -> {
-                                    if (webViewCrashed) {
+                                    if (webViewCrashed || webViewUnavailable) {
+                                        val titleRes = if (webViewUnavailable) {
+                                            R.string.artifact_webview_unavailable_title
+                                        } else {
+                                            R.string.artifact_crash_title
+                                        }
+                                        val bodyRes = if (webViewUnavailable) {
+                                            R.string.artifact_webview_unavailable_body
+                                        } else {
+                                            R.string.artifact_crash_body
+                                        }
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxSize()
@@ -434,13 +448,13 @@ fun ArtifactPreviewModal(
                                                     verticalArrangement = Arrangement.spacedBy(12.dp)
                                                 ) {
                                                     Text(
-                                                        text = stringResource(R.string.artifact_crash_title),
+                                                        text = stringResource(titleRes),
                                                         style = MaterialTheme.typography.titleSmall,
                                                         color = editorial.text,
                                                         textAlign = TextAlign.Center
                                                     )
                                                     Text(
-                                                        text = stringResource(R.string.artifact_crash_body),
+                                                        text = stringResource(bodyRes),
                                                         style = MaterialTheme.typography.bodySmall,
                                                         color = editorial.textMuted,
                                                         textAlign = TextAlign.Center
@@ -448,6 +462,7 @@ fun ArtifactPreviewModal(
                                                     Button(
                                                         onClick = {
                                                             webViewCrashed = false
+                                                            webViewUnavailable = false
                                                             webViewCrashCount++
                                                         },
                                                         shape = RoundedCornerShape(12.dp),
@@ -467,6 +482,7 @@ fun ArtifactPreviewModal(
                                             rawHtml = preview.textContent.orEmpty(),
                                             isDarkTheme = previewDark,
                                             onRenderCrash = { webViewCrashed = true },
+                                            onWebViewUnavailable = { webViewUnavailable = true },
                                             modifier = Modifier.fillMaxSize()
                                         )
                                     }
@@ -480,18 +496,22 @@ fun ArtifactPreviewModal(
                                 }
 
                                 else -> {
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .verticalScroll(rememberScrollState())
-                                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                                    ) {
-                                        MarkdownMessageBody(
-                                            text = preview.textContent.orEmpty(),
-                                            onOpenArtifactPreview = onOpenNestedArtifact,
-                                            onLoadArtifactImageBytes = onLoadArtifactImageBytes
-                                        )
-                                        Spacer(modifier = Modifier.height(24.dp))
+                                    // CHAT-06: Key scroll state per artifact so switching/nesting resets to top
+                                    key(preview.artifactId) {
+                                        val mdScrollState = rememberScrollState()
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .verticalScroll(mdScrollState)
+                                                .padding(horizontal = 16.dp, vertical = 14.dp)
+                                        ) {
+                                            MarkdownMessageBody(
+                                                text = preview.textContent.orEmpty(),
+                                                onOpenArtifactPreview = onOpenNestedArtifact,
+                                                onLoadArtifactImageBytes = onLoadArtifactImageBytes
+                                            )
+                                            Spacer(modifier = Modifier.height(24.dp))
+                                        }
                                     }
                                 }
                             }
@@ -561,6 +581,7 @@ internal fun HardenedArtifactWebView(
     rawHtml: String,
     isDarkTheme: Boolean,
     onRenderCrash: () -> Unit,
+    onWebViewUnavailable: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val webViewRef = remember { mutableStateOf<WebView?>(null) }
@@ -569,6 +590,7 @@ internal fun HardenedArtifactWebView(
     val seqCounter = remember { AtomicLong(0L) }
     val hostViewContext = LocalView.current.context
     val latestOnRenderCrash by rememberUpdatedState(onRenderCrash)
+    val latestOnWebViewUnavailable by rememberUpdatedState(onWebViewUnavailable)
 
     DisposableEffect(Unit) {
         onDispose {
@@ -590,149 +612,157 @@ internal fun HardenedArtifactWebView(
         }
     }
 
-    AndroidView(
+    AndroidView<View>(
         modifier = modifier.fillMaxSize(),
         factory = {
             runCatching { WebView.setWebContentsDebuggingEnabled(false) }
-            WebView(hostViewContext).apply {
-                setBackgroundColor(if (isDarkTheme) 0xFF191917.toInt() else 0xFFFAF9F5.toInt())
-                // Strict cookie denial
-                runCatching {
-                    val cm = CookieManager.getInstance()
-                    cm.setAcceptCookie(false)
-                    cm.setAcceptThirdPartyCookies(this, false)
-                }
-                settings.apply {
-                    javaScriptEnabled = true // Interactive HTML mockups only; strictly CSP-sandboxed
-                    allowFileAccess = false
-                    allowContentAccess = false
-                    @Suppress("DEPRECATION")
-                    allowFileAccessFromFileURLs = false
-                    @Suppress("DEPRECATION")
-                    allowUniversalAccessFromFileURLs = false
-                    domStorageEnabled = false
-                    @Suppress("DEPRECATION")
-                    databaseEnabled = false
-                    cacheMode = WebSettings.LOAD_NO_CACHE
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    safeBrowsingEnabled = true // minSdk is 26
-                    setSupportMultipleWindows(false)
-                    javaScriptCanOpenWindowsAutomatically = false
-                    setGeolocationEnabled(false)
-                    mediaPlaybackRequiresUserGesture = true
-                    builtInZoomControls = true
-                    displayZoomControls = false
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                }
-                setDownloadListener { _, _, _, _, _ -> /* Downloads disabled inside read-only sandbox */ }
-                // Zero JS-to-Kotlin bridge bindings exposed!
-                webChromeClient = object : WebChromeClient() {
-                    override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                        result?.cancel()
-                        return true
+            // CHAT-06: Guard WebView constructor in case Android System WebView is mid-update or disabled
+            runCatching {
+                WebView(hostViewContext).apply {
+                    setBackgroundColor(if (isDarkTheme) 0xFF191917.toInt() else 0xFFFAF9F5.toInt())
+                    // Strict cookie denial
+                    runCatching {
+                        val cm = CookieManager.getInstance()
+                        cm.setAcceptCookie(false)
+                        cm.setAcceptThirdPartyCookies(this, false)
                     }
-
-                    override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                        result?.cancel()
-                        return true
+                    settings.apply {
+                        javaScriptEnabled = true // Interactive HTML mockups only; strictly CSP-sandboxed
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        allowUniversalAccessFromFileURLs = false
+                        domStorageEnabled = false
+                        @Suppress("DEPRECATION")
+                        databaseEnabled = false
+                        cacheMode = WebSettings.LOAD_NO_CACHE
+                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                        safeBrowsingEnabled = true // minSdk is 26
+                        setSupportMultipleWindows(false)
+                        javaScriptCanOpenWindowsAutomatically = false
+                        setGeolocationEnabled(false)
+                        mediaPlaybackRequiresUserGesture = true
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
                     }
+                    setDownloadListener { _, _, _, _, _ -> /* Downloads disabled inside read-only sandbox */ }
+                    // Zero JS-to-Kotlin bridge bindings exposed!
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
 
-                    override fun onJsPrompt(
-                        view: WebView?,
-                        url: String?,
-                        message: String?,
-                        defaultValue: String?,
-                        result: JsPromptResult?
-                    ): Boolean {
-                        result?.cancel()
-                        return true
+                        override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsPrompt(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            defaultValue: String?,
+                            result: JsPromptResult?
+                        ): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
+                            result?.cancel()
+                            return true
+                        }
+
+                        override fun onPermissionRequest(request: PermissionRequest?) {
+                            request?.deny()
+                        }
+
+                        override fun onGeolocationPermissionsShowPrompt(
+                            origin: String?,
+                            callback: GeolocationPermissions.Callback?
+                        ) {
+                            callback?.invoke(origin, false, false)
+                        }
+
+                        override fun onShowFileChooser(
+                            webView: WebView?,
+                            filePathCallback: ValueCallback<Array<Uri>>?,
+                            fileChooserParams: FileChooserParams?
+                        ): Boolean = false
+
+                        override fun onCreateWindow(
+                            view: WebView?,
+                            isDialog: Boolean,
+                            isUserGesture: Boolean,
+                            resultMsg: Message?
+                        ): Boolean = false
                     }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                            // Strict read-only sandbox: block ALL top-level navigations/redirects
+                            return true
+                        }
 
-                    override fun onJsBeforeUnload(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                        result?.cancel()
-                        return true
-                    }
-
-                    override fun onPermissionRequest(request: PermissionRequest?) {
-                        request?.deny()
-                    }
-
-                    override fun onGeolocationPermissionsShowPrompt(
-                        origin: String?,
-                        callback: GeolocationPermissions.Callback?
-                    ) {
-                        callback?.invoke(origin, false, false)
-                    }
-
-                    override fun onShowFileChooser(
-                        webView: WebView?,
-                        filePathCallback: ValueCallback<Array<Uri>>?,
-                        fileChooserParams: FileChooserParams?
-                    ): Boolean = false
-
-                    override fun onCreateWindow(
-                        view: WebView?,
-                        isDialog: Boolean,
-                        isUserGesture: Boolean,
-                        resultMsg: Message?
-                    ): Boolean = false
-                }
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        // Strict read-only sandbox: block ALL top-level navigations/redirects
-                        return true
-                    }
-
-                    override fun shouldInterceptRequest(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): WebResourceResponse? {
-                        val decision = classifyArtifactWebViewRequest(
-                            method = request?.method,
-                            url = request?.url?.toString(),
-                            isForMainFrame = request?.isForMainFrame == true
-                        )
-                        return when (decision) {
-                            ArtifactWebViewDecision.SERVE_VIRTUAL_HTML -> WebResourceResponse(
-                                "text/html",
-                                "utf-8",
-                                200,
-                                "OK",
-                                mapOf(
-                                    "Cache-Control" to "no-store",
-                                    "Content-Security-Policy" to SecuritySanitizer.ARTIFACT_CSP_HEADER_VALUE,
-                                    "X-Content-Type-Options" to "nosniff"
-                                ),
-                                ByteArrayInputStream(docBytesRef.get())
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?
+                        ): WebResourceResponse? {
+                            val decision = classifyArtifactWebViewRequest(
+                                method = request?.method,
+                                url = request?.url?.toString(),
+                                isForMainFrame = request?.isForMainFrame == true
                             )
+                            return when (decision) {
+                                ArtifactWebViewDecision.SERVE_VIRTUAL_HTML -> WebResourceResponse(
+                                    "text/html",
+                                    "utf-8",
+                                    200,
+                                    "OK",
+                                    mapOf(
+                                        "Cache-Control" to "no-store",
+                                        "Content-Security-Policy" to SecuritySanitizer.ARTIFACT_CSP_HEADER_VALUE,
+                                        "X-Content-Type-Options" to "nosniff"
+                                    ),
+                                    ByteArrayInputStream(docBytesRef.get())
+                                )
 
-                            ArtifactWebViewDecision.ALLOW_NETWORK_OR_DATA_SUBRESOURCE -> null
+                                ArtifactWebViewDecision.ALLOW_NETWORK_OR_DATA_SUBRESOURCE -> null
 
-                            ArtifactWebViewDecision.BLOCK_403 -> WebResourceResponse(
-                                "text/plain",
-                                "utf-8",
-                                403,
-                                "Forbidden",
-                                mapOf("Cache-Control" to "no-store"),
-                                ByteArrayInputStream("Blocked".toByteArray(Charsets.UTF_8))
-                            )
+                                ArtifactWebViewDecision.BLOCK_403 -> WebResourceResponse(
+                                    "text/plain",
+                                    "utf-8",
+                                    403,
+                                    "Forbidden",
+                                    mapOf("Cache-Control" to "no-store"),
+                                    ByteArrayInputStream("Blocked".toByteArray(Charsets.UTF_8))
+                                )
+                            }
+                        }
+
+                        override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                            handler?.cancel()
+                        }
+
+                        override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
+                            latestOnRenderCrash()
+                            return true
                         }
                     }
-
-                    override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                        handler?.cancel()
-                    }
-
-                    override fun onRenderProcessGone(view: WebView?, detail: RenderProcessGoneDetail?): Boolean {
-                        latestOnRenderCrash()
-                        return true
-                    }
+                    webViewRef.value = this
                 }
-                webViewRef.value = this
+            }.getOrElse {
+                View(hostViewContext).apply {
+                    post { latestOnWebViewUnavailable() }
+                }
             }
         },
-        update = { wv ->
+        update = { view ->
+            val wv = view as? WebView ?: return@AndroidView
             val key = artifactId to isDarkTheme
             if (lastLoadedKey.value != key) {
                 lastLoadedKey.value = key
@@ -761,10 +791,13 @@ private fun ArtifactImageZoomBody(
     modifier: Modifier = Modifier
 ) {
     val editorial = LocalEditorialPalette.current
+    val locales = LocalConfiguration.current.locales
+    val isRussian = !locales.isEmpty && locales[0]?.language.equals("ru", ignoreCase = true)
     val decodeState by produceState<ArtifactImageState>(
         initialValue = ArtifactImageState.Decoding,
         key1 = preview.artifactId,
-        key2 = preview.base64Data
+        key2 = preview.base64Data,
+        key3 = isRussian
     ) {
         value = withContext(Dispatchers.Default) {
             val bytes = decodeBoundedArtifactImageBase64(preview.base64Data)
@@ -773,7 +806,7 @@ private fun ArtifactImageZoomBody(
                 ?: return@withContext ArtifactImageState.Failed
             ArtifactImageState.Ready(
                 bitmap = bmp,
-                formatLabel = detectImageFormatLabel(bytes),
+                formatLabel = detectImageFormatLabel(bytes, isRussian = isRussian),
                 sizeKb = (bytes.size / 1024).coerceAtLeast(1)
             )
         }

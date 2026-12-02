@@ -1,10 +1,13 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { expandLocalEnvVars } from './path-jail.js';
+import { expandLocalEnvVars, resolveWindowsDocumentsDir } from './path-jail.js';
 import type { BridgeConfig } from './types.js';
 
-export const BRIDGE_VERSION = '1.0.7';
+export { resolveWindowsDocumentsDir };
+
+export const BRIDGE_VERSION = '1.0.8';
 
 export function getDefaultScratchDir(): string {
   const userProfile = process.env.USERPROFILE || os.homedir();
@@ -12,8 +15,7 @@ export function getDefaultScratchDir(): string {
 }
 
 export function getDefaultQuickChatDir(): string {
-  const userProfile = process.env.USERPROFILE || os.homedir();
-  return path.join(userProfile, 'Documents', 'Antigravity-QuickChat');
+  return path.join(resolveWindowsDocumentsDir(), 'Antigravity-QuickChat');
 }
 
 export function getDefaultDataDir(): string {
@@ -52,6 +54,30 @@ export function resolveAgyBinary(configuredPath?: string): string {
     }
   }
   return 'agy';
+}
+
+export function isAgyBinaryAvailable(configuredPath?: string): { available: boolean; resolvedPath: string } {
+  const resolved = resolveAgyBinary(configuredPath);
+  if (resolved !== 'agy' && fs.existsSync(resolved)) {
+    return { available: true, resolvedPath: resolved };
+  }
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('where.exe', ['agy'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+        timeout: 2_000,
+      }).trim();
+      const firstLine = out.split(/\r?\n/)[0]?.trim();
+      if (firstLine && fs.existsSync(firstLine)) {
+        return { available: true, resolvedPath: firstLine };
+      }
+    } catch {
+      // Not on PATH
+    }
+  }
+  return { available: false, resolvedPath: resolved };
 }
 
 const VIRTUAL_NIC_PATTERN =
@@ -162,10 +188,25 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       try {
-        raw = JSON.parse(fs.readFileSync(candidate, 'utf8')) as Partial<BridgeConfig>;
+        const text = fs.readFileSync(candidate, 'utf8').trim();
+        if (!text) {
+          throw new Error('Empty configuration file');
+        }
+        const parsed = JSON.parse(text);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Configuration root must be a JSON object');
+        }
+        raw = parsed as Partial<BridgeConfig>;
         break;
       } catch (err) {
-        throw new Error(`Failed to parse bridge config at ${candidate}: ${(err as Error).message}`);
+        // FRT-11: Quarantine corrupt/truncated config so Bridge never enters an infinite boot crash loop
+        const stamp = Date.now();
+        try {
+          fs.renameSync(candidate, `${candidate}.corrupt-${stamp}`);
+        } catch {}
+        console.warn(
+          `[config] Quarantined unreadable bridge config at ${path.basename(candidate)} (${(err as Error).message}); falling back to safe defaults.`
+        );
       }
     }
   }
@@ -174,7 +215,7 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
     {
       id: 'documents',
       label: 'Documents',
-      path: '%USERPROFILE%\\Documents',
+      path: resolveWindowsDocumentsDir(),
     },
   ];
 
@@ -223,6 +264,17 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
     watchAllowlist: Array.isArray(raw.watchAllowlist) ? raw.watchAllowlist : [],
     allowedHosts: Array.isArray(raw.allowedHosts) ? raw.allowedHosts : [],
     tunnelHostname: raw.tunnelHostname,
+    tunnelToken:
+      typeof raw.tunnelToken === 'string' && raw.tunnelToken.trim()
+        ? raw.tunnelToken.trim()
+        : undefined,
+    discoveryRelays: Array.isArray(raw.discoveryRelays)
+      ? raw.discoveryRelays.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+      : undefined,
+    antigravityInstallDir:
+      typeof raw.antigravityInstallDir === 'string' && raw.antigravityInstallDir.trim()
+        ? expandLocalEnvVars(raw.antigravityInstallDir.trim())
+        : undefined,
     // Security ceiling locked OFF by default (P3 / RT-P0-1 / C3)
     allowRemoteAuto: Boolean(raw.allowRemoteAuto === true),
     allowRemoteTurbo: Boolean(raw.allowRemoteTurbo === true),

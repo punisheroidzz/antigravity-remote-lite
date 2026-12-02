@@ -67,6 +67,7 @@ import app.antigravity.remote.network.LoginV3Exception
 import app.antigravity.remote.security.E2eeCrypto
 import app.antigravity.remote.security.SecureVault
 import app.antigravity.remote.security.SecuritySanitizer
+import app.antigravity.remote.security.TunnelDiscovery
 import app.antigravity.remote.service.RemoteBridgeService
 import app.antigravity.remote.swarm.HiveViewMode
 import app.antigravity.remote.swarm.PollenPacketEvent
@@ -90,8 +91,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.decodeFromJsonElement
 import java.io.File
+import java.io.FileInputStream
 import java.net.Inet4Address
 import java.net.InetAddress
+import java.security.MessageDigest
 import java.time.ZoneId
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -100,8 +103,25 @@ enum class AppTab { CHAT, SWARM }
 enum class DiscoveryProbeState { IDLE, SEARCHING, READY, OFFLINE }
 
 internal const val MAX_STAGED_ATTACHMENTS = 8
+internal const val MAX_HELD_PROMPTS_PER_WINDOW = 10
 const val PROJECT_FILTER_ALL = "__all__"
 const val PROJECT_FILTER_GENERAL = "__general__"
+
+internal fun deduplicateMessagesKeepingLatest(
+    messages: List<ChatMessageDto>
+): List<ChatMessageDto> {
+    if (messages.size <= 1) return messages
+    val map = LinkedHashMap<String, ChatMessageDto>(messages.size)
+    for (msg in messages) {
+        map[msg.messageId] = msg
+    }
+    return map.values.toList()
+}
+
+internal fun deduplicatePermissions(
+    perms: List<PermissionRequestDto>
+): List<PermissionRequestDto> =
+    if (perms.size <= 1) perms else perms.distinctBy { it.permId }
 
 internal fun filterWindowsByProject(
     windows: List<WindowSummaryDto>,
@@ -606,6 +626,8 @@ data class MainUiState(
     val swarmsByWindow: Map<String, SwarmHiveUiState> = emptyMap(),
     val swarm: SwarmHiveUiState = SwarmHiveUiState(),
     val stagedAttachments: List<CompressedImage> = emptyList(),
+    val stagedAttachmentsByWindow: Map<String, List<CompressedImage>> = emptyMap(),
+    val draftsByWindow: Map<String, String> = emptyMap(),
     val isCompressingImage: Boolean = false,
     val isSendingPrompt: Boolean = false,
     val isCreatingWindow: Boolean = false,
@@ -662,11 +684,29 @@ data class MainUiState(
     val generalChatCount: Int
         get() = windows.count { it.projectKey.isNullOrBlank() }
 
+    val activeDraft: String
+        get() = activeWindow?.let { draftsByWindow[it.windowId] } ?: ""
+
+    val activeStagedAttachments: List<CompressedImage>
+        get() {
+            val winId = activeWindow?.windowId
+            return when {
+                winId != null && stagedAttachmentsByWindow.containsKey(winId) ->
+                    stagedAttachmentsByWindow[winId].orEmpty()
+                winId != null && stagedAttachmentsByWindow.isNotEmpty() ->
+                    emptyList()
+                else -> stagedAttachments
+            }
+        }
+
     val stagedAttachment: CompressedImage?
-        get() = stagedAttachments.firstOrNull()
+        get() = activeStagedAttachments.firstOrNull()
 
     val activeDisplayItems: List<ChatDisplayItem>
-        get() = ThoughtDisplayGrouper.groupForDisplay(activeMessages, isRussian = languagePreference.isRussian)
+        get() = ThoughtDisplayGrouper.groupForDisplay(
+            activeMessages,
+            isRussian = languagePreference.isRussian
+        ).distinctBy { it.stableKey }
 
     val availableSlashCommands: List<SlashCommandDto>
         get() = SlashCommandsCatalog.sanitizeAndMerge(capabilities.slashCommands, isRussian = languagePreference.isRussian)
@@ -773,6 +813,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val lastNotifiedReplyMsgByWindow = LinkedHashMap<String, String>()
     @Volatile
     private var pendingNotificationWindowId: String? = null
+    @Volatile
+    private var pendingSharedUris: Pair<Long, List<Uri>>? = null
+    private val lastDefaultNetworkHandle = AtomicLong(-1L)
     private val activeCompressionOps = AtomicInteger(0)
     private val localOptimisticSeq = AtomicLong(0L)
 
@@ -848,7 +891,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastObservedVpnActive = vpnNow
             bridgeClient.setSystemVpnActive(vpnNow)
             syncWifiNetworkToBridge(triggerReconnectIfChanged = false)
-            triggerVpnAwareReconnect()
+            // NET-03: Avoid cold-start double-connect race when registerDefaultNetworkCallback fires
+            // immediately while bootstrapFromVault() already started handshake #1.
+            val newHandle = runCatching { network.networkHandle }.getOrDefault(-1L)
+            val prevHandle = lastDefaultNetworkHandle.getAndSet(newHandle)
+            val isInitialCallback = prevHandle == -1L
+            val phase = _uiState.value.connection.phase
+            if (!isInitialCallback) {
+                if (newHandle != prevHandle || phase != ConnectionPhase.ONLINE) {
+                    triggerVpnAwareReconnect()
+                }
+            } else if (phase != ConnectionPhase.ONLINE && phase != ConnectionPhase.CONNECTING) {
+                triggerVpnAwareReconnect()
+            }
         }
 
         override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
@@ -867,6 +922,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastObservedVpnActive = vpnNow
             bridgeClient.setSystemVpnActive(vpnNow)
             syncWifiNetworkToBridge(triggerReconnectIfChanged = false)
+            // NET-01 / NET-03: Verify live socket immediately when default route drops
+            if (_uiState.value.connection.phase == ConnectionPhase.ONLINE) {
+                bridgeClient.verifyAliveOrReconnect(ackTimeoutMs = 1_500L)
+            }
         }
     }
 
@@ -917,6 +976,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         observeConnectionState()
         observeIncomingFrames()
         observeDiscoveredConfigUpdates()
+        cleanupStaleApkUpdates()
         bootstrapFromVault()
         runCatching { connectivityManager?.registerDefaultNetworkCallback(networkCallback) }
         runCatching {
@@ -1080,7 +1140,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val activeBundle = effectiveDiscoveryBundle
             bridgeClient.setDiscoveryBundleFallback(activeBundle)
 
-            val cfg = vault.loadConfig()
+            val rawCfg = vault.loadConfig()
+            // ONB-02 Part A: Clean up any legacy persisted all-zero placeholder Gist URL on upgrade
+            val cfg = if (
+                rawCfg != null &&
+                !rawCfg.discoveryUrl.isNullOrBlank() &&
+                TunnelDiscovery.extractGistId(rawCfg.discoveryUrl) == null
+            ) {
+                rawCfg.copy(discoveryUrl = null).also { cleaned ->
+                    runCatching { vault.saveConfig(cleaned) }
+                }
+            } else {
+                rawCfg
+            }
             val bioEnabled = vault.biometricLockFlow.first()
             val cachedJson = if (cfg?.isPaired == true) vault.loadOfflineCache() else null
             val cached = cachedJson?.let { raw ->
@@ -1090,8 +1162,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { state ->
                 val sortedCachedWindows = sortWindowsByUpdatedDesc(cached?.windows.orEmpty())
                 val cachedProjects = cached?.projects?.map { sanitizeProject(it) }.orEmpty()
+                val cachedMsgs = cached?.messagesByWindow
+                    ?.mapValues { (_, list) -> deduplicateMessagesKeepingLatest(list) }
+                    ?: emptyMap()
                 // Seed notification dedupe map from cached latest agent messages so cold start never re-notifies old turns
-                cached?.messagesByWindow?.forEach { (wId, msgs) ->
+                cachedMsgs.forEach { (wId, msgs) ->
                     msgs.lastOrNull { it.role == "agent" && !it.isStreaming && it.text.isNotBlank() }?.let { lastAg ->
                         lastNotifiedReplyMsgByWindow[wId] = lastAg.messageId
                     }
@@ -1112,7 +1187,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val cachedCaps = (cached?.capabilities ?: CapabilitiesDto()).let { caps ->
                     caps.copy(slashCommands = SlashCommandsCatalog.sanitizeAndMerge(caps.slashCommands, isRussian = resolvedLang.isRussian))
                 }
-                val cachedMsgs = cached?.messagesByWindow ?: emptyMap()
                 val seededActivity = mergeWindowLastActivityMap(
                     previous = emptyMap(),
                     windows = sortedCachedWindows,
@@ -1145,6 +1219,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else if (activeBundle != null) {
                 probeLaptopForLogin()
             }
+            flushPendingSharedUrisIfReady()
         }
     }
 
@@ -1176,7 +1251,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             state.activeWindow?.windowId?.let { activeId ->
                 RemoteBridgeService.cancelWindowReplyNotification(appContext, activeId)
             }
-            if (state.connection.phase == ConnectionPhase.DISCONNECTED ||
+            if (state.connection.phase == ConnectionPhase.ONLINE) {
+                bridgeClient.verifyAliveOrReconnect()
+            } else if (state.connection.phase == ConnectionPhase.DISCONNECTED ||
                 state.connection.phase == ConnectionPhase.RECONNECTING
             ) {
                 bridgeClient.reconnectNow()
@@ -1195,6 +1272,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastBackgroundedElapsedMs = 0L
         biometricRelockSuppression.clear()
         _uiState.update { it.copy(isAppLocked = false) }
+        flushPendingSharedUrisIfReady()
     }
 
     fun setBiometricLockEnabled(enabled: Boolean) {
@@ -1453,6 +1531,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(loginRateLimitRemainingSec = 0) }
     }
 
+    private fun cleanupStaleApkUpdates() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(appContext.cacheDir, "apk-updates")
+                if (!dir.exists() || !dir.isDirectory) return@runCatching
+                val cutoffMs = System.currentTimeMillis() - APK_CACHE_TTL_MS
+                dir.listFiles()?.forEach { f ->
+                    if (!f.isFile) return@forEach
+                    val isTemp = f.name.endsWith(".tmp") || f.name.endsWith(".part")
+                    val isExpired = f.lastModified() in 1L until cutoffMs
+                    if (isTemp || isExpired) {
+                        runCatching { f.delete() }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun sha256HexFile(file: File): String? = runCatching {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(16 * 1024)
+        FileInputStream(file).use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        digest.digest().joinToString("") { "%02x".format(it) }
+    }.getOrNull()
+
+    private fun isValidCachedApk(file: File, expectedSha256: String): Boolean {
+        val cleanExpected = expectedSha256.trim().lowercase()
+        if (cleanExpected.length != 64 || !file.isFile || file.length() <= 0L) return false
+        return sha256HexFile(file) == cleanExpected
+    }
+
     fun checkAndDownloadAppUpdate() {
         val state = _uiState.value
         if (state.isCheckingUpdate) return
@@ -1486,8 +1601,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 _snackbarMessages.tryEmit(str(R.string.vm_update_no_sha))
                                 return@launch
                             }
+                            // CHAT-03: Skip redundant re-download if cached APK already matches expected SHA-256
+                            if (withContext(Dispatchers.IO) { isValidCachedApk(targetFile, expectedSha) }) {
+                                _apkReadyToInstall.tryEmit(targetFile)
+                                return@launch
+                            }
                             _uiState.update { it.copy(updateStatusText = str(R.string.vm_update_downloading, info.versionName)) }
-                            val dlRes = bridgeClient.downloadAppUpdateApk(targetFile, expectedSha)
+                            val dlRes = bridgeClient.downloadAppUpdateApk(
+                                targetFile = targetFile,
+                                expectedSha256 = expectedSha,
+                                onProgress = { pct ->
+                                    _uiState.update {
+                                        it.copy(updateStatusText = str(R.string.vm_update_downloading_pct, info.versionName, pct))
+                                    }
+                                }
+                            )
                             dlRes.onSuccess { file ->
                                 _apkReadyToInstall.tryEmit(file)
                             }.onFailure { err ->
@@ -1526,11 +1654,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _snackbarMessages.tryEmit(upToDateMessage)
                         return@launch
                     }
+                    // CHAT-03: Skip redundant re-download if cached APK already matches GitHub SHA-256
+                    if (withContext(Dispatchers.IO) { isValidCachedApk(targetFile, ghInfo.sha256) }) {
+                        _apkReadyToInstall.tryEmit(targetFile)
+                        return@launch
+                    }
                     _uiState.update { it.copy(updateStatusText = str(R.string.vm_update_downloading, ghInfo.versionName)) }
                     val dlRes = bridgeClient.downloadPublicGitHubApk(
                         downloadUrl = ghInfo.downloadUrl,
                         targetFile = targetFile,
-                        expectedSha256 = ghInfo.sha256
+                        expectedSha256 = ghInfo.sha256,
+                        onProgress = { pct ->
+                            _uiState.update {
+                                it.copy(updateStatusText = str(R.string.vm_update_downloading_pct, ghInfo.versionName, pct))
+                            }
+                        }
                     )
                     dlRes.onSuccess { file ->
                         _apkReadyToInstall.tryEmit(file)
@@ -1553,7 +1691,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             RemoteBridgeService.stop(appContext)
             return
         }
-        if (!isAppInForeground) return
 
         val localized = locCtx()
         val runningWindows = state.windows.count { it.runState == "running" }
@@ -1573,7 +1710,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 localized.getString(R.string.status_connecting)
             else -> localized.getString(R.string.status_disconnected)
         }
-        RemoteBridgeService.startOrUpdateForeground(localized, statusText, state.languagePreference.code)
+        // NET-02: Update already-running FGS notification directly via NotificationManager while backgrounded
+        // without ever invoking startForegroundService() from background (Android 12–15 safe).
+        if (isAppInForeground) {
+            RemoteBridgeService.startOrUpdateForeground(localized, statusText, state.languagePreference.code)
+        } else {
+            RemoteBridgeService.updateNotificationIfRunning(localized, statusText, state.languagePreference.code)
+        }
     }
 
     // =========================================================================
@@ -1589,7 +1732,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (trimmed.startsWith("ag2://", ignoreCase = true)) {
-            val parsedV2 = SetupUriV2Parser.parse(trimmed)
+            val parsedV2 = SetupUriV2Parser.parse(trimmed, isRussian = _uiState.value.languagePreference.isRussian)
             parsedV2.onFailure { err ->
                 _uiState.update { it.copy(pairingError = err.message ?: str(R.string.vm_err_parse_setup)) }
             }.onSuccess { setup ->
@@ -1698,6 +1841,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun unpair() {
         val oldKeyAlias = _uiState.value.config?.keyAlias.orEmpty()
+        pendingSharedUris = null
         biometricRelockSuppression.clear()
         clearMemCachedPhotos()
         artifactFetchJob?.cancel()
@@ -1828,6 +1972,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         ),
                         capabilities = mergedCaps,
                         activeWindowId = nextActiveId,
+                        stagedAttachments = nextActiveId?.let { state.stagedAttachmentsByWindow[it] }
+                            ?: if (state.stagedAttachmentsByWindow.isEmpty()) state.stagedAttachments else emptyList(),
                         activeTab = nextTab,
                         swarm = nextSwarm
                     )
@@ -1859,9 +2005,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 state.swarmsByWindow[windowId]
                     ?: SwarmHiveUiState(isOnline = state.connection.phase == ConnectionPhase.ONLINE)
             }
+            val nextStaged = state.stagedAttachmentsByWindow[windowId].orEmpty()
             state.copy(
                 windows = updatedWindows,
                 activeWindowId = windowId,
+                stagedAttachments = nextStaged,
                 activeTab = nextTab,
                 swarm = nextSwarm
             )
@@ -1907,6 +2055,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             windows = sortWindowsByUpdatedDesc(listOf(cleanWin) + filtered),
                             lastActivityAtMs = nextActivityMap,
                             activeWindowId = cleanWin.windowId,
+                            stagedAttachments = cur.stagedAttachmentsByWindow[cleanWin.windowId].orEmpty(),
                             activeTab = AppTab.CHAT,
                             swarm = nextSwarm
                         )
@@ -1948,9 +2097,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val removedPermIds = state.pendingPermissions
                 .filter { it.windowId == windowId }
                 .mapTo(HashSet()) { it.permId }
+            val nextStagedMap = state.stagedAttachmentsByWindow - windowId
             state.copy(
                 windows = remaining,
                 activeWindowId = nextActive,
+                heldQueuedByWindow = state.heldQueuedByWindow - windowId,
+                draftsByWindow = state.draftsByWindow - windowId,
+                stagedAttachmentsByWindow = nextStagedMap,
+                stagedAttachments = nextActive?.let { nextStagedMap[it] }.orEmpty(),
                 activeTab = nextTab,
                 swarmsByWindow = nextSwarms,
                 swarm = nextSwarm,
@@ -1968,9 +2122,80 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Image Attachment Pipeline (Photo Picker + Android Share Sheet, up to 8)
     // =========================================================================
 
+    /**
+     * CHAT-02: Buffers incoming Android Share Sheet image URIs when the app is still
+     * initializing from encrypted vault (cold start) or gated behind biometric lock,
+     * and drains them automatically once ready & unlocked.
+     */
+    fun queueSharedImagesFromIntent(uris: List<Uri>) {
+        val bounded = uris.take(MAX_STAGED_ATTACHMENTS)
+        if (bounded.isEmpty()) return
+        val state = _uiState.value
+        if (!state.isInitialized) {
+            pendingSharedUris = SystemClock.elapsedRealtime() to bounded
+            return
+        }
+        if (!state.isPaired) {
+            pendingSharedUris = null
+            _snackbarMessages.tryEmit(str(R.string.share_err_not_paired))
+            return
+        }
+        if (state.isAppLocked) {
+            pendingSharedUris = SystemClock.elapsedRealtime() to bounded
+            return
+        }
+        stageImageUris(bounded)
+    }
+
+    private fun flushPendingSharedUrisIfReady() {
+        val pending = pendingSharedUris ?: return
+        val state = _uiState.value
+        if (!state.isInitialized) return
+        val ageMs = SystemClock.elapsedRealtime() - pending.first
+        if (ageMs < 0L || ageMs > SHARED_URI_BUFFER_TTL_MS) {
+            pendingSharedUris = null
+            return
+        }
+        if (!state.isPaired) {
+            pendingSharedUris = null
+            _snackbarMessages.tryEmit(str(R.string.share_err_not_paired))
+            return
+        }
+        if (state.isAppLocked) return
+        pendingSharedUris = null
+        stageImageUris(pending.second)
+    }
+
+    fun updateDraftForWindow(windowId: String, text: String) {
+        val cleanWinId = windowId.trim()
+        if (cleanWinId.isEmpty()) return
+        val bounded = text.take(MAX_CHAT_MSG_LEN)
+        _uiState.update { cur ->
+            val prev = cur.draftsByWindow[cleanWinId] ?: ""
+            if (prev == bounded) return@update cur
+            val nextDrafts = if (bounded.isEmpty()) {
+                cur.draftsByWindow - cleanWinId
+            } else {
+                cur.draftsByWindow + (cleanWinId to bounded)
+            }
+            cur.copy(draftsByWindow = nextDrafts)
+        }
+    }
+
+    private fun restoreDraftIfBlank(windowId: String, text: String) {
+        if (windowId.isBlank() || text.isBlank()) return
+        val bounded = text.take(MAX_CHAT_MSG_LEN)
+        _uiState.update { cur ->
+            if (!cur.draftsByWindow[windowId].isNullOrBlank()) return@update cur
+            cur.copy(draftsByWindow = cur.draftsByWindow + (windowId to bounded))
+        }
+    }
+
     fun stageImageUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
-        val currentCount = _uiState.value.stagedAttachments.size
+        val initialState = _uiState.value
+        val targetWinId = initialState.activeWindow?.windowId
+        val currentCount = initialState.activeStagedAttachments.size
         val room = (MAX_STAGED_ATTACHMENTS - currentCount).coerceAtLeast(0)
         if (room <= 0) {
             _snackbarMessages.tryEmit(str(R.string.vm_err_max_photos, MAX_STAGED_ATTACHMENTS))
@@ -1985,24 +2210,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activeCompressionOps.incrementAndGet()
             _uiState.update { it.copy(isCompressingImage = true, activeTab = AppTab.CHAT) }
             try {
+                val isRu = _uiState.value.languagePreference.isRussian
                 val compressedList = mutableListOf<CompressedImage>()
                 var lastErrMsg: String? = null
                 for (uri in toCompress) {
                     val res = withContext(Dispatchers.IO) {
-                        runCatching { ImageCompressor.compress(appContext, uri) }
+                        runCatching { ImageCompressor.compress(appContext, uri, isRussian = isRu) }
                     }
                     res.onSuccess { compressedList += it }
                         .onFailure { err -> lastErrMsg = err.message ?: str(R.string.vm_err_compress_photo) }
                 }
                 if (compressedList.isNotEmpty()) {
                     _uiState.update { cur ->
-                        cur.copy(
-                            stagedAttachments = appendStagedAttachments(
-                                current = cur.stagedAttachments,
+                        val resolvedWinId = targetWinId ?: cur.activeWindow?.windowId
+                        if (resolvedWinId != null) {
+                            val existingForWin = cur.stagedAttachmentsByWindow[resolvedWinId]
+                                ?: if (cur.stagedAttachmentsByWindow.isEmpty()) cur.stagedAttachments else emptyList()
+                            val updatedForWin = appendStagedAttachments(
+                                current = existingForWin,
                                 incoming = compressedList,
                                 maxCount = MAX_STAGED_ATTACHMENTS
                             )
-                        )
+                            val nextMap = cur.stagedAttachmentsByWindow + (resolvedWinId to updatedForWin)
+                            cur.copy(
+                                stagedAttachmentsByWindow = nextMap,
+                                stagedAttachments = if (cur.activeWindow?.windowId == resolvedWinId) updatedForWin else cur.stagedAttachments
+                            )
+                        } else {
+                            cur.copy(
+                                stagedAttachments = appendStagedAttachments(
+                                    current = cur.stagedAttachments,
+                                    incoming = compressedList,
+                                    maxCount = MAX_STAGED_ATTACHMENTS
+                                )
+                            )
+                        }
                     }
                 }
                 if (lastErrMsg != null) {
@@ -2021,16 +2263,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeStagedAttachment(index: Int) {
         _uiState.update { cur ->
-            cur.copy(stagedAttachments = removeStagedAttachmentAt(cur.stagedAttachments, index))
+            val winId = cur.activeWindow?.windowId
+            val updated = removeStagedAttachmentAt(cur.activeStagedAttachments, index)
+            if (winId != null) {
+                val nextMap = if (updated.isEmpty()) {
+                    cur.stagedAttachmentsByWindow - winId
+                } else {
+                    cur.stagedAttachmentsByWindow + (winId to updated)
+                }
+                cur.copy(stagedAttachmentsByWindow = nextMap, stagedAttachments = updated)
+            } else {
+                cur.copy(stagedAttachments = updated)
+            }
         }
     }
 
     fun clearStagedAttachment() {
-        _uiState.update { it.copy(stagedAttachments = emptyList()) }
+        _uiState.update { cur ->
+            val winId = cur.activeWindow?.windowId
+            if (winId != null) {
+                cur.copy(
+                    stagedAttachmentsByWindow = cur.stagedAttachmentsByWindow - winId,
+                    stagedAttachments = emptyList()
+                )
+            } else {
+                cur.copy(stagedAttachments = emptyList())
+            }
+        }
     }
 
     fun filterSlashCommands(draftText: String): List<SlashCommandDto> =
-        app.antigravity.remote.data.filterSlashCommands(draftText, _uiState.value.capabilities)
+        app.antigravity.remote.data.filterSlashCommands(
+            input = draftText,
+            capabilities = _uiState.value.capabilities,
+            isRussian = _uiState.value.languagePreference.isRussian
+        )
 
     // =========================================================================
     // Feature 6: In-App Read-Only Mockup & Artifact Preview
@@ -2215,7 +2482,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val cleanText = rawText.trim()
-        val stagedList = state.stagedAttachments.take(MAX_STAGED_ATTACHMENTS)
+        val stagedList = state.activeStagedAttachments.take(MAX_STAGED_ATTACHMENTS)
         // Guard strictly against concurrent double-tap upload/send — explicitly ALLOW mid-turn follow-ups
         // while `win.runState == "running"` without ever calling `cancelActiveTurn()`.
         if (!canSendPromptNow(hasActiveWindow = true, isSendingPrompt = state.isSendingPrompt, cleanText = cleanText, stagedCount = stagedList.size)) {
@@ -2243,19 +2510,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 displayText = SecuritySanitizer.sanitizeMultiline(promptText, MAX_CHAT_MSG_LEN),
                 stagedAttachments = stagedList
             )
+            var enqueued = false
             _uiState.update { cur ->
+                enqueued = false
                 val curQueue = cur.heldQueuedByWindow[win.windowId].orEmpty()
-                if (curQueue.size >= 10) {
+                if (curQueue.size >= MAX_HELD_PROMPTS_PER_WINDOW) {
                     return@update cur
+                }
+                enqueued = true
+                val curForWin = cur.stagedAttachmentsByWindow[win.windowId]
+                    ?: if (cur.stagedAttachmentsByWindow.isEmpty()) cur.stagedAttachments else emptyList()
+                val remainingStaged = curForWin.drop(stagedList.size)
+                val nextStagedMap = if (remainingStaged.isEmpty()) {
+                    cur.stagedAttachmentsByWindow - win.windowId
+                } else {
+                    cur.stagedAttachmentsByWindow + (win.windowId to remainingStaged)
                 }
                 cur.copy(
                     heldQueuedByWindow = cur.heldQueuedByWindow + (win.windowId to (curQueue + heldItem)),
-                    stagedAttachments = cur.stagedAttachments.drop(stagedList.size)
+                    stagedAttachmentsByWindow = nextStagedMap,
+                    stagedAttachments = if (cur.activeWindow?.windowId == win.windowId) remainingStaged else cur.stagedAttachments,
+                    draftsByWindow = cur.draftsByWindow - win.windowId
                 )
+            }
+            if (!enqueued) {
+                // NET-04: Never silently drop the 11th held prompt — restore draft and notify user
+                restoreDraftIfBlank(win.windowId, rawText)
+                onRestoreDraft()
+                _snackbarMessages.tryEmit(str(R.string.vm_err_held_queue_full, MAX_HELD_PROMPTS_PER_WINDOW))
+                return
             }
             maybeAutoFlushHeldQueue(win.windowId)
             return
         }
+
+        var acquired = false
+        _uiState.update { cur ->
+            acquired = false
+            if (cur.isSendingPrompt) return@update cur
+            acquired = true
+            cur.copy(
+                isSendingPrompt = true,
+                draftsByWindow = cur.draftsByWindow - win.windowId
+            )
+        }
+        if (!acquired) return
 
         dispatchPromptInternal(
             windowId = win.windowId,
@@ -2263,13 +2562,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stagedList = stagedList,
             consumeComposerAttachments = true,
             sendImmediate = false,
-            onFailureRestore = onRestoreDraft
+            onFailureRestore = {
+                restoreDraftIfBlank(win.windowId, rawText)
+                onRestoreDraft()
+            }
         )
     }
 
     fun sendHeldPromptNow(heldId: String) {
         var popped: HeldQueuedPromptUi? = null
         _uiState.update { cur ->
+            popped = null
+            // NET-04: Guard isSendingPrompt atomically BEFORE popping so double-tap never drops queued item
+            if (cur.isSendingPrompt) return@update cur
             val nextMap = LinkedHashMap<String, List<HeldQueuedPromptUi>>()
             for ((wId, list) in cur.heldQueuedByWindow) {
                 val match = list.firstOrNull { it.id == heldId }
@@ -2281,7 +2586,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     nextMap[wId] = list
                 }
             }
-            cur.copy(heldQueuedByWindow = nextMap)
+            if (popped == null) return@update cur
+            cur.copy(heldQueuedByWindow = nextMap, isSendingPrompt = true)
         }
         val item = popped ?: return
         dispatchPromptInternal(
@@ -2313,6 +2619,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun editHeldPrompt(heldId: String): String? {
         var popped: HeldQueuedPromptUi? = null
         _uiState.update { cur ->
+            popped = null
             val nextMap = LinkedHashMap<String, List<HeldQueuedPromptUi>>()
             for ((wId, list) in cur.heldQueuedByWindow) {
                 val match = list.firstOrNull { it.id == heldId }
@@ -2324,14 +2631,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     nextMap[wId] = list
                 }
             }
-            val restoredStaged = if (popped != null && popped!!.stagedAttachments.isNotEmpty()) {
-                (cur.stagedAttachments + popped!!.stagedAttachments).take(MAX_STAGED_ATTACHMENTS)
+            val item = popped ?: return@update cur
+            val targetWinId = item.windowId
+            val existingForWin = cur.stagedAttachmentsByWindow[targetWinId]
+                ?: if (cur.stagedAttachmentsByWindow.isEmpty() && cur.activeWindow?.windowId == targetWinId) {
+                    cur.stagedAttachments
+                } else {
+                    emptyList()
+                }
+            val restoredForWin = if (item.stagedAttachments.isNotEmpty()) {
+                (existingForWin + item.stagedAttachments).take(MAX_STAGED_ATTACHMENTS)
             } else {
-                cur.stagedAttachments
+                existingForWin
+            }
+            val nextStagedMap = if (restoredForWin.isEmpty()) {
+                cur.stagedAttachmentsByWindow - targetWinId
+            } else {
+                cur.stagedAttachmentsByWindow + (targetWinId to restoredForWin)
+            }
+            val nextDrafts = if (item.rawText.isNotEmpty()) {
+                cur.draftsByWindow + (targetWinId to item.rawText.take(MAX_CHAT_MSG_LEN))
+            } else {
+                cur.draftsByWindow
             }
             cur.copy(
                 heldQueuedByWindow = nextMap,
-                stagedAttachments = restoredStaged
+                stagedAttachmentsByWindow = nextStagedMap,
+                stagedAttachments = if (cur.activeWindow?.windowId == targetWinId) restoredForWin else cur.stagedAttachments,
+                draftsByWindow = nextDrafts
             )
         }
         return popped?.rawText
@@ -2340,6 +2667,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun maybeAutoFlushHeldQueue(windowId: String) {
         var nextToSend: HeldQueuedPromptUi? = null
         _uiState.update { cur ->
+            nextToSend = null
+            if (cur.connection.phase != ConnectionPhase.ONLINE) return@update cur
             val win = cur.windows.firstOrNull { it.windowId == windowId } ?: return@update cur
             if (win.runState == "running" || cur.isSendingPrompt) return@update cur
             val list = cur.heldQueuedByWindow[windowId].orEmpty()
@@ -2351,7 +2680,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 cur.heldQueuedByWindow + (windowId to rest)
             }
-            cur.copy(heldQueuedByWindow = nextMap)
+            cur.copy(heldQueuedByWindow = nextMap, isSendingPrompt = true)
         }
         val item = nextToSend ?: return
         dispatchPromptInternal(
@@ -2369,6 +2698,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    /**
+     * NET-04: Sequentially drains the next idle window that still has held-queued prompts
+     * (e.g. after reconnect `hello` when multiple idle windows had queued prompts).
+     */
+    private fun flushNextIdleHeldWindow() {
+        val state = _uiState.value
+        if (state.connection.phase != ConnectionPhase.ONLINE || state.isSendingPrompt) return
+        val nextWindowId = state.windows.firstOrNull { w ->
+            w.runState != "running" && state.heldQueuedByWindow[w.windowId].orEmpty().isNotEmpty()
+        }?.windowId ?: return
+        maybeAutoFlushHeldQueue(nextWindowId)
+    }
+
     private fun dispatchPromptInternal(
         windowId: String,
         promptText: String,
@@ -2378,83 +2720,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onFailureRestore: () -> Unit
     ) {
         viewModelScope.launch {
+            var shouldFlushNext = false
             _uiState.update { it.copy(isSendingPrompt = true) }
-
-            val attachmentIds = mutableListOf<String>()
-            for (staged in stagedList) {
-                var uploadRes = bridgeClient.uploadCompressedImage(staged)
-                if (uploadRes.isFailure) {
-                    // Retry once after brief settle in case LAN/tunnel route just switched
-                    delay(450L)
-                    uploadRes = bridgeClient.uploadCompressedImage(staged)
+            try {
+                val attachmentIds = mutableListOf<String>()
+                for (staged in stagedList) {
+                    var uploadRes = bridgeClient.uploadCompressedImage(staged)
+                    if (uploadRes.isFailure) {
+                        // Retry once after brief settle in case LAN/tunnel route just switched
+                        delay(450L)
+                        uploadRes = bridgeClient.uploadCompressedImage(staged)
+                    }
+                    if (uploadRes.isFailure) {
+                        onFailureRestore()
+                        _snackbarMessages.tryEmit(
+                            uploadRes.exceptionOrNull()?.message ?: str(R.string.vm_err_upload_photo)
+                        )
+                        return@launch
+                    }
+                    val uploadedId = uploadRes.getOrThrow().attachmentId
+                    attachmentIds += uploadedId
+                    withContext(Dispatchers.IO) {
+                        saveChatPhotoToCache(uploadedId, staged.bytes)
+                    }
                 }
-                if (uploadRes.isFailure) {
-                    _uiState.update { it.copy(isSendingPrompt = false) }
+
+                val isFollowUp = !sendImmediate && _uiState.value.windows
+                    .firstOrNull { it.windowId == windowId }
+                    ?.runState == "running"
+
+                val sent = bridgeClient.sendPrompt(
+                    windowId = windowId,
+                    text = promptText,
+                    attachmentIds = attachmentIds,
+                    sendImmediate = sendImmediate
+                )
+                if (!sent) {
                     onFailureRestore()
-                    _snackbarMessages.tryEmit(
-                        uploadRes.exceptionOrNull()?.message ?: str(R.string.vm_err_upload_photo)
-                    )
+                    _snackbarMessages.tryEmit(str(R.string.vm_err_send_offline))
                     return@launch
                 }
-                val uploadedId = uploadRes.getOrThrow().attachmentId
-                attachmentIds += uploadedId
-                withContext(Dispatchers.IO) {
-                    saveChatPhotoToCache(uploadedId, staged.bytes)
-                }
-            }
 
-            val isFollowUp = !sendImmediate && _uiState.value.windows
-                .firstOrNull { it.windowId == windowId }
-                ?.runState == "running"
-
-            val sent = bridgeClient.sendPrompt(
-                windowId = windowId,
-                text = promptText,
-                attachmentIds = attachmentIds,
-                sendImmediate = sendImmediate
-            )
-            if (!sent) {
-                _uiState.update { it.copy(isSendingPrompt = false) }
-                onFailureRestore()
-                _snackbarMessages.tryEmit(str(R.string.vm_err_send_offline))
-                return@launch
-            }
-
-            val sentAtMs = System.currentTimeMillis()
-            val optimistic = ChatMessageDto(
-                messageId = "local_${sentAtMs}_${localOptimisticSeq.incrementAndGet()}",
-                role = "user",
-                text = SecuritySanitizer.sanitizeMultiline(promptText, MAX_CHAT_MSG_LEN),
-                isStreaming = false,
-                hasImage = attachmentIds.isNotEmpty(),
-                attachmentIds = attachmentIds.toList(),
-                queued = isFollowUp,
-                createdAt = sentAtMs,
-                updatedAt = sentAtMs
-            )
-            _uiState.update { cur ->
-                val list = (cur.messagesByWindow[windowId].orEmpty() + optimistic)
-                    .takeLast(MAX_MESSAGES_PER_WINDOW)
-                val updatedWins = bumpWindowAndSort(
-                    windows = cur.windows,
-                    windowId = windowId,
-                    updatedAtMs = sentAtMs,
-                    runState = "running"
+                val sentAtMs = System.currentTimeMillis()
+                val optimistic = ChatMessageDto(
+                    messageId = "local_${sentAtMs}_${localOptimisticSeq.incrementAndGet()}",
+                    role = "user",
+                    text = SecuritySanitizer.sanitizeMultiline(promptText, MAX_CHAT_MSG_LEN),
+                    isStreaming = false,
+                    hasImage = attachmentIds.isNotEmpty(),
+                    attachmentIds = attachmentIds.toList(),
+                    queued = isFollowUp,
+                    createdAt = sentAtMs,
+                    updatedAt = sentAtMs
                 )
-                val nextActivity = maxOf(cur.lastActivityAtMs[windowId] ?: 0L, sentAtMs)
-                cur.copy(
-                    windows = updatedWins,
-                    messagesByWindow = cur.messagesByWindow + (windowId to list),
-                    lastActivityAtMs = cur.lastActivityAtMs + (windowId to nextActivity),
-                    stagedAttachments = if (consumeComposerAttachments) {
-                        cur.stagedAttachments.drop(stagedList.size)
+                _uiState.update { cur ->
+                    val list = (cur.messagesByWindow[windowId].orEmpty() + optimistic)
+                        .takeLast(MAX_MESSAGES_PER_WINDOW)
+                    val updatedWins = bumpWindowAndSort(
+                        windows = cur.windows,
+                        windowId = windowId,
+                        updatedAtMs = sentAtMs,
+                        runState = "running"
+                    )
+                    val nextActivity = maxOf(cur.lastActivityAtMs[windowId] ?: 0L, sentAtMs)
+                    val nextStagedMap = if (consumeComposerAttachments) {
+                        val curForWin = cur.stagedAttachmentsByWindow[windowId]
+                            ?: if (cur.stagedAttachmentsByWindow.isEmpty()) cur.stagedAttachments else emptyList()
+                        val remaining = curForWin.drop(stagedList.size)
+                        if (remaining.isEmpty()) {
+                            cur.stagedAttachmentsByWindow - windowId
+                        } else {
+                            cur.stagedAttachmentsByWindow + (windowId to remaining)
+                        }
+                    } else {
+                        cur.stagedAttachmentsByWindow
+                    }
+                    val nextActiveStaged = if (cur.activeWindow?.windowId == windowId) {
+                        nextStagedMap[windowId].orEmpty()
                     } else {
                         cur.stagedAttachments
-                    },
-                    isSendingPrompt = false
-                )
+                    }
+                    cur.copy(
+                        windows = updatedWins,
+                        messagesByWindow = cur.messagesByWindow + (windowId to list),
+                        lastActivityAtMs = cur.lastActivityAtMs + (windowId to nextActivity),
+                        stagedAttachmentsByWindow = nextStagedMap,
+                        stagedAttachments = nextActiveStaged
+                    )
+                }
+                shouldFlushNext = true
+                scheduleOfflineCacheSave()
+            } finally {
+                _uiState.update { it.copy(isSendingPrompt = false) }
+                if (shouldFlushNext) {
+                    flushNextIdleHeldWindow()
+                }
             }
-            scheduleOfflineCacheSave()
         }
     }
 
@@ -2655,7 +3016,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         bridgeClient.setLastSeq(hello.headSeq)
                         val cleanWindows = sortWindowsByUpdatedDesc(hello.windows.map { sanitizeWindow(it) })
                         val cleanProjects = hello.projects.map { sanitizeProject(it) }
-                        val cleanPerms = hello.pendingPermissions.map { sanitizePermission(it) }
+                        val cleanPerms = deduplicatePermissions(hello.pendingPermissions.map { sanitizePermission(it) })
 
                         var emittedPackets: List<PollenPacketEvent> = emptyList()
                         var upgradedConfig: BridgeConnectionConfig? = null
@@ -2749,6 +3110,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     messagesByWindow = state.messagesByWindow
                                 ),
                                 activeWindowId = nextActiveId,
+                                stagedAttachments = nextActiveId?.let { state.stagedAttachmentsByWindow[it] }
+                                    ?: if (state.stagedAttachmentsByWindow.isEmpty()) state.stagedAttachments else emptyList(),
                                 activeTab = nextTab,
                                 pendingPermissions = cleanPerms,
                                 inFlightPermissionIds = emptySet(),
@@ -2762,11 +3125,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             viewModelScope.launch(Dispatchers.IO) { vault.saveConfig(cfg) }
                         }
                         emittedPackets.forEach { _pollenEvents.tryEmit(it) }
-                        cleanWindows.forEach { w ->
-                            if (w.runState != "running") {
-                                maybeAutoFlushHeldQueue(w.windowId)
-                            }
-                        }
+                        flushNextIdleHeldWindow()
                         _uiState.value.activeWindow?.windowId?.let { activeId ->
                             bridgeClient.sendSelectWindow(activeId)
                         }
@@ -2859,10 +3218,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             val removedPermIds = state.pendingPermissions
                                 .filter { it.windowId == closed.windowId }
                                 .mapTo(HashSet()) { it.permId }
+                            val nextStagedMap = state.stagedAttachmentsByWindow - closed.windowId
                             state.copy(
                                 windows = remaining,
                                 activeWindowId = nextActive,
                                 heldQueuedByWindow = state.heldQueuedByWindow - closed.windowId,
+                                draftsByWindow = state.draftsByWindow - closed.windowId,
+                                stagedAttachmentsByWindow = nextStagedMap,
+                                stagedAttachments = nextActive?.let { nextStagedMap[it] }.orEmpty(),
                                 activeTab = nextTab,
                                 swarmsByWindow = nextSwarms,
                                 swarm = nextSwarm,
@@ -2880,9 +3243,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "chat.snapshot" -> {
                 runCatching { WireJson.decodeFromJsonElement<ChatSnapshotPayloadDto>(env.payload) }
                     .onSuccess { snap ->
-                        val cleanMsgs = snap.messages
-                            .takeLast(MAX_MESSAGES_PER_WINDOW)
-                            .map { sanitizeChatMessage(it) }
+                        val cleanMsgs = deduplicateMessagesKeepingLatest(
+                            snap.messages
+                                .takeLast(MAX_MESSAGES_PER_WINDOW)
+                                .map { sanitizeChatMessage(it) }
+                        )
                         cleanMsgs.lastOrNull { it.role == "agent" && !it.isStreaming && it.text.isNotBlank() }?.let { lastAg ->
                             lastNotifiedReplyMsgByWindow.putIfAbsent(snap.windowId, lastAg.messageId)
                         }
@@ -3001,8 +3366,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                             state.copy(
                                 windows = updatedWindows,
-                                messagesByWindow = state.messagesByWindow + (end.windowId to finalized),
-                                isSendingPrompt = false
+                                messagesByWindow = state.messagesByWindow + (end.windowId to finalized)
                             )
                         }
                         if (end.stopReason != "cancelled" && end.error.isNullOrBlank()) {
@@ -3489,6 +3853,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_MESSAGES_PER_WINDOW = 300
         private const val MAX_CHAT_MSG_LEN = 64_000
         private const val BIOMETRIC_LOCK_TIMEOUT_MS = 60_000L
+        private const val APK_CACHE_TTL_MS = 24L * 60L * 60L * 1000L
+        private const val SHARED_URI_BUFFER_TTL_MS = 5L * 60L * 1000L
         private const val MAX_CACHED_CHAT_PHOTOS = 60
         private const val MAX_MEM_CACHED_CHAT_PHOTOS = 16
         private const val MAX_MEM_CACHED_CHAT_PHOTO_BYTES = 12L * 1024L * 1024L

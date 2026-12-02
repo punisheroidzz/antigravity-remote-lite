@@ -5,10 +5,7 @@ const ANSI_REGEX = /\u001B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 const BIDI_AND_CTRL_REGEX =
   /[\u0000-\u0008\u000B-\u001F\u007F\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
 
-const PEM_BLOCK_REGEX =
-  /-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*?-----END (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/g;
-const UNTERMINATED_PEM_PRIVATE_KEY_REGEX =
-  /-----BEGIN (?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----[\s\S]*$/g;
+const PEM_PRIVATE_KEY_LABEL_REGEX = /^(?:[A-Z0-9 ]*PRIVATE KEY|PGP PRIVATE KEY BLOCK)$/;
 const IPV4_REGEX = /\b(?!(?:127\.0\.0\.1|0\.0\.0\.0)\b)(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g;
 const IPV6_REGEX = /(?<![0-9a-zA-Z_:])(?!(?:::1|::)(?![0-9a-zA-Z_:]))(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}(?![0-9a-zA-Z_:])/g;
 const IPV6_COMPRESSED_REGEX =
@@ -16,6 +13,9 @@ const IPV6_COMPRESSED_REGEX =
 const UUID_REGEX = /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g;
 const EMAIL_REGEX = /\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b/g;
 const JWT_REGEX = /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+// RT-R1-06: Redact bare single-segment Base64 JSON Cloudflare Named Tunnel tokens ({"a":"...","t":"...","s":"..."})
+const CLOUDFLARE_TUNNEL_TOKEN_REGEX =
+  /(?<![A-Za-z0-9+/=_-])eyJ(?:hIjoi|0Ijoi|zIjoi)[A-Za-z0-9+/=_-]{48,512}(?![A-Za-z0-9+/=_-])/g;
 const KNOWN_TOKEN_REGEX =
   /\b(?:ya29\.[0-9A-Za-z._-]+|AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[0-9A-Za-z-]{10,}|\d{8,10}:AA[0-9A-Za-z_-]{30,})\b/g;
 const AG2_SETUP_URI_REGEX = /\bag2:\/\/[^\s"'<>|]+/gi;
@@ -26,23 +26,31 @@ const AUTH_V3_JSON_FIELD_REGEX =
   /"(kLoc|pwdProof|pwdKey|kdfSalt|deviceDiscKey)"\s*:\s*"[^"\r\n]+"/gi;
 const AUTH_V3_KV_FIELD_REGEX =
   /\b(kLoc|pwdProof|pwdKey|kdfSalt|deviceDiscKey)\s*([:=])\s*("[^"\r\n]+"|'[^'\r\n]+'|[^\s,;}]+)/gi;
-const BEARER_REGEX = /\b(Bearer|Basic|ARL2)\s+[A-Za-z0-9._~+/=-]{12,}/gi;
+// RT-R2-01: Zero-backtracking negative lookahead prevents O(N^2) ReDoS on repeated `Bearer `/`ARL2 ` runs
+const BEARER_REGEX =
+  /\b((?:Bearer|Basic|ARL2)[ \t]+)(?!(?:Bearer|Basic|ARL2)(?:[ \t]|$))[A-Za-z0-9._~+/=-]{12,}/gi;
 const ADMIN_OR_CSRF_HEADER_REGEX =
   /\b(X-Bridge-Admin|X-[A-Za-z0-9-]*Csrf-Token|X-Api-Key)\s*:\s*[^\s,;'"<>]+/gi;
 const CLI_SECRET_FLAG_REGEX =
   /(--?(?:csrf[_-]?token|extension[_-]?server[_-]?csrf[_-]?token|admin[_-]?secret|auth[_-]?token|api[_-]?key|password|secret|token))(?:\s*=|\s+)("[^"\r\n]+"|'[^'\r\n]+'|[^\s,;'"<>]+)/gi;
 const KV_SECRET_REGEX =
   /\b([A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|PASS_?PHRASE|API_?KEY|PRIVATE_?KEY|PRESHARED_?KEY|ACCESS_?KEY|AUTH_?KEY|CSRF_?TOKEN)[A-Za-z0-9_]*)\s*([:=])\s*("[^"\r\n]+"|'[^'\r\n]+'|[^\s,;]+)/gi;
-const TRYCLOUDFLARE_URL_REGEX = /(?:https?:\/\/)?[a-z0-9-]+\.trycloudflare\.com(?:\/[^\s"'<>]*)?/gi;
+const TRYCLOUDFLARE_URL_REGEX =
+  /(?<![a-z0-9-])(?:https?:\/\/)?[a-z0-9-]{1,63}\.trycloudflare\.com(?:\/[^\s"'<>]*)?/gi;
 const GIST_URL_REGEX =
   /(?:https?:\/\/)?(?:api\.github\.com\/gists\/[0-9a-fA-F]{16,64}|gist\.githubusercontent\.com\/[^\s"'<>]+|gist\.github\.com\/[^\s"'<>]+)/gi;
 const HUB_PORT_FILE_REGEX = /\bhub_\d{4,5}\.json\b/gi;
-const SUSPICIOUS_PORT_REGEX = /([a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\]):(\d{4,5})\b/g;
+const SUSPICIOUS_PORT_REGEX =
+  /(?<![a-zA-Z0-9._-])([a-zA-Z0-9._-]{1,253}|\[[0-9a-fA-F:]{2,45}\]):(\d{4,5})\b/g;
 const REDACTED_IP_PORT_REGEX = /(\[?<redacted-ip>\]?):(\d{4,5})\b/g;
 const PORT_FLAG_REGEX = /(^|[\s,(])((?:--)?port|-p)(\s*[=:]?\s*)(\d{4,5})\b/gi;
 
 export function stripUnsafeDisplayChars(input: string): string {
-  return input.replace(ANSI_REGEX, '').replace(BIDI_AND_CTRL_REGEX, '');
+  let out = input;
+  if (out.includes('\u001B')) {
+    out = out.replace(ANSI_REGEX, '');
+  }
+  return out.replace(BIDI_AND_CTRL_REGEX, '');
 }
 
 /**
@@ -60,12 +68,21 @@ export function normalizeWindowsToolPath(rawPath: string): string {
 export class Redactor {
   private readonly userProfile: string;
   private readonly userProfileFwd: string;
+  private readonly userProfileBackRegex: RegExp | null;
+  private readonly userProfileFwdRegex: RegExp | null;
   private readonly customPatterns: RegExp[] = [];
   private readonly ephemeralSecrets = new Set<string>();
 
   constructor(options?: { userProfile?: string; customPatternsFile?: string; extraPatterns?: RegExp[] }) {
     this.userProfile = options?.userProfile ?? process.env.USERPROFILE ?? os.homedir();
     this.userProfileFwd = this.userProfile.replace(/\\/g, '/');
+    if (this.userProfile && this.userProfile.length >= 4) {
+      this.userProfileBackRegex = new RegExp(escapeRegex(this.userProfile), 'gi');
+      this.userProfileFwdRegex = new RegExp(escapeRegex(this.userProfileFwd), 'gi');
+    } else {
+      this.userProfileBackRegex = null;
+      this.userProfileFwdRegex = null;
+    }
 
     if (options?.extraPatterns) {
       this.customPatterns.push(...options.extraPatterns);
@@ -116,63 +133,97 @@ export class Redactor {
     }
 
     // Normalize stray leading slash before drive letters first so profile matching works
-    s = s.replace(/(^|[\s("'`])\/([A-Za-z]:[\\/])/g, '$1$2');
-
-    // Replace local Windows user home path (case-insensitive, both slash directions)
-    if (this.userProfile && this.userProfile.length >= 4) {
-      const escBack = escapeRegex(this.userProfile);
-      const escFwd = escapeRegex(this.userProfileFwd);
-      s = s.replace(new RegExp(escBack, 'gi'), '%USERPROFILE%');
-      s = s.replace(new RegExp(escFwd, 'gi'), '%USERPROFILE%');
+    if (s.includes(':')) {
+      s = s.replace(/(^|[\s("'`])\/([A-Za-z]:[\\/])/g, '$1$2');
     }
 
-    s = s.replace(PEM_BLOCK_REGEX, '<redacted-private-key>');
-    s = s.replace(UNTERMINATED_PEM_PRIVATE_KEY_REGEX, '<redacted-private-key>');
-    s = s.replace(AG2_SETUP_URI_REGEX, '<redacted-setup-uri>');
-    s = s.replace(ARL_LOC_URI_REGEX, '[REDACTED_LOCATOR_URI]');
-    s = s.replace(AG_DISCOVERY_BUNDLE_REGEX, '$1$2<redacted-discovery-bundle>');
-    s = s.replace(AUTH_V3_JSON_FIELD_REGEX, '"$1":"<redacted-secret>"');
-    s = s.replace(AUTH_V3_KV_FIELD_REGEX, '$1$2<redacted-secret>');
-    s = s.replace(TRYCLOUDFLARE_URL_REGEX, '<redacted-tunnel-url>');
-    s = s.replace(GIST_URL_REGEX, '<redacted-gist-url>');
-    s = s.replace(HUB_PORT_FILE_REGEX, 'hub_<redacted-port>.json');
-    s = s.replace(JWT_REGEX, '<redacted-jwt>');
-    s = s.replace(BEARER_REGEX, '$1 <redacted-token>');
-    s = s.replace(ADMIN_OR_CSRF_HEADER_REGEX, '$1: <redacted-secret>');
-    s = s.replace(CLI_SECRET_FLAG_REGEX, '$1 <redacted-secret>');
-    s = s.replace(KNOWN_TOKEN_REGEX, '<redacted-token>');
-    s = s.replace(KV_SECRET_REGEX, '$1$2<redacted-secret>');
-    s = s.replace(EMAIL_REGEX, '<redacted-email>');
-    // RT-P1-03 + RT-SYNC-03: Scrub ALL 4-5 digit ports BEFORE replacing IPv4/IPv6 literals
-    // (otherwise `<redacted-ip>:44321` fails to match `[a-zA-Z0-9._-]+:port`), while preserving
-    // 2-digit timestamps like 14:25:39.
-    s = s.replace(SUSPICIOUS_PORT_REGEX, (full, host: string, port: string) => {
-      const portNum = Number(port);
-      if (portNum >= 1000 && portNum <= 65535) {
-        return `${host}:<redacted-port>`;
+    // Replace local Windows user home path (case-insensitive, both slash directions)
+    if (this.userProfileBackRegex && this.userProfileFwdRegex) {
+      if (s.includes('\\')) {
+        s = s.replace(this.userProfileBackRegex, '%USERPROFILE%');
       }
-      return full;
-    });
-    s = s.replace(IPV4_REGEX, '<redacted-ip>');
-    s = s.replace(IPV6_REGEX, '<redacted-ip>');
-    s = s.replace(IPV6_COMPRESSED_REGEX, '<redacted-ip>');
-    // Defense-in-depth: also scrub any `<redacted-ip>:port` or `[<redacted-ip>]:port` literal
-    s = s.replace(REDACTED_IP_PORT_REGEX, (full, host: string, port: string) => {
-      const portNum = Number(port);
-      if (portNum >= 1000 && portNum <= 65535) {
-        return `${host}:<redacted-port>`;
+      if (s.includes('/')) {
+        s = s.replace(this.userProfileFwdRegex, '%USERPROFILE%');
       }
-      return full;
-    });
-    s = s.replace(PORT_FLAG_REGEX, (_full, lead: string, flag: string, sep: string, port: string) => {
-      const portNum = Number(port);
-      if (portNum >= 1000 && portNum <= 65535) {
-        return `${lead}${flag}${sep}<redacted-port>`;
-      }
-      return _full;
-    });
+    }
 
-    if (!opts?.preserveSafeIds) {
+    s = redactPemPrivateKeys(s);
+    if (s.includes('://')) {
+      s = s.replace(AG2_SETUP_URI_REGEX, '<redacted-setup-uri>');
+      s = s.replace(ARL_LOC_URI_REGEX, '[REDACTED_LOCATOR_URI]');
+    }
+    const hasKvSep = s.includes(':') || s.includes('=');
+    if (hasKvSep) {
+      s = s.replace(AG_DISCOVERY_BUNDLE_REGEX, '$1$2<redacted-discovery-bundle>');
+      s = s.replace(AUTH_V3_JSON_FIELD_REGEX, '"$1":"<redacted-secret>"');
+      s = s.replace(AUTH_V3_KV_FIELD_REGEX, '$1$2<redacted-secret>');
+    }
+    if (s.toLowerCase().includes('.trycloudflare.com')) {
+      s = s.replace(TRYCLOUDFLARE_URL_REGEX, '<redacted-tunnel-url>');
+    }
+    if (s.toLowerCase().includes('gist')) {
+      s = s.replace(GIST_URL_REGEX, '<redacted-gist-url>');
+    }
+    if (s.includes('_')) {
+      s = s.replace(HUB_PORT_FILE_REGEX, 'hub_<redacted-port>.json');
+    }
+    if (s.includes('eyJ')) {
+      s = s.replace(JWT_REGEX, '<redacted-jwt>');
+      s = s.replace(CLOUDFLARE_TUNNEL_TOKEN_REGEX, '<redacted-token>');
+    }
+    if (s.includes(' ') || s.includes('\t')) {
+      s = s.replace(BEARER_REGEX, '$1<redacted-token>');
+    }
+    if (s.includes(':')) {
+      s = s.replace(ADMIN_OR_CSRF_HEADER_REGEX, '$1: <redacted-secret>');
+    }
+    if (s.includes('-')) {
+      s = s.replace(CLI_SECRET_FLAG_REGEX, '$1 <redacted-secret>');
+    }
+    s = s.replace(KNOWN_TOKEN_REGEX, '<redacted-token>');
+    if (hasKvSep) {
+      s = s.replace(KV_SECRET_REGEX, '$1$2<redacted-secret>');
+    }
+    if (s.includes('@')) {
+      s = s.replace(EMAIL_REGEX, '<redacted-email>');
+    }
+    // RT-P1-03 + RT-SYNC-03 + FRT-01: Fast `:` pre-check + bounded regex prevents O(N^2) ReDoS
+    // while still scrubbing ALL 4-5 digit ports BEFORE replacing IPv4/IPv6 literals.
+    if (s.includes(':')) {
+      s = s.replace(SUSPICIOUS_PORT_REGEX, (full, host: string, port: string) => {
+        const portNum = Number(port);
+        if (portNum >= 1000 && portNum <= 65535) {
+          return `${host}:<redacted-port>`;
+        }
+        return full;
+      });
+    }
+    if (s.includes('.')) {
+      s = s.replace(IPV4_REGEX, '<redacted-ip>');
+    }
+    if (s.includes(':')) {
+      s = s.replace(IPV6_REGEX, '<redacted-ip>');
+      s = s.replace(IPV6_COMPRESSED_REGEX, '<redacted-ip>');
+      // Defense-in-depth: also scrub any `<redacted-ip>:port` or `[<redacted-ip>]:port` literal
+      s = s.replace(REDACTED_IP_PORT_REGEX, (full, host: string, port: string) => {
+        const portNum = Number(port);
+        if (portNum >= 1000 && portNum <= 65535) {
+          return `${host}:<redacted-port>`;
+        }
+        return full;
+      });
+    }
+    if (s.includes('p') || s.includes('P')) {
+      s = s.replace(PORT_FLAG_REGEX, (_full, lead: string, flag: string, sep: string, port: string) => {
+        const portNum = Number(port);
+        if (portNum >= 1000 && portNum <= 65535) {
+          return `${lead}${flag}${sep}<redacted-port>`;
+        }
+        return _full;
+      });
+    }
+
+    if (!opts?.preserveSafeIds && s.includes('-')) {
       s = s.replace(UUID_REGEX, '<redacted-uuid>');
     }
 
@@ -208,4 +259,73 @@ export class Redactor {
 
 function escapeRegex(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * RT-R1-02: O(N) linear scanner replacing catastrophic-backtracking `PEM_BLOCK_REGEX`.
+ * Redacts both complete `-----BEGIN ... PRIVATE KEY----- ... -----END ... PRIVATE KEY-----`
+ * blocks and unterminated `-----BEGIN ... PRIVATE KEY-----` tails in a single forward pass.
+ */
+function redactPemPrivateKeys(input: string): string {
+  if (!input.includes('-----BEGIN ')) return input;
+  const BEGIN_PREFIX = '-----BEGIN ';
+  const END_PREFIX = '-----END ';
+  const DASHES = '-----';
+  const MAX_LABEL_LEN = 64;
+
+  let out = '';
+  let cursor = 0;
+
+  while (cursor < input.length) {
+    const start = input.indexOf(BEGIN_PREFIX, cursor);
+    if (start === -1) {
+      out += input.slice(cursor);
+      return out;
+    }
+
+    const labelStart = start + BEGIN_PREFIX.length;
+    const headerClose = input.indexOf(DASHES, labelStart);
+    if (headerClose === -1 || headerClose - labelStart > MAX_LABEL_LEN) {
+      out += input.slice(cursor, labelStart);
+      cursor = labelStart;
+      continue;
+    }
+
+    const label = input.slice(labelStart, headerClose);
+    if (!PEM_PRIVATE_KEY_LABEL_REGEX.test(label)) {
+      out += input.slice(cursor, labelStart);
+      cursor = labelStart;
+      continue;
+    }
+
+    // Found a private key BEGIN marker -> redact either up to matching END or to EOF (unterminated)
+    out += input.slice(cursor, start) + '<redacted-private-key>';
+    let searchPos = headerClose + DASHES.length;
+    let foundEnd = false;
+
+    while (searchPos < input.length) {
+      const endStart = input.indexOf(END_PREFIX, searchPos);
+      if (endStart === -1) {
+        break;
+      }
+      const endLabelStart = endStart + END_PREFIX.length;
+      const endClose = input.indexOf(DASHES, endLabelStart);
+      if (endClose !== -1 && endClose - endLabelStart <= MAX_LABEL_LEN) {
+        const endLabel = input.slice(endLabelStart, endClose);
+        if (PEM_PRIVATE_KEY_LABEL_REGEX.test(endLabel)) {
+          cursor = endClose + DASHES.length;
+          foundEnd = true;
+          break;
+        }
+      }
+      searchPos = endLabelStart;
+    }
+
+    if (!foundEnd) {
+      // Unterminated private key header -> everything through EOF is already redacted
+      return out;
+    }
+  }
+
+  return out;
 }

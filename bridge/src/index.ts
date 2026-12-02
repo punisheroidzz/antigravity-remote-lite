@@ -14,7 +14,10 @@ import {
 } from './pc-auto-updater.js';
 import { BridgeServer } from './server.js';
 import { BridgeStorage } from './storage.js';
-import { ManagedQuickTunnelSupervisor } from './tunnel.js';
+import {
+  ManagedQuickTunnelSupervisor,
+  startCloudflareNamedTunnel,
+} from './tunnel.js';
 
 async function notifyRunningBridgeAdmin(
   dataDir: string,
@@ -253,7 +256,9 @@ async function main(): Promise<void> {
     info = await server.start();
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === 'EADDRINUSE' && flags.tunnel && isLoopbackHost(config.host) && !flags.port) {
+    if (code === 'EADDRINUSE' && isLoopbackHost(config.host) && !flags.port) {
+      // FRT-13 / BRG-13: Always close the failed first BridgeServer before recreating on port 0
+      await server.stop().catch(() => {});
       console.warn('[bridge] Configured local port is busy; selecting a free local port automatically...');
       config.port = 0;
       server = new BridgeServer({ config });
@@ -264,10 +269,12 @@ async function main(): Promise<void> {
       try {
         info = await server.start();
       } catch (retryErr) {
+        await server.stop().catch(() => {});
         removeBridgeStartupPidMarker(config.dataDir);
         throw retryErr;
       }
     } else {
+      await server.stop().catch(() => {});
       removeBridgeStartupPidMarker(config.dataDir);
       throw err;
     }
@@ -289,16 +296,32 @@ async function main(): Promise<void> {
 
   if (flags.tunnel) {
     const localTarget = `${info.protocol}://127.0.0.1:${info.port}`;
+    const useNamedTunnel = Boolean(config.tunnelToken && config.tunnelHostname);
     tunnelSupervisor = new ManagedQuickTunnelSupervisor(localTarget, {
       noTlsVerify: info.protocol === 'https',
       probeToken: server.getTunnelProbeToken(),
+      ...(useNamedTunnel
+        ? {
+            startTunnelFn: (_target, opts) =>
+              startCloudflareNamedTunnel(config.tunnelToken!, config.tunnelHostname!, {
+                timeoutMs: opts?.timeoutMs,
+              }),
+          }
+        : {}),
       onTunnelReady: async (tun) => {
         server.registerTunnelEndpoint(tun.url, tun.hostname, { skipSync: true });
         // RT-AUTH-05: Never print raw trycloudflare.com URL to daemon logs
-        console.log('[bridge] Remote HTTPS tunnel ready (endpoint redacted from logs).');
+        console.log(
+          useNamedTunnel
+            ? '[bridge] Named remote HTTPS tunnel ready (endpoint redacted from logs).'
+            : '[bridge] Remote HTTPS tunnel ready (endpoint redacted from logs).'
+        );
         const discUrl = await server.syncDiscoveryGist();
-        if (discUrl) {
-          console.log('[bridge] Encrypted v3 zero-QR locator & per-device discovery updated.');
+        const relayStatus = server.getRelayDiscoveryStatus();
+        if (discUrl || relayStatus.acceptedRelays > 0) {
+          console.log(
+            `[bridge] Encrypted discovery synced (gist=${Boolean(discUrl)}, relays=${relayStatus.acceptedRelays}/${relayStatus.configuredRelays}).`
+          );
         }
       },
     });

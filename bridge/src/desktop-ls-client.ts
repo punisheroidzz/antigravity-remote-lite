@@ -153,6 +153,7 @@ export interface DesktopLsClientOptions {
   redactor: Redactor;
   daemonDir?: string;
   expectedLsBinDir?: string;
+  antigravityInstallDir?: string;
   userProfile?: string;
   extraDeniedSegments?: string[];
   cliSettingsPath?: string;
@@ -660,7 +661,9 @@ export function isRawModelPlaceholder(rawModel: string | null | undefined): bool
 }
 
 export function cleanModelDisplayName(displayName: string, fallbackBase: string): string {
-  const cleaned = displayName.replace(/\s*\((?:Low|Medium|High|XHigh|Orchestrator)\)\s*$/i, '').trim();
+  const cleaned = displayName
+    .replace(/\s*\((?:Low|Medium|High|XHigh|Max|Orchestrator)\)\s*$/i, '')
+    .trim();
   return cleaned || fallbackBase;
 }
 
@@ -948,7 +951,7 @@ export function buildInteractionResponsePayload(
 export class DesktopLsClient {
   private readonly redactor: Redactor;
   private readonly daemonDir: string;
-  private readonly expectedLsBinDirLower: string;
+  private readonly allowedLsBinDirsLower: string[];
   private readonly userProfile: string;
   private readonly extraDeniedSegments: string[];
   private readonly cliSettingsPath?: string;
@@ -973,12 +976,34 @@ export class DesktopLsClient {
     this.userProfile = options.userProfile || process.env.USERPROFILE || os.homedir();
     const localAppData =
       process.env.LOCALAPPDATA || path.join(this.userProfile, 'AppData', 'Local');
+    const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+    const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
     this.daemonDir =
       options.daemonDir || path.join(this.userProfile, '.gemini', 'antigravity', 'daemon');
-    const expectedDir =
-      options.expectedLsBinDir ||
-      path.join(localAppData, 'Programs', 'Antigravity', 'resources', 'bin');
-    this.expectedLsBinDirLower = expectedDir.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const rawAllowedDirs = options.expectedLsBinDir
+      ? [options.expectedLsBinDir]
+      : [
+          path.join(localAppData, 'Programs', 'Antigravity', 'resources', 'bin'),
+          path.join(localAppData, 'Programs', 'Antigravity', 'resources', 'app', 'bin'),
+          path.join(localAppData, 'Antigravity', 'resources', 'bin'),
+          path.join(localAppData, 'Antigravity', 'resources', 'app', 'bin'),
+          path.join(programFiles, 'Antigravity', 'resources', 'bin'),
+          path.join(programFiles, 'Antigravity', 'resources', 'app', 'bin'),
+          path.join(programFilesX86, 'Antigravity', 'resources', 'bin'),
+          ...(options.antigravityInstallDir
+            ? [
+                path.join(options.antigravityInstallDir, 'resources', 'bin'),
+                path.join(options.antigravityInstallDir, 'resources', 'app', 'bin'),
+              ]
+            : []),
+        ];
+    this.allowedLsBinDirsLower = [
+      ...new Set(
+        rawAllowedDirs
+          .filter((d) => Boolean(d && d.trim()))
+          .map((d) => d.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase())
+      ),
+    ];
     this.extraDeniedSegments = options.extraDeniedSegments ?? [];
     this.cliSettingsPath = options.cliSettingsPath;
     this.discoverRetryCount = Math.max(1, options.discoverRetryCount ?? DEFAULT_DISCOVER_RETRY_COUNT);
@@ -1004,6 +1029,13 @@ export class DesktopLsClient {
     return this.endpoint?.lsVersion ?? null;
   }
 
+  private isAllowedLanguageServerExe(exePath: string): boolean {
+    const normExe = exePath.replace(/\\/g, '/').toLowerCase();
+    return this.allowedLsBinDirsLower.some(
+      (dir) => normExe === `${dir}/language_server.exe` || normExe.startsWith(`${dir}/`)
+    );
+  }
+
   /**
    * Read-only process check verifying whether Desktop Antigravity's `language_server.exe`
    * is still running on the laptop (distinguishes heavy Swarm CPU load from an actual Desktop exit).
@@ -1013,11 +1045,7 @@ export class DesktopLsClient {
       const liveProcs = await this.processLookup();
       for (const [pid, exePath] of liveProcs.entries()) {
         if (!Number.isInteger(pid) || pid <= 0) continue;
-        const normExe = exePath.replace(/\\/g, '/').toLowerCase();
-        if (
-          normExe === `${this.expectedLsBinDirLower}/language_server.exe` ||
-          normExe.startsWith(`${this.expectedLsBinDirLower}/`)
-        ) {
+        if (this.isAllowedLanguageServerExe(exePath)) {
           return true;
         }
       }
@@ -1044,14 +1072,10 @@ export class DesktopLsClient {
       return null;
     }
 
-    // Filter strictly to Desktop Antigravity's language_server.exe binary directory (prevents PID-reuse spoofing)
+    // Filter strictly to Desktop Antigravity's allowlisted language_server.exe directories (prevents PID-reuse spoofing)
     const allowedPids = new Set<number>();
     for (const [pid, exePath] of liveProcs.entries()) {
-      const normExe = exePath.replace(/\\/g, '/').toLowerCase();
-      if (
-        normExe === `${this.expectedLsBinDirLower}/language_server.exe` ||
-        normExe.startsWith(`${this.expectedLsBinDirLower}/`)
-      ) {
+      if (this.isAllowedLanguageServerExe(exePath)) {
         allowedPids.add(pid);
       }
     }

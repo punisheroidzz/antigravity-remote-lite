@@ -99,12 +99,18 @@ import app.antigravity.remote.data.DiscoveryBundleParser
 import app.antigravity.remote.ui.theme.LocalEditorialPalette
 import app.antigravity.remote.viewmodel.DeviceLimitPromptUi
 import app.antigravity.remote.viewmodel.DiscoveryProbeState
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
+import com.google.android.gms.common.moduleinstall.InstallStatusListener
 import com.google.android.gms.common.moduleinstall.ModuleInstall
+import com.google.android.gms.common.moduleinstall.ModuleInstallClient
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
+import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanner
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 private fun rememberReliabilityStatus(refreshTick: Int = 0): Pair<Boolean, Boolean> {
@@ -155,6 +161,7 @@ fun PairingScreen(
     onImportLocatorUri: (String) -> Unit = {},
     onScanResult: (String) -> Unit,
     onCancelPairing: () -> Unit,
+    onClearPairingError: () -> Unit = {},
     onRequestNotificationPermission: () -> Unit,
     onSensitiveUiChanged: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier
@@ -166,6 +173,10 @@ fun PairingScreen(
     var passwordInput by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var isQrScannerOpen by remember { mutableStateOf(false) }
+    var isPreparingScanner by remember { mutableStateOf(false) }
+    val activeInstallListener = remember {
+        mutableStateOf<Pair<ModuleInstallClient, InstallStatusListener>?>(null)
+    }
     var enableBiometricsAfterLogin by remember(canUseBiometrics) { mutableStateOf(canUseBiometrics) }
 
     var scannerMessage by remember { mutableStateOf<String?>(null) }
@@ -178,9 +189,14 @@ fun PairingScreen(
         latestOnSensitiveUiChanged((showPasswordMode && passwordVisible) || isQrScannerOpen)
     }
 
-    // Clear all sensitive input state from composition memory on leave
+    // Clear all sensitive input state & unregister any pending GMS ModuleInstall listener on leave (ONB-01)
     DisposableEffect(Unit) {
         onDispose {
+            activeInstallListener.value?.let { (client, listener) ->
+                runCatching { client.unregisterListener(listener) }
+            }
+            activeInstallListener.value = null
+            isPreparingScanner = false
             passwordInput = ""
             passwordVisible = false
             isQrScannerOpen = false
@@ -201,8 +217,10 @@ fun PairingScreen(
     }
 
     val clipboardEmptyMessage = stringResource(R.string.pairing_clipboard_empty)
+    val clipboardCorruptedKeyMessage = stringResource(R.string.pairing_clipboard_corrupted_key)
     val scannerLoadingText = stringResource(R.string.pairing_scanner_loading)
     val scannerUnavailableText = stringResource(R.string.pairing_scanner_unavailable)
+    val scannerGmsMissingText = stringResource(R.string.pairing_scanner_gms_missing)
     val scannerEmptyText = stringResource(R.string.pairing_scanner_empty)
 
     Column(
@@ -647,22 +665,36 @@ fun PairingScreen(
                     // Primary CTA: Scan QR from PC (accepts both ag2:// and arl-loc://)
                     Button(
                         onClick = {
+                            if (isPairing || isPreparingScanner) return@Button
                             scannerMessage = null
+                            onClearPairingError()
                             launchGoogleQrScanner(
                                 hostContext = hostContext,
                                 loadingMsg = scannerLoadingText,
+                                loadingProgressFormat = { pct ->
+                                    context.getString(R.string.pairing_scanner_loading_pct, pct)
+                                },
                                 unavailableMsg = scannerUnavailableText,
+                                gmsMissingMsg = scannerGmsMissingText,
                                 emptyMsg = scannerEmptyText,
                                 formatError = { reason -> context.getString(R.string.pairing_scanner_error, reason) },
                                 onStatus = { scannerMessage = it },
+                                onPreparingChanged = { isPreparingScanner = it },
                                 onScannerOpenChanged = { isQrScannerOpen = it },
+                                onListenerCreated = { client, listener ->
+                                    activeInstallListener.value?.let { (prevClient, prevListener) ->
+                                        runCatching { prevClient.unregisterListener(prevListener) }
+                                    }
+                                    activeInstallListener.value = client to listener
+                                },
+                                onListenerCleared = { activeInstallListener.value = null },
                                 onScanned = { raw ->
                                     scannerMessage = null
                                     onScanResult(raw)
                                 }
                             )
                         },
-                        enabled = !isPairing,
+                        enabled = !isPairing && !isPreparingScanner,
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = editorial.accent,
@@ -672,14 +704,20 @@ fun PairingScreen(
                             .fillMaxWidth()
                             .height(52.dp)
                     ) {
-                        if (isPairing) {
+                        if (isPairing || isPreparingScanner) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(20.dp),
                                 strokeWidth = 2.dp,
                                 color = editorial.accentFg
                             )
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text(pairingStatus?.ifBlank { null } ?: stringResource(R.string.pairing_key_exchange))
+                            Text(
+                                text = if (isPreparingScanner) {
+                                    scannerMessage?.ifBlank { null } ?: scannerLoadingText
+                                } else {
+                                    pairingStatus?.ifBlank { null } ?: stringResource(R.string.pairing_key_exchange)
+                                }
+                            )
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.QrCodeScanner,
@@ -695,15 +733,27 @@ fun PairingScreen(
                         }
                     }
 
-                    // Secondary CTA: 1-Tap Smart Paste from Clipboard (clears clipboard immediately!)
+                    // Secondary CTA: 1-Tap Smart Paste from Clipboard (ONB-03: clears ONLY when content is an actual key!)
                     Surface(
                         onClick = {
                             scannerMessage = null
-                            val rawClip = readClipboardTextAndClear(context)
+                            onClearPairingError()
+                            val rawClip = peekClipboardText(context)
                             when (val kind = DiscoveryBundleParser.classifyClipboardPayload(rawClip)) {
-                                is ClipboardPayloadKind.SetupUri -> onScanResult(kind.rawUri)
-                                is ClipboardPayloadKind.LocatorUri -> onImportLocatorUri(kind.canonicalJson)
+                                is ClipboardPayloadKind.SetupUri -> {
+                                    clearClipboardBestEffort(context)
+                                    onScanResult(kind.rawUri)
+                                }
+                                is ClipboardPayloadKind.LocatorUri -> {
+                                    clearClipboardBestEffort(context)
+                                    onImportLocatorUri(kind.canonicalJson)
+                                }
+                                is ClipboardPayloadKind.InvalidKey -> {
+                                    clearClipboardBestEffort(context)
+                                    scannerMessage = clipboardCorruptedKeyMessage
+                                }
                                 ClipboardPayloadKind.Unknown -> {
+                                    // Preserve user's unrelated clipboard text!
                                     scannerMessage = clipboardEmptyMessage
                                 }
                             }
@@ -855,15 +905,13 @@ private fun formatCountdownLocalized(totalSec: Int, context: Context): String {
     }
 }
 
-private fun readClipboardTextAndClear(context: Context): String? {
+private fun peekClipboardText(context: Context): String? {
     val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return null
-    val text = runCatching {
+    return runCatching {
         val clip = cm.primaryClip ?: return@runCatching null
         if (clip.itemCount <= 0) return@runCatching null
         clip.getItemAt(0).coerceToText(context)?.toString()?.trim()
     }.getOrNull()
-    clearClipboardBestEffort(context)
-    return text
 }
 
 private fun clearClipboardBestEffort(context: Context) {
@@ -948,13 +996,28 @@ fun ReliabilityHelpersCard(
 private fun launchGoogleQrScanner(
     hostContext: Context,
     loadingMsg: String,
+    loadingProgressFormat: (Int) -> String,
     unavailableMsg: String,
+    gmsMissingMsg: String,
     emptyMsg: String,
     formatError: (String) -> String,
     onStatus: (String?) -> Unit,
+    onPreparingChanged: (Boolean) -> Unit,
     onScannerOpenChanged: (Boolean) -> Unit = {},
+    onListenerCreated: (ModuleInstallClient, InstallStatusListener) -> Unit = { _, _ -> },
+    onListenerCleared: () -> Unit = {},
     onScanned: (String) -> Unit
 ) {
+    val gmsStatus = runCatching {
+        GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(hostContext)
+    }.getOrDefault(ConnectionResult.SERVICE_MISSING)
+    if (gmsStatus != ConnectionResult.SUCCESS) {
+        onPreparingChanged(false)
+        onScannerOpenChanged(false)
+        onStatus(gmsMissingMsg)
+        return
+    }
+
     val options = GmsBarcodeScannerOptions.Builder()
         .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
         .enableAutoZoom()
@@ -962,28 +1025,83 @@ private fun launchGoogleQrScanner(
 
     val scanner = GmsBarcodeScanning.getClient(hostContext, options)
     val moduleInstallClient = ModuleInstall.getClient(hostContext)
+    val scanLaunched = AtomicBoolean(false)
+    onPreparingChanged(true)
+
+    fun launchOnce() {
+        if (scanLaunched.compareAndSet(false, true)) {
+            onPreparingChanged(false)
+            onStatus(null)
+            startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
+        }
+    }
 
     moduleInstallClient.areModulesAvailable(scanner)
-        .addOnSuccessListener { response ->
-            if (response.areModulesAvailable()) {
-                startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
-            } else {
-                onStatus(loadingMsg)
-                val installReq = ModuleInstallRequest.newBuilder()
-                    .addApi(scanner)
-                    .build()
-                moduleInstallClient.installModules(installReq)
-                    .addOnSuccessListener {
-                        startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
-                    }
-                    .addOnFailureListener {
-                        onScannerOpenChanged(false)
-                        onStatus(unavailableMsg)
-                    }
+        .addOnSuccessListener { availResp ->
+            if (availResp.areModulesAvailable()) {
+                launchOnce()
+                return@addOnSuccessListener
             }
+
+            onStatus(loadingMsg)
+            lateinit var listener: InstallStatusListener
+            listener = InstallStatusListener { update ->
+                val state = update.installState
+                val progress = update.progressInfo
+                if (state == ModuleInstallStatusUpdate.InstallState.STATE_DOWNLOADING &&
+                    progress != null &&
+                    progress.totalBytesToDownload > 0L
+                ) {
+                    val pct = ((progress.bytesDownloaded * 100L) / progress.totalBytesToDownload)
+                        .toInt()
+                        .coerceIn(0, 100)
+                    onStatus(loadingProgressFormat(pct))
+                }
+                when (state) {
+                    ModuleInstallStatusUpdate.InstallState.STATE_COMPLETED -> {
+                        runCatching { moduleInstallClient.unregisterListener(listener) }
+                        onListenerCleared()
+                        launchOnce()
+                    }
+                    ModuleInstallStatusUpdate.InstallState.STATE_FAILED,
+                    ModuleInstallStatusUpdate.InstallState.STATE_CANCELED -> {
+                        runCatching { moduleInstallClient.unregisterListener(listener) }
+                        onListenerCleared()
+                        onPreparingChanged(false)
+                        onScannerOpenChanged(false)
+                        onStatus(
+                            if (state == ModuleInstallStatusUpdate.InstallState.STATE_CANCELED) null
+                            else unavailableMsg
+                        )
+                    }
+                }
+            }
+            onListenerCreated(moduleInstallClient, listener)
+
+            val installReq = ModuleInstallRequest.newBuilder()
+                .addApi(scanner)
+                .setListener(listener)
+                .build()
+
+            moduleInstallClient.installModules(installReq)
+                .addOnSuccessListener { installResp ->
+                    if (installResp.areModulesAlreadyInstalled()) {
+                        runCatching { moduleInstallClient.unregisterListener(listener) }
+                        onListenerCleared()
+                        launchOnce()
+                    }
+                    // Otherwise wait for InstallStatusListener STATE_COMPLETED before launching startQrScan()!
+                }
+                .addOnFailureListener {
+                    runCatching { moduleInstallClient.unregisterListener(listener) }
+                    onListenerCleared()
+                    onPreparingChanged(false)
+                    onScannerOpenChanged(false)
+                    onStatus(unavailableMsg)
+                }
         }
         .addOnFailureListener {
-            startQrScan(scanner, emptyMsg, formatError, onStatus, onScannerOpenChanged, onScanned)
+            launchOnce()
         }
 }
 

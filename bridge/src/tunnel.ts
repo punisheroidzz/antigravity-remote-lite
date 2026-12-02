@@ -4,6 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { detectAllPrivateLanIpv4s, getDefaultDataDir, loadBridgeConfig } from './config.js';
+import { renameWithRetrySync } from './e2ee.js';
 import { isAutomatedTestEnvironment } from './security.js';
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -11,7 +12,23 @@ const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TRYCLOUDFLARE_URL_REGEX = /https:\/\/([a-z0-9-]+\.trycloudflare\.com)\b/i;
 const STRICT_MULTI_LABEL_HOSTNAME_REGEX =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
-const NUMERIC_IPV4_OR_TLD_REGEX = /^(?:\d+(?:\.\d+){3}|.*\.\d+)$/;
+// W3 / RT-V107-10: Strict alphabetic or punycode TLD rejects decimal, octal (0177.0.0.1), and hex (0x7f...) IPv4 literals
+const STRICT_VALID_TLD_REGEX = /^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59}[a-z0-9])$/;
+
+export function isValidPublicTunnelHostname(raw: string): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  const withoutScheme = trimmed.replace(/^https?:\/\//, '');
+  const cleanHost = withoutScheme.endsWith('/') ? withoutScheme.slice(0, -1) : withoutScheme;
+  if (!cleanHost || cleanHost.length > 253 || !STRICT_MULTI_LABEL_HOSTNAME_REGEX.test(cleanHost)) {
+    return null;
+  }
+  const lastDot = cleanHost.lastIndexOf('.');
+  const tld = lastDot >= 0 ? cleanHost.slice(lastDot + 1) : '';
+  if (!STRICT_VALID_TLD_REGEX.test(tld)) {
+    return null;
+  }
+  return cleanHost;
+}
 export const TUNNEL_PROBE_HEADER = 'x-arl-tunnel-probe';
 export const TUNNEL_ENSURE_HEALTHY_THROTTLE_MS = 25_000;
 export const TUNNEL_STARTUP_GRACE_MS = 45_000;
@@ -77,16 +94,9 @@ export async function probeQuickTunnelHealth(
   fetchImpl: typeof fetch = fetch,
   probeToken?: string
 ): Promise<TunnelHealthProbeStatus> {
-  // RT-V107-03: Strict multi-label DNS hostname validation (rejects @, ?, #, :, /, \, numeric IPs)
-  const trimmed = hostname.trim().toLowerCase();
-  const withoutScheme = trimmed.replace(/^https?:\/\//, '');
-  const cleanHost = withoutScheme.endsWith('/') ? withoutScheme.slice(0, -1) : withoutScheme;
-  if (
-    !cleanHost ||
-    cleanHost.length > 253 ||
-    !STRICT_MULTI_LABEL_HOSTNAME_REGEX.test(cleanHost) ||
-    NUMERIC_IPV4_OR_TLD_REGEX.test(cleanHost)
-  ) {
+  // W3 / RT-V107-03 / RT-V107-10: Strict multi-label DNS hostname + alphabetic/punycode TLD check
+  const cleanHost = isValidPublicTunnelHostname(hostname);
+  if (!cleanHost) {
     return 'dead';
   }
 
@@ -128,10 +138,8 @@ export async function probeQuickTunnelHealth(
     }
   }
 
-  if (dohReportedDead && !dohConfirmedAlive) {
-    return 'dead';
-  }
-
+  // W2 / BRG-08: Always run direct HTTPS `/api/health` even when DoH reported NXDOMAIN so a live
+  // 2xx/401 response from our Bridge overrides stale/poisoned DoH negative cache to `'alive'`.
   try {
     const probe = await fetchImpl(`https://${cleanHost}/api/health`, {
       ...(probeToken ? { headers: { [TUNNEL_PROBE_HEADER]: probeToken } } : {}),
@@ -142,15 +150,18 @@ export async function probeQuickTunnelHealth(
       return 'dead';
     }
     if (probe.status >= 300 && probe.status < 400) {
-      // RT-V107-03: Never follow redirects (prevents X-ARL-Tunnel-Probe exfiltration) and never treat 3xx as alive
-      return 'inconclusive';
+      // RT-V107-03: Never follow redirects and never treat 3xx as alive
+      return dohReportedDead && !dohConfirmedAlive ? 'dead' : 'inconclusive';
     }
     if (probe.status > 0 && probe.status < 500) {
       return 'alive';
     }
-    // Transient 500/502/503/504/52x is NOT positive evidence of Quick Tunnel death
-    return 'inconclusive';
+    // Transient 500/502/503/504/52x is NOT positive evidence of death unless DoH already reported dead
+    return dohReportedDead && !dohConfirmedAlive ? 'dead' : 'inconclusive';
   } catch {
+    if (dohReportedDead && !dohConfirmedAlive) {
+      return 'dead';
+    }
     // Outbound ISP DPI throttling/reset on *.trycloudflare.com MUST NOT kill a live cloudflared.exe
     return dohConfirmedAlive ? 'alive' : 'inconclusive';
   }
@@ -251,7 +262,7 @@ export async function ensureCloudflaredBinary(fetchImpl: typeof fetch = fetch): 
       }
       const tmpPart = `${targetPath}.${process.pid}.part`;
       fs.writeFileSync(tmpPart, buf);
-      fs.renameSync(tmpPart, targetPath);
+      renameWithRetrySync(tmpPart, targetPath);
       return targetPath;
     } finally {
       cloudflaredBootstrapPromise = null;
@@ -291,7 +302,7 @@ export async function startCloudflareQuickTunnel(
     let edgeRegistered = false;
     const recentStderr: string[] = [];
 
-    const timer = setTimeout(() => {
+    let timer: NodeJS.Timeout | null = setTimeout(() => {
       if (settled) return;
       settled = true;
       killProcessTree(child);
@@ -302,10 +313,20 @@ export async function startCloudflareQuickTunnel(
       );
     }, timeoutMs);
 
+    const clearOuterTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+
     let verifyingDns = false;
     const tryComplete = () => {
       if (settled || verifyingDns || !detectedHostname || !edgeRegistered) return;
       verifyingDns = true;
+      // BRG-19: Once edge registration succeeded, clear the startup registration timer so a slow
+      // initial registration is never killed mid-way through the 15s DNS verification settle loop.
+      clearOuterTimer();
       const host = detectedHostname;
       void (async () => {
         // Brief settle pause before first DoH query to avoid poisoning recursive negative NXDOMAIN cache
@@ -320,7 +341,7 @@ export async function startCloudflareQuickTunnel(
         }
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        clearOuterTimer();
         resolve({
           url: `https://${host}`,
           hostname: host,
@@ -333,6 +354,7 @@ export async function startCloudflareQuickTunnel(
     };
 
     const inspectLine = (line: string) => {
+      if (settled) return;
       if (recentStderr.length < 40) recentStderr.push(line.slice(0, 200));
       const m = line.match(TRYCLOUDFLARE_URL_REGEX);
       if (m && !detectedHostname) {
@@ -354,15 +376,98 @@ export async function startCloudflareQuickTunnel(
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearOuterTimer();
       reject(new Error(`Failed to launch cloudflared (${bin}): ${err.message}`));
     });
 
     child.on('exit', (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      clearOuterTimer();
       reject(new Error(`cloudflared exited early (code=${code}). ${recentStderr.slice(-3).join(' | ')}`));
+    });
+  });
+}
+
+/**
+ * Spawns a Named Cloudflare Tunnel using `tunnelToken` passed strictly via `TUNNEL_TOKEN` env var
+ * (NEVER CLI argv, preventing `Win32_Process.CommandLine` token exposure) bound to a static hostname.
+ */
+export async function startCloudflareNamedTunnel(
+  tunnelToken: string,
+  pinnedHostname: string,
+  options?: { timeoutMs?: number }
+): Promise<StartedTunnel> {
+  const cleanHost = isValidPublicTunnelHostname(pinnedHostname);
+  if (!cleanHost) {
+    throw new Error('Invalid pinned tunnelHostname for named Cloudflare tunnel.');
+  }
+  const cleanToken = tunnelToken.trim();
+  if (!cleanToken || /\s/.test(cleanToken)) {
+    throw new Error('Invalid Cloudflare named tunnel token.');
+  }
+  const bin = await ensureCloudflaredBinary();
+  const child = spawn(bin, ['tunnel', '--no-autoupdate', '--protocol', 'http2', 'run'], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    shell: false,
+    windowsHide: true,
+    env: { ...process.env, TUNNEL_TOKEN: cleanToken },
+  });
+  const timeoutMs = options?.timeoutMs ?? 30_000;
+  const scrubTokenLine = (raw: string): string => {
+    let out = raw;
+    if (cleanToken && out.includes(cleanToken)) {
+      out = out.split(cleanToken).join('<redacted-token>');
+    }
+    out = out.replace(/\bTUNNEL_TOKEN\s*[:=]\s*\S+/gi, 'TUNNEL_TOKEN=<redacted-secret>');
+    out = out.replace(
+      /(?<![A-Za-z0-9+/=_-])eyJ(?:hIjoi|0Ijoi|zIjoi)[A-Za-z0-9+/=_-]{48,512}(?![A-Za-z0-9+/=_-])/g,
+      '<redacted-token>'
+    );
+    return out;
+  };
+  return new Promise<StartedTunnel>((resolve, reject) => {
+    let settled = false;
+    const recentStderr: string[] = [];
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      killProcessTree(child);
+      reject(
+        new Error(
+          `Timed out waiting for named Cloudflare tunnel registration: ${recentStderr.slice(-3).join(' | ')}`
+        )
+      );
+    }, timeoutMs);
+    const onLine = (line: string) => {
+      if (settled) return;
+      if (recentStderr.length < 40) recentStderr.push(scrubTokenLine(line).slice(0, 200));
+      if (/Registered tunnel connection/i.test(line)) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          url: `https://${cleanHost}`,
+          hostname: cleanHost,
+          isProcessAlive: () => child.exitCode === null && !child.killed,
+          stop: async () => {
+            killProcessTree(child);
+          },
+        });
+      }
+    };
+    if (child.stdout) readline.createInterface({ input: child.stdout }).on('line', onLine);
+    if (child.stderr) readline.createInterface({ input: child.stderr }).on('line', onLine);
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`Failed to launch named cloudflared (${bin}): ${scrubTokenLine(err.message)}`));
+    });
+    child.on('exit', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error(`Named cloudflared exited early (code=${code ?? 'signal'})`));
     });
   });
 }

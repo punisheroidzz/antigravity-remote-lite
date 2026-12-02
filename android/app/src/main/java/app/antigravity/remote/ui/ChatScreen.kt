@@ -314,6 +314,8 @@ fun ChatScreen(
     availableSlashCommands: List<SlashCommandDto>,
     stagedAttachments: List<CompressedImage>,
     heldQueuedPrompts: List<HeldQueuedPromptUi> = emptyList(),
+    draftText: String = "",
+    onDraftTextChange: (String) -> Unit = {},
     isCompressingImage: Boolean,
     isSendingPrompt: Boolean,
     isCreatingWindow: Boolean = false,
@@ -339,7 +341,14 @@ fun ChatScreen(
 ) {
     val editorial = LocalEditorialPalette.current
     val isRussian = isRussianLocale()
-    var draftValue by remember { mutableStateOf(TextFieldValue("")) }
+    var draftValue by remember(window?.windowId) {
+        mutableStateOf(TextFieldValue(text = draftText, selection = TextRange(draftText.length)))
+    }
+    LaunchedEffect(window?.windowId, draftText) {
+        if (draftValue.text != draftText) {
+            draftValue = TextFieldValue(text = draftText, selection = TextRange(draftText.length))
+        }
+    }
     var activeSheet by remember { mutableStateOf<ComposerSheetKind?>(null) }
     var lightboxGallery by remember { mutableStateOf<LightboxGalleryState?>(null) }
     val photoUiCache = remember { ChatPhotoUiCache() }
@@ -350,6 +359,9 @@ fun ChatScreen(
 
     val isRunning = window?.runState == "running"
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    // CHAT-04: Bucket message bubble relative timestamps to 1-minute boundaries so 1-second
+    // session pulse ticks recompose ONLY the pulse bar rather than every visible markdown bubble.
+    val nowMinuteMs = remember(nowMs / 60_000L) { (nowMs / 60_000L) * 60_000L }
 
     // 1-second session pulse clock runs STRICTLY while active window is streaming/running
     LaunchedEffect(isRunning, window?.windowId) {
@@ -565,7 +577,7 @@ fun ChatScreen(
                         is ChatDisplayItem.ThoughtClusterItem -> {
                             EditorialThoughtClusterRow(
                                 cluster = item,
-                                nowMs = nowMs
+                                nowMs = nowMinuteMs
                             )
                         }
 
@@ -574,7 +586,8 @@ fun ChatScreen(
                             when (msg.role) {
                                 "user" -> EditorialUserMessageBubble(
                                     message = msg,
-                                    nowMs = nowMs,
+                                    nowMs = nowMinuteMs,
+                                    isOnline = !isOffline,
                                     photoUiCache = photoUiCache,
                                     onLoadAttachmentBytes = onLoadChatPhotoBytes,
                                     onOpenGallery = { ids, idx ->
@@ -587,14 +600,14 @@ fun ChatScreen(
 
                                 "tool" -> EditorialToolExecutionRow(
                                     message = msg,
-                                    nowMs = nowMs
+                                    nowMs = nowMinuteMs
                                 )
 
                                 "system" -> SystemMessagePill(msg)
 
                                 else -> EditorialAssistantMessage(
                                     message = msg,
-                                    nowMs = nowMs,
+                                    nowMs = nowMinuteMs,
                                     onOpenArtifactPreview = onOpenArtifactPreview,
                                     onLoadArtifactImageBytes = onLoadArtifactImageBytes
                                 )
@@ -607,7 +620,7 @@ fun ChatScreen(
                     PermissionApprovalCard(
                         permission = perm,
                         policyLabel = currentPolicyShortLabel,
-                        nowMs = nowMs,
+                        nowMs = nowMinuteMs,
                         isInFlight = perm.permId in inFlightPermissionIds,
                         onRespond = { optionId -> onRespondPermission(perm.permId, optionId) }
                     )
@@ -700,6 +713,7 @@ fun ChatScreen(
                                                 text = applied,
                                                 selection = TextRange(applied.length)
                                             )
+                                            onDraftTextChange(applied)
                                         }
                                         .padding(horizontal = 14.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -780,17 +794,19 @@ fun ChatScreen(
                                 ) {
                                     Surface(
                                         onClick = {
+                                            val existingDraft = draftValue.text
                                             val edited = onEditHeldPrompt(topHeld.id)
                                             if (!edited.isNullOrBlank()) {
-                                                val merged = if (draftValue.text.isBlank()) {
+                                                val merged = if (existingDraft.isBlank()) {
                                                     edited
                                                 } else {
-                                                    "${draftValue.text.trimEnd()}\n$edited"
+                                                    "${existingDraft.trimEnd()}\n$edited"
                                                 }
                                                 draftValue = TextFieldValue(
                                                     text = merged,
                                                     selection = TextRange(merged.length)
                                                 )
+                                                onDraftTextChange(merged)
                                             }
                                         },
                                         shape = RoundedCornerShape(8.dp),
@@ -1049,7 +1065,10 @@ fun ChatScreen(
                         }
                         BasicTextField(
                             value = draftValue,
-                            onValueChange = { draftValue = it },
+                            onValueChange = { next ->
+                                draftValue = next
+                                onDraftTextChange(next.text)
+                            },
                             textStyle = MaterialTheme.typography.bodyLarge.copy(color = editorial.text),
                             cursorBrush = SolidColor(editorial.accent),
                             maxLines = 5,
@@ -1153,6 +1172,7 @@ fun ChatScreen(
                                 if (canSend) {
                                     val textToSend = draftValue.text
                                     draftValue = TextFieldValue("")
+                                    onDraftTextChange("")
                                     if (!isRunning) {
                                         userSentScrollTick += 1L
                                     }
@@ -1464,6 +1484,7 @@ private data class LightboxGalleryState(
 private fun EditorialUserMessageBubble(
     message: ChatMessageDto,
     nowMs: Long,
+    isOnline: Boolean,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
     onOpenGallery: (attachmentIds: List<String>, index: Int) -> Unit
@@ -1489,6 +1510,7 @@ private fun EditorialUserMessageBubble(
                 if (message.attachmentIds.isNotEmpty()) {
                     MultiPhotoCollage(
                         attachmentIds = message.attachmentIds,
+                        isOnline = isOnline,
                         photoUiCache = photoUiCache,
                         onLoadAttachmentBytes = onLoadAttachmentBytes,
                         onOpenGallery = onOpenGallery
@@ -1566,6 +1588,7 @@ private fun EditorialUserMessageBubble(
 @Composable
 private fun MultiPhotoCollage(
     attachmentIds: List<String>,
+    isOnline: Boolean,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
     onOpenGallery: (attachmentIds: List<String>, index: Int) -> Unit
@@ -1577,6 +1600,7 @@ private fun MultiPhotoCollage(
                 attachmentId = ids[0],
                 tileHeight = 176.dp,
                 showFooterMeta = true,
+                isOnline = isOnline,
                 photoUiCache = photoUiCache,
                 onLoadAttachmentBytes = onLoadAttachmentBytes,
                 onOpenPhoto = { onOpenGallery(ids, 0) },
@@ -1594,6 +1618,7 @@ private fun MultiPhotoCollage(
                         attachmentId = attId,
                         tileHeight = 118.dp,
                         showFooterMeta = false,
+                        isOnline = isOnline,
                         photoUiCache = photoUiCache,
                         onLoadAttachmentBytes = onLoadAttachmentBytes,
                         onOpenPhoto = { onOpenGallery(ids, idx) },
@@ -1609,6 +1634,7 @@ private fun MultiPhotoCollage(
                     attachmentId = ids[0],
                     tileHeight = 128.dp,
                     showFooterMeta = false,
+                    isOnline = isOnline,
                     photoUiCache = photoUiCache,
                     onLoadAttachmentBytes = onLoadAttachmentBytes,
                     onOpenPhoto = { onOpenGallery(ids, 0) },
@@ -1623,6 +1649,7 @@ private fun MultiPhotoCollage(
                             attachmentId = attId,
                             tileHeight = 92.dp,
                             showFooterMeta = false,
+                            isOnline = isOnline,
                             photoUiCache = photoUiCache,
                             onLoadAttachmentBytes = onLoadAttachmentBytes,
                             onOpenPhoto = { onOpenGallery(ids, idx + 1) },
@@ -1646,6 +1673,7 @@ private fun MultiPhotoCollage(
                                 attachmentId = attId,
                                 tileHeight = 92.dp,
                                 showFooterMeta = false,
+                                isOnline = isOnline,
                                 photoUiCache = photoUiCache,
                                 onLoadAttachmentBytes = onLoadAttachmentBytes,
                                 onOpenPhoto = { onOpenGallery(ids, itemIdx) },
@@ -1676,6 +1704,7 @@ private fun ChatPhotoThumbnailCard(
     attachmentId: String,
     tileHeight: Dp,
     showFooterMeta: Boolean,
+    isOnline: Boolean,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
     onOpenPhoto: () -> Unit,
@@ -1683,14 +1712,19 @@ private fun ChatPhotoThumbnailCard(
 ) {
     val editorial = LocalEditorialPalette.current
     val isRussian = isRussianLocale()
+    var retryEpoch by remember(attachmentId) { mutableIntStateOf(0) }
     val cachedInitial = remember(attachmentId) {
         photoUiCache.getPayload(attachmentId)?.let { payload ->
             PhotoLoadState.Loaded(payload, photoUiCache.getThumb(attachmentId))
         }
     }
+    // CHAT-06: Key on (attachmentId, retryEpoch, isOnline) so photos cached while offline
+    // auto-retry immediately on reconnect or user tap.
     val loadState by produceState<PhotoLoadState>(
         initialValue = cachedInitial ?: PhotoLoadState.Loading,
-        key1 = attachmentId
+        key1 = attachmentId,
+        key2 = retryEpoch,
+        key3 = isOnline
     ) {
         val existingPayload = photoUiCache.getPayload(attachmentId)
         val existingThumb = photoUiCache.getThumb(attachmentId)
@@ -1699,6 +1733,7 @@ private fun ChatPhotoThumbnailCard(
             return@produceState
         }
 
+        value = PhotoLoadState.Loading
         val payload = existingPayload ?: run {
             val loaded = runCatching { onLoadAttachmentBytes(attachmentId) }.getOrNull()
             if (loaded != null && loaded.isNotEmpty()) {
@@ -1801,6 +1836,7 @@ private fun ChatPhotoThumbnailCard(
 
         is PhotoLoadState.Unavailable -> {
             Surface(
+                onClick = { retryEpoch++ },
                 shape = RoundedCornerShape(10.dp),
                 color = editorial.surface3,
                 modifier = modifier
@@ -1817,7 +1853,7 @@ private fun ChatPhotoThumbnailCard(
                         modifier = Modifier.size(14.dp)
                     )
                     Text(
-                        text = stringResource(R.string.chat_photo_on_pc),
+                        text = stringResource(R.string.chat_photo_tap_retry),
                         style = MaterialTheme.typography.labelSmall,
                         color = editorial.textMuted,
                         maxLines = 1,
@@ -3168,7 +3204,9 @@ internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     val paragraphBuf = StringBuilder()
     val codeBuf = StringBuilder()
     var inCode = false
+    var codeFenceChar = '\u0000'
     var codeFenceLen = 0
+    var carouselFenceChar = '\u0000'
     var carouselFenceLen = 0
     var codeLang = ""
 
@@ -3189,29 +3227,38 @@ internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
     for (line in lines) {
         val indentCols = countLeadingIndentColumns(line)
         val trimmed = line.trimStart()
-        if (trimmed.startsWith("```")) {
-            var fenceTicks = 0
-            while (fenceTicks < trimmed.length && trimmed[fenceTicks] == '`') fenceTicks++
-            val fenceRest = trimmed.substring(fenceTicks).trim()
+        // CHAT-06: Support both backtick (```) and tilde (~~~) fenced code blocks
+        if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+            val fenceChar = trimmed[0]
+            var fenceLen = 0
+            while (fenceLen < trimmed.length && trimmed[fenceLen] == fenceChar) fenceLen++
+            val fenceRest = trimmed.substring(fenceLen).trim()
+            val validBacktickInfo = fenceChar != '`' || !fenceRest.contains('`')
             if (!inCode) {
                 if (carouselFenceLen == 0 && fenceRest.equals("carousel", ignoreCase = true)) {
                     flushParagraph()
-                    carouselFenceLen = fenceTicks
+                    carouselFenceChar = fenceChar
+                    carouselFenceLen = fenceLen
                     continue
                 }
-                if (carouselFenceLen > 0 && fenceTicks >= carouselFenceLen && fenceRest.isEmpty()) {
+                if (carouselFenceLen > 0 && fenceChar == carouselFenceChar && fenceLen >= carouselFenceLen && fenceRest.isEmpty()) {
                     flushParagraph()
+                    carouselFenceChar = '\u0000'
                     carouselFenceLen = 0
                     continue
                 }
-                flushParagraph()
-                inCode = true
-                codeFenceLen = fenceTicks
-                codeLang = fenceRest.take(20)
-                continue
-            } else if (fenceTicks >= codeFenceLen && fenceRest.isEmpty()) {
+                if (validBacktickInfo) {
+                    flushParagraph()
+                    inCode = true
+                    codeFenceChar = fenceChar
+                    codeFenceLen = fenceLen
+                    codeLang = fenceRest.take(20)
+                    continue
+                }
+            } else if (fenceChar == codeFenceChar && fenceLen >= codeFenceLen && fenceRest.isEmpty()) {
                 flushCode()
                 inCode = false
+                codeFenceChar = '\u0000'
                 codeFenceLen = 0
                 codeLang = ""
                 continue
@@ -3241,11 +3288,11 @@ internal fun parseMarkdownBlocks(raw: String): List<MarkdownBlock> {
             continue
         }
 
-        // Heading: 0..3 leading spaces, 1..4 `#`, whitespace, title (strips optional trailing ` #...`)
+        // Heading: 0..3 leading spaces, 1..6 `#`, whitespace, title (strips optional trailing ` #...`) (CHAT-06)
         if (indentCols <= 3 && trimmed.startsWith("#")) {
             var hashes = 0
-            while (hashes < trimmed.length && hashes < 5 && trimmed[hashes] == '#') hashes++
-            if (hashes in 1..4 && hashes < trimmed.length && (trimmed[hashes] == ' ' || trimmed[hashes] == '\t')) {
+            while (hashes < trimmed.length && hashes < 7 && trimmed[hashes] == '#') hashes++
+            if (hashes in 1..6 && hashes < trimmed.length && (trimmed[hashes] == ' ' || trimmed[hashes] == '\t')) {
                 var endIdx = trimmed.length
                 while (endIdx > hashes && trimmed[endIdx - 1].isWhitespace()) endIdx--
                 var hashTrim = endIdx
@@ -3628,17 +3675,22 @@ internal fun MarkdownMessageBody(
                     val fontSize = when (block.level) {
                         1 -> 20.sp
                         2 -> 17.5.sp
-                        else -> 15.5.sp
+                        3 -> 15.5.sp
+                        4 -> 14.5.sp
+                        else -> 13.5.sp
                     }
                     val lineHeight = when (block.level) {
                         1 -> 26.sp
                         2 -> 23.sp
-                        else -> 21.sp
+                        3 -> 21.sp
+                        4 -> 20.sp
+                        else -> 19.sp
                     }
                     val topPad = when (block.level) {
                         1 -> 10.dp
                         2 -> 8.dp
-                        else -> 6.dp
+                        3 -> 6.dp
+                        else -> 4.dp
                     }
                     val bottomPad = when (block.level) {
                         1 -> 4.dp
@@ -3652,7 +3704,7 @@ internal fun MarkdownMessageBody(
                             fontWeight = if (block.level <= 2) FontWeight.Bold else FontWeight.SemiBold,
                             lineHeight = lineHeight
                         ),
-                        color = editorial.text,
+                        color = if (block.level >= 5) editorial.textMuted else editorial.text,
                         modifier = Modifier.padding(top = topPad, bottom = bottomPad)
                     )
                 }

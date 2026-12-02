@@ -2208,12 +2208,16 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       });
       assert.equal(caps1.sandboxHealthy, true);
       assert.equal(existedDuringProbe, true);
+      const geminiDirFlagIdx = capturedArgs.indexOf('--gemini-dir');
+      assert.ok(geminiDirFlagIdx >= 0, 'Expected --gemini-dir flag for agy 1.5.17+ compatibility');
+      assert.equal(capturedArgs[geminiDirFlagIdx + 1], capturedBaseDir);
       const appDataFlagIdx = capturedArgs.indexOf('--app-data-dir');
       assert.ok(appDataFlagIdx >= 0, 'Expected --app-data-dir flag');
       const appDataDir = capturedArgs[appDataFlagIdx + 1];
       assert.ok(capturedArgs.includes('--sandbox'));
       assert.ok(path.basename(capturedBaseDir).startsWith('arl-sandbox-probe-'));
-      assert.equal(path.dirname(appDataDir), capturedBaseDir);
+      assert.equal(appDataDir, 'app-data');
+      assert.equal(path.isAbsolute(appDataDir), false, '--app-data-dir must be relative for agy.exe 1.5.17+');
       assert.equal(path.dirname(capturedCwd), capturedBaseDir);
       assert.notEqual(capturedCwd, wsDir);
       assert.equal(capturedSessionNewCwd, capturedCwd);
@@ -2839,8 +2843,13 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
     assert.equal(
       await isQuickTunnelHealthy(
         'nxdomain.trycloudflare.com',
-        (async () =>
-          new Response(JSON.stringify({ Status: 3, Answer: [] }), { status: 200 })) as typeof fetch
+        (async (url: string | URL | Request) => {
+          const u = String(url);
+          if (u.includes('8.8.8.8') || u.includes('1.1.1.1')) {
+            return new Response(JSON.stringify({ Status: 3, Answer: [] }), { status: 200 });
+          }
+          throw new Error('ENOTFOUND');
+        }) as typeof fetch
       ),
       false
     );
@@ -5018,15 +5027,19 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
     assert.equal(await probeQuickTunnelHealth('stale-neg.trycloudflare.com', crossCheckFetch), 'alive');
     assert.equal(await isQuickTunnelHealthy('stale-neg.trycloudflare.com', crossCheckFetch), true);
 
-    // 5. Positive death proof: both DoH return Status 3 (NXDOMAIN) or Status 0 with Answer: [] -> 'dead' / false
+    // 5. Positive death proof: both DoH return Status 3 (NXDOMAIN) or Status 0 with Answer: [] AND direct HTTPS fails -> 'dead' / false
     for (const deadDoh of [
       { Status: 3, Answer: [] },
       { Status: 0, Answer: [] },
     ]) {
       let dohCalls = 0;
-      const deadDohFetch = (async () => {
-        dohCalls += 1;
-        return new Response(JSON.stringify(deadDoh), { status: 200 });
+      const deadDohFetch = (async (url: string | URL | Request) => {
+        const u = String(url);
+        if (u.includes('8.8.8.8') || u.includes('1.1.1.1')) {
+          dohCalls += 1;
+          return new Response(JSON.stringify(deadDoh), { status: 200 });
+        }
+        throw new Error('ENOTFOUND');
       }) as typeof fetch;
       assert.equal(await probeQuickTunnelHealth('dead-dns.trycloudflare.com', deadDohFetch), 'dead');
       assert.equal(dohCalls, 2, 'Must cross-check secondary DoH resolver before declaring dead');

@@ -2,6 +2,7 @@ package app.antigravity.remote.data
 
 import app.antigravity.remote.security.E2eeCrypto
 import app.antigravity.remote.security.SecuritySanitizer
+import app.antigravity.remote.security.TunnelDiscovery
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -123,10 +124,19 @@ data class DiscoveryBundleV3Dto(
     val gistId: String = "",
     val gistOwner: String = "",
     val kLoc: String = "",
-    val serverIdPub: String = ""
+    val serverIdPub: String = "",
+    val u: String? = null
 ) {
+    val hasRealGist: Boolean
+        get() = !TunnelDiscovery.isSyntheticPlaceholderGistId(gistId)
+
     val discoveryUrl: String
-        get() = "https://api.github.com/gists/${gistId.trim().lowercase()}"
+        get() = if (hasRealGist) "https://api.github.com/gists/${gistId.trim().lowercase()}" else ""
+
+    val remoteHint: String?
+        get() = u?.trim()?.trimEnd('/')?.takeIf {
+            it.isNotEmpty() && SecuritySanitizer.isSafeDiscoveryRemoteUrl(it, pinnedCustomHost = null)
+        }
 
     val coldStartRawFallbackUrl: String?
         get() {
@@ -147,6 +157,7 @@ data class DiscoveryBundleV3Dto(
 sealed class ClipboardPayloadKind {
     data class SetupUri(val rawUri: String) : ClipboardPayloadKind()
     data class LocatorUri(val bundle: DiscoveryBundleV3Dto, val canonicalJson: String) : ClipboardPayloadKind()
+    data class InvalidKey(val isSetupUri: Boolean) : ClipboardPayloadKind()
     data object Unknown : ClipboardPayloadKind()
 }
 
@@ -157,6 +168,7 @@ object DiscoveryBundleParser {
     private const val MAX_SPKI_DER_BYTES = 160
     private val GIST_ID_REGEX = Regex("^[0-9a-f]{16,64}$")
     private val GIST_OWNER_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     // Exact FIPS 186-4 / SEC 2 NIST P-256 (secp256r1) domain parameters (RT-V1-03)
     private val P256_PRIME = BigInteger("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff", 16)
@@ -164,8 +176,21 @@ object DiscoveryBundleParser {
     private val P256_B = BigInteger("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b", 16)
     private val P256_ORDER = BigInteger("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551", 16)
 
+    internal fun normalizePastedUri(raw: String?): String {
+        val trimmed = raw?.trim().orEmpty()
+        if (trimmed.startsWith("ag2://", ignoreCase = true) ||
+            trimmed.startsWith(LOCATOR_URI_PREFIX, ignoreCase = true)
+        ) {
+            return trimmed.replace(WHITESPACE_REGEX, "")
+        }
+        return trimmed
+    }
+
     internal fun isValidGistId(cleanLowerId: String): Boolean =
         GIST_ID_REGEX.matches(cleanLowerId) && !cleanLowerId.all { it == '0' }
+
+    internal fun isValidGistIdOrPlaceholder(cleanLowerId: String): Boolean =
+        isValidGistId(cleanLowerId) || cleanLowerId == TunnelDiscovery.SYNTHETIC_PLACEHOLDER_GIST_ID
 
     internal fun isValidGistOwner(cleanOwner: String): Boolean =
         cleanOwner.isEmpty() || GIST_OWNER_REGEX.matches(cleanOwner)
@@ -198,7 +223,7 @@ object DiscoveryBundleParser {
             val dto = WireJson.decodeFromString(DiscoveryBundleV3Dto.serializer(), trimmed)
             val cleanGist = dto.gistId.trim().lowercase()
             val cleanOwner = dto.gistOwner.trim()
-            if (dto.v != 3 || !isValidGistId(cleanGist) || !isValidGistOwner(cleanOwner)) return null
+            if (dto.v != 3 || !isValidGistIdOrPlaceholder(cleanGist) || !isValidGistOwner(cleanOwner)) return null
             val kLocBytes = E2eeCrypto.b64UrlDecode(dto.kLoc.trim())
             val serverPubBytes = E2eeCrypto.b64StdDecode(dto.serverIdPub.trim())
             val validKLoc = kLocBytes.size == 32
@@ -206,35 +231,102 @@ object DiscoveryBundleParser {
             if (!validKLoc || !isStrictNistP256Spki(serverPubBytes)) {
                 return null
             }
+            val safeHint = dto.u?.trim()?.trimEnd('/')?.takeIf {
+                it.isNotEmpty() && SecuritySanitizer.isSafeDiscoveryRemoteUrl(it, pinnedCustomHost = null)
+            }
             dto.copy(
                 gistId = cleanGist,
                 gistOwner = cleanOwner,
                 kLoc = dto.kLoc.trim(),
-                serverIdPub = dto.serverIdPub.trim()
+                serverIdPub = dto.serverIdPub.trim(),
+                u = safeHint
             )
         }.getOrNull()
     }
 
     /**
-     * Parses either `arl-loc://<base64url-json>` or raw DiscoveryBundle v3 JSON.
-     * Validates v == 3, hex gistId, 32-byte kLoc, and valid EC P-256 SPKI serverIdPub.
+     * Parses:
+     * - `arl-loc://<base64url-json>[?u=<remoteUrl>]` (v3 JSON with real or 32-zero placeholder gistId)
+     * - `arl-loc://<gistId>/<kLoc>?pub=<serverIdPub>[&owner=<gistOwner>][&u=<remoteUrl>]`
+     * - Raw DiscoveryBundle v3 JSON.
+     * Strips internal line-wraps/whitespace from terminal copy-paste and validates 32B `kLoc` + NIST P-256 SPKI.
      */
     fun parseLocatorUri(raw: String?): DiscoveryBundleV3Dto? {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty() || trimmed.length > MAX_LOCATOR_RAW_CHARS) return null
-        if (trimmed.startsWith("{")) {
-            return parse(trimmed)
+        val normalized = normalizePastedUri(raw)
+        if (normalized.isEmpty() || normalized.length > MAX_LOCATOR_RAW_CHARS) return null
+        if (normalized.startsWith("{")) {
+            return parse(normalized)
         }
-        if (!trimmed.startsWith(LOCATOR_URI_PREFIX, ignoreCase = true)) {
+        if (!normalized.startsWith(LOCATOR_URI_PREFIX, ignoreCase = true)) {
             return null
         }
-        val encoded = trimmed.substring(LOCATOR_URI_PREFIX.length).trim()
-        if (encoded.isEmpty() || encoded.any { it.isWhitespace() }) return null
+        val body = normalized.substring(LOCATOR_URI_PREFIX.length)
+        if (body.isEmpty()) return null
+
+        val pathPart = body.substringBefore('?')
+        val queryPart = body.substringAfter('?', "")
+        val queryParams = parseQueryParamsInternal(queryPart)
+
+        // Path-style form: arl-loc://<gistId>/<kLoc>?pub=<serverIdPub>[&owner=<gistOwner>][&u=<remoteUrl>]
+        if (pathPart.contains('/')) {
+            return runCatching {
+                val uri = URI(normalized)
+                val gistId = (uri.host ?: uri.authority ?: "").trim().lowercase()
+                val kLoc = (uri.rawPath ?: "").trim('/')
+                if (!isValidGistIdOrPlaceholder(gistId) || kLoc.isEmpty() || kLoc.contains('/')) return@runCatching null
+                val pubRaw = queryParams["pub"]?.trim().orEmpty()
+                if (pubRaw.isEmpty()) return@runCatching null
+                val ownerRaw = queryParams["owner"]?.trim().orEmpty()
+                if (!isValidGistOwner(ownerRaw)) return@runCatching null
+                val kLocBytes = E2eeCrypto.b64UrlDecode(kLoc)
+                val validKLoc = kLocBytes.size == 32
+                kLocBytes.fill(0)
+                val spkiBytes = runCatching { E2eeCrypto.b64StdDecode(pubRaw) }
+                    .getOrElse { E2eeCrypto.b64UrlDecode(pubRaw) }
+                if (!validKLoc || !isStrictNistP256Spki(spkiBytes)) return@runCatching null
+                val canonicalPub = E2eeCrypto.b64StdEncode(spkiBytes)
+                val safeHint = queryParams["u"]?.trim()?.trimEnd('/')?.takeIf {
+                    it.isNotEmpty() && SecuritySanitizer.isSafeDiscoveryRemoteUrl(it, pinnedCustomHost = null)
+                }
+                DiscoveryBundleV3Dto(
+                    v = 3,
+                    gistId = gistId,
+                    gistOwner = ownerRaw,
+                    kLoc = kLoc,
+                    serverIdPub = canonicalPub,
+                    u = safeHint
+                )
+            }.getOrNull()
+        }
+
+        // Base64url-JSON form: arl-loc://<base64url-json>[?u=<remoteUrl>]
+        if (pathPart.isEmpty()) return null
         return runCatching {
-            val decodedBytes = E2eeCrypto.b64UrlDecode(encoded)
+            val decodedBytes = E2eeCrypto.b64UrlDecode(pathPart)
             val decodedJson = String(decodedBytes, StandardCharsets.UTF_8)
-            parse(decodedJson)
+            val parsed = parse(decodedJson) ?: return@runCatching null
+            val queryHint = queryParams["u"]?.trim()?.trimEnd('/')?.takeIf {
+                it.isNotEmpty() && SecuritySanitizer.isSafeDiscoveryRemoteUrl(it, pinnedCustomHost = null)
+            }
+            if (parsed.u == null && queryHint != null) parsed.copy(u = queryHint) else parsed
         }.getOrNull()
+    }
+
+    private fun parseQueryParamsInternal(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        val out = LinkedHashMap<String, String>()
+        for (pair in rawQuery.split('&')) {
+            if (pair.isBlank()) continue
+            val eq = pair.indexOf('=')
+            val k = if (eq >= 0) pair.substring(0, eq) else pair
+            val v = if (eq >= 0) pair.substring(eq + 1) else ""
+            val decodedKey = runCatching { URLDecoder.decode(k, StandardCharsets.UTF_8.name()) }.getOrDefault(k)
+            val decodedVal = runCatching { URLDecoder.decode(v, StandardCharsets.UTF_8.name()) }.getOrDefault(v)
+            if (decodedKey.isNotEmpty()) {
+                out[decodedKey] = decodedVal
+            }
+        }
+        return out
     }
 
     fun toCanonicalJson(bundle: DiscoveryBundleV3Dto): String =
@@ -242,21 +334,28 @@ object DiscoveryBundleParser {
 
     /**
      * Classifies a user-pasted clipboard payload into `SetupUri` (`ag2://`),
-     * `LocatorUri` (`arl-loc://` or v3 JSON), or `Unknown`.
+     * `LocatorUri` (`arl-loc://` or v3 JSON), `InvalidKey` (truncated/corrupted key), or `Unknown`.
      */
     fun classifyClipboardPayload(raw: String?): ClipboardPayloadKind {
-        val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return ClipboardPayloadKind.Unknown
-        if (trimmed.startsWith("ag2://", ignoreCase = true)) {
-            val parsed = SetupUriV2Parser.parse(trimmed)
+        val normalized = normalizePastedUri(raw)
+        if (normalized.isEmpty()) return ClipboardPayloadKind.Unknown
+        if (normalized.startsWith("ag2://", ignoreCase = true)) {
+            val parsed = SetupUriV2Parser.parse(normalized)
             val payload = parsed.getOrNull()
             if (payload != null) {
                 payload.zeroize()
-                return ClipboardPayloadKind.SetupUri(trimmed)
+                return ClipboardPayloadKind.SetupUri(normalized)
             }
-            return ClipboardPayloadKind.Unknown
+            return ClipboardPayloadKind.InvalidKey(isSetupUri = true)
         }
-        val locator = parseLocatorUri(trimmed)
+        if (normalized.startsWith(LOCATOR_URI_PREFIX, ignoreCase = true)) {
+            val locator = parseLocatorUri(normalized)
+            if (locator != null) {
+                return ClipboardPayloadKind.LocatorUri(locator, toCanonicalJson(locator))
+            }
+            return ClipboardPayloadKind.InvalidKey(isSetupUri = false)
+        }
+        val locator = parseLocatorUri(normalized)
         if (locator != null) {
             return ClipboardPayloadKind.LocatorUri(locator, toCanonicalJson(locator))
         }
@@ -431,8 +530,11 @@ class SetupUriV2Payload(
     val lanSpkiSha256: String? = null,
     val pinnedCustomHost: String? = null
 ) {
+    val hasRealGist: Boolean
+        get() = !TunnelDiscovery.isSyntheticPlaceholderGistId(gistId)
+
     val discoveryUrl: String
-        get() = "https://api.github.com/gists/$gistId"
+        get() = if (hasRealGist) "https://api.github.com/gists/$gistId" else ""
 
     fun zeroize() {
         mkBytes.fill(0)
@@ -444,30 +546,38 @@ class SetupUriV2Payload(
 object SetupUriV2Parser {
     private val GIST_ID_REGEX = Regex("^[0-9a-f]{16,64}$")
 
-    fun parse(rawInput: String): Result<SetupUriV2Payload> {
-        val trimmed = rawInput.trim()
+    fun parse(rawInput: String, isRussian: Boolean = true): Result<SetupUriV2Payload> {
+        val trimmed = DiscoveryBundleParser.normalizePastedUri(rawInput)
         if (!trimmed.startsWith("ag2://", ignoreCase = true)) {
-            return Result.failure(IllegalArgumentException("Ожидается ключ настройки формата ag2://..."))
+            return Result.failure(
+                IllegalArgumentException(
+                    if (isRussian) "Ожидается ключ настройки формата ag2://..."
+                    else "Expected a setup key in ag2://... format"
+                )
+            )
         }
         return runCatching {
             val uri = URI(trimmed)
             val gistId = (uri.host ?: uri.authority ?: "").trim().lowercase()
             require(GIST_ID_REGEX.matches(gistId)) {
-                "Некорректный идентификатор в ключе настройки"
+                if (isRussian) "Некорректный идентификатор в ключе настройки"
+                else "Invalid identifier in setup key"
             }
             val rawPath = (uri.rawPath ?: "").trim('/')
             require(rawPath.isNotEmpty() && !rawPath.contains('/')) {
-                "Отсутствует мастер-ключ в строке настройки"
+                if (isRussian) "Отсутствует мастер-ключ в строке настройки"
+                else "Missing master key in setup URI"
             }
             val mk = E2eeCrypto.b64UrlDecode(rawPath)
             require(mk.size == 32) {
-                "Неверная длина мастер-ключа (ожидается 32 байта)"
+                if (isRussian) "Неверная длина мастер-ключа (ожидается 32 байта)"
+                else "Invalid master key length (expected 32 bytes)"
             }
 
             val queryParams = parseQueryParams(uri.rawQuery)
             val pinnedHost = queryParams["host"]?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
             val remoteHint = queryParams["u"]?.trim()?.trimEnd('/')?.takeIf {
-                it.isNotEmpty() && SecuritySanitizer.isSafeDiscoveryRemoteUrl(it, pinnedHost)
+                it.isNotEmpty() && SecuritySanitizer.isSafeRelayRemoteUrl(it, pinnedHost)
             }
             val lanHint = queryParams["lan"]?.trim()?.trimEnd('/')?.takeIf {
                 it.isNotEmpty() && SecuritySanitizer.isSafeBridgeUrl(it)
@@ -891,25 +1001,32 @@ object PairingPayloadParser {
      * Parses either a JSON QR code payload or a plain `url|pairCode` string (legacy v1 fallback).
      * Enforces HTTPS (or loopback HTTP for adb diagnostics) via SecuritySanitizer.
      */
-    fun parse(rawInput: String): Result<QrPairingPayload> {
+    fun parse(rawInput: String, isRussian: Boolean = true): Result<QrPairingPayload> {
         val trimmed = rawInput.trim()
         if (trimmed.isEmpty()) {
-            return Result.failure(IllegalArgumentException("Пустые данные для подключения"))
+            return Result.failure(
+                IllegalArgumentException(
+                    if (isRussian) "Пустые данные для подключения" else "Empty connection data"
+                )
+            )
         }
         return runCatching {
             val payload = if (trimmed.startsWith("{")) {
                 val parsed = WireJson.decodeFromString(QrPairingPayload.serializer(), trimmed)
                 require(!parsed.lan.isNullOrBlank() || !parsed.remote.isNullOrBlank()) {
-                    "В QR-коде отсутствует адрес сервера (lan или remote)"
+                    if (isRussian) "В QR-коде отсутствует адрес сервера (lan или remote)"
+                    else "QR code is missing a server address (lan or remote)"
                 }
                 require(parsed.pairCode.isNotBlank()) {
-                    "В QR-коде отсутствует одноразовый код пары (pairCode)"
+                    if (isRussian) "В QR-коде отсутствует одноразовый код пары (pairCode)"
+                    else "QR code is missing a one-time pairing code (pairCode)"
                 }
                 parsed
             } else {
                 val parts = trimmed.split("|", limit = 2)
                 require(parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) {
-                    "Вставьте ключ настройки ag2://... или строку формата https://адрес|код"
+                    if (isRussian) "Вставьте ключ настройки ag2://... или строку формата https://адрес|код"
+                    else "Paste an ag2://... setup key or an https://address|code string"
                 }
                 val url = parts[0].trim()
                 val isLocal = url.contains("127.0.0.1") ||
@@ -926,12 +1043,14 @@ object PairingPayloadParser {
 
             payload.lan?.takeIf { it.isNotBlank() }?.let { lanUrl ->
                 require(SecuritySanitizer.isSafeBridgeUrl(lanUrl)) {
-                    "Небезопасный адрес локальной сети: требуется HTTPS (или localhost)"
+                    if (isRussian) "Небезопасный адрес локальной сети: требуется HTTPS (или localhost)"
+                    else "Unsafe LAN address: HTTPS (or localhost) is required"
                 }
             }
             payload.remote?.takeIf { it.isNotBlank() }?.let { remoteUrl ->
                 require(SecuritySanitizer.isSafeBridgeUrl(remoteUrl)) {
-                    "Небезопасный адрес туннеля: требуется защищённый HTTPS"
+                    if (isRussian) "Небезопасный адрес туннеля: требуется защищённый HTTPS"
+                    else "Unsafe tunnel address: secure HTTPS is required"
                 }
             }
             payload
@@ -1253,10 +1372,11 @@ object SlashCommandsCatalog {
  */
 fun filterSlashCommands(
     input: String,
-    capabilities: CapabilitiesDto = CapabilitiesDto()
+    capabilities: CapabilitiesDto = CapabilitiesDto(),
+    isRussian: Boolean = true
 ): List<SlashCommandDto> = SlashCommandsCatalog.filterForDraft(
     draftText = input,
-    commands = SlashCommandsCatalog.sanitizeAndMerge(capabilities.slashCommands)
+    commands = SlashCommandsCatalog.sanitizeAndMerge(capabilities.slashCommands, isRussian = isRussian)
 )
 
 // =========================================================================

@@ -115,6 +115,7 @@ import {
   inspectCliDenyBaseline,
   isAllowedHostHeader,
   isAutomatedTestEnvironment,
+  isToastSuppressed,
   PairingManager,
   UnauthenticatedRateLimiter,
 } from '../src/security.js';
@@ -252,7 +253,8 @@ describe('Redactor (RT-01 / V-P0-1 / V-P0-2 / P10)', () => {
       // Simulate split secret across 3 ACP agent_message_chunk notifications
       const handleNotif = (mgr2 as unknown as { handleAcpNotification: (m: unknown) => void }).handleAcpNotification.bind(mgr2);
       const finalize = (mgr2 as unknown as { finalizeTurn: (rt: unknown, r: string, e: string | null) => void }).finalizeTurn.bind(mgr2);
-      const rt = (mgr2 as unknown as { windows: Map<string, unknown> }).windows.get('win_chunk1');
+      const rt = (mgr2 as unknown as { windows: Map<string, { runState: string }> }).windows.get('win_chunk1');
+      if (rt) rt.runState = 'running';
 
       handleNotif({ method: 'session/update', params: { sessionId: 'sess_chunk1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Host 198.51.' } } } });
       handleNotif({ method: 'session/update', params: { sessionId: 'sess_chunk1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '100.42 key sk-abcdef123456' } } } });
@@ -1816,9 +1818,26 @@ describe('v0.5.1 Toast Suppression, Thought Helpers & Slash Commands Discovery',
       }),
       true
     );
+    // FRT-14: ARL_DISABLE_TOAST suppresses toasts ONLY; ARL_TEST_MODE enables automated test mode
     assert.equal(
       isAutomatedTestEnvironment({
         env: { ARL_DISABLE_TOAST: '1' },
+        execArgv: [],
+        argv: ['node', 'C:\\bridge\\dist\\src\\index.js'],
+      }),
+      false
+    );
+    assert.equal(
+      isToastSuppressed({
+        env: { ARL_DISABLE_TOAST: '1' },
+        execArgv: [],
+        argv: ['node', 'C:\\bridge\\dist\\src\\index.js'],
+      }),
+      true
+    );
+    assert.equal(
+      isAutomatedTestEnvironment({
+        env: { ARL_TEST_MODE: '1' },
         execArgv: [],
         argv: ['node', 'C:\\bridge\\dist\\src\\index.js'],
       }),
@@ -2481,10 +2500,16 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     assert.equal(parsed.kLoc, kLoc.toString('base64url'));
     assert.equal(parsed.serverIdPub, serverIdPub);
 
-    // Strictly rejects zero placeholder gistId, invalid kLoc length, or path-injecting gistOwner (RT-V1-02)
+    // v1.0.8: Allows exact 32-zero relay-only placeholder gistId, while rejecting malformed zero lengths, invalid kLoc length, or path-injecting gistOwner (RT-V1-02)
+    const zeroRelayLoc = buildLocatorUriV3({
+      gistId: '00000000000000000000000000000000',
+      kLoc,
+      serverIdPub,
+    });
+    assert.equal(parseLocatorUriV3(zeroRelayLoc).gistId, '00000000000000000000000000000000');
     assert.throws(() =>
       buildLocatorUriV3({
-        gistId: '00000000000000000000000000000000',
+        gistId: '0000000000000000',
         kLoc,
         serverIdPub,
       })
@@ -2511,17 +2536,17 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       ).toString('base64url')}`;
       assert.throws(() => parseLocatorUriV3(forged));
     }
-    const zeroGistUri = `arl-loc://${Buffer.from(
+    const shortZeroGistUri = `arl-loc://${Buffer.from(
       JSON.stringify({
         v: 3,
-        gistId: '00000000000000000000000000000000',
+        gistId: '0000000000000000',
         gistOwner: '',
         kLoc: kLoc.toString('base64url'),
         serverIdPub,
       }),
       'utf8'
     ).toString('base64url')}`;
-    assert.throws(() => parseLocatorUriV3(zeroGistUri));
+    assert.throws(() => parseLocatorUriV3(shortZeroGistUri));
 
     const redactor = new Redactor();
     const redacted = redactor.redactString(`locator=${locUri} and uppercase ARL-LOC://abc123XYZ_-`);
@@ -2530,10 +2555,14 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     assert.equal(redacted.includes('ARL-LOC://'), false);
     assert.equal(redacted.includes(parsed.kLoc), false);
 
-    // Toast suppression recognizes ARL_SUPPRESS_TOASTS=1 in addition to ARL_DISABLE_TOAST=1
+    // FRT-14: Toast suppression recognizes ARL_SUPPRESS_TOASTS=1 without flipping isAutomatedTestEnvironment()
+    assert.equal(
+      isToastSuppressed({ env: { ARL_SUPPRESS_TOASTS: '1' }, argv: ['node', 'index.js'], execArgv: [] }),
+      true
+    );
     assert.equal(
       isAutomatedTestEnvironment({ env: { ARL_SUPPRESS_TOASTS: '1' }, argv: ['node', 'index.js'], execArgv: [] }),
-      true
+      false
     );
   });
 
@@ -2762,7 +2791,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       isTty: false,
       qrRenderer: async () => '██ MOCK QR ██',
     });
-    assert.ok(onceOutput.includes('v1.0.7'));
+    assert.ok(onceOutput.includes('v1.0.8'));
     assert.ok(onceOutput.includes('DemoPC'));
     assert.ok(onceOutput.includes('██ MOCK QR ██'));
     assert.equal(onceOutput.includes(sampleSetupUri), false, 'Never print plaintext ag2:// URI to stdout');
@@ -3108,6 +3137,8 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     await sleep(95); // allow >= 1 background ?poll=1 tick
     fakeStdin.emit('data', Buffer.from('d'));
+    await sleep(30);
+    fakeStdin.emit('data', Buffer.from('d')); // W4: 2nd press within 3s confirms unpair
     await sleep(45);
     fakeStdin.emit('data', Buffer.from('r'));
     await sleep(45);
@@ -3539,8 +3570,8 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     const launcher = fs.readFileSync(launcherPath, 'utf8');
     const autostart = fs.readFileSync(autostartPath, 'utf8');
 
-    // 1. Start-Remote-Lite.cmd invariants: v1.0.7, full 30s wait (60 x 500ms), 6s (WAIT_COUNT==12) fallback gated by :is_bridge_booting
-    assert.ok(launcher.includes('v1.0.7'), 'Start-Remote-Lite.cmd must carry v1.0.7');
+    // 1. Start-Remote-Lite.cmd invariants: v1.0.8, full 30s wait (60 x 500ms), 6s (WAIT_COUNT==12) fallback gated by :is_bridge_booting
+    assert.ok(launcher.includes('v1.0.8'), 'Start-Remote-Lite.cmd must carry v1.0.8');
     assert.ok(launcher.includes('if %WAIT_COUNT% GEQ 60 goto :wait_timeout'), 'Must wait full 60 x 500ms = 30s');
     assert.ok(launcher.includes('within 30 seconds'), 'Timeout error message must report 30 seconds');
     assert.equal(launcher.includes('within 15 seconds'), false, 'No 15-second startup timeout may remain');
@@ -3557,8 +3588,8 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       ':is_bridge_booting must verify live Bridge node.exe (dist/src/index.js) across both admin.json and bridge.pid'
     );
 
-    // 2. install-autostart.ps1 invariants: v1.0.7, RT-V107-05 Win32_Process CommandLine check, RT-V107-06 -LiteralPath
-    assert.ok(autostart.includes('(v1.0.7)'), 'install-autostart.ps1 must carry (v1.0.7)');
+    // 2. install-autostart.ps1 invariants: v1.0.8, RT-V107-05 Win32_Process CommandLine check, RT-V107-06 -LiteralPath
+    assert.ok(autostart.includes('(v1.0.8)'), 'install-autostart.ps1 must carry (v1.0.8)');
     assert.ok(autostart.includes("Join-Path $DataDir 'bridge.pid'"), 'install-autostart.ps1 must define $BridgePidJson');
     assert.ok(
       autostart.includes('foreach (`$markerPath in @(`$adminPath, `$pidPath))') &&

@@ -1,5 +1,6 @@
 package app.antigravity.remote.service
 
+import android.Manifest
 import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
@@ -8,6 +9,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -91,6 +93,8 @@ internal class ForegroundServiceCoordinator {
         }
     }
 
+    fun isRunning(): Boolean = synchronized(lock) { running }
+
     fun onServiceDestroyed() = synchronized(lock) {
         pendingStarts = 0
         running = false
@@ -146,27 +150,8 @@ class RemoteBridgeService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun buildOngoingNotification(locCtx: Context, statusText: String): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            0,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        return NotificationCompat.Builder(this, CHANNEL_CONNECTION)
-            .setSmallIcon(R.drawable.ic_stat_antigravity)
-            .setContentTitle(locCtx.getString(R.string.app_name))
-            .setContentText(statusText)
-            .setOngoing(true)
-            .setSilent(true)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .setContentIntent(contentPendingIntent)
-            .build()
-    }
+    private fun buildOngoingNotification(locCtx: Context, statusText: String): Notification =
+        buildConnectionNotification(this, locCtx, statusText)
 
     companion object {
         const val CHANNEL_CONNECTION = "bridge_connection"
@@ -215,6 +200,60 @@ class RemoteBridgeService : Service() {
             nm.createNotificationChannel(connChannel)
             nm.createNotificationChannel(alertChannel)
             nm.createNotificationChannel(repliesChannel)
+        }
+
+        private fun buildConnectionNotification(
+            hostContext: Context,
+            locCtx: Context,
+            statusText: String
+        ): Notification {
+            val openIntent = Intent(hostContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val contentPendingIntent = PendingIntent.getActivity(
+                hostContext,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            return NotificationCompat.Builder(hostContext, CHANNEL_CONNECTION)
+                .setSmallIcon(R.drawable.ic_stat_antigravity)
+                .setContentTitle(locCtx.getString(R.string.app_name))
+                .setContentText(statusText)
+                .setOngoing(true)
+                .setSilent(true)
+                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                .setContentIntent(contentPendingIntent)
+                .build()
+        }
+
+        /**
+         * Updates the ongoing connection notification via `NotificationManager.notify()` while the
+         * app is backgrounded — never calls `startForegroundService()` so it is 100% legal on
+         * Android 12–15 (`NET-02`) and prevents stale "Connected" notifications in background.
+         */
+        fun updateNotificationIfRunning(
+            context: Context,
+            statusText: String,
+            languageCode: String? = null
+        ) {
+            if (!coordinator.isRunning()) return
+            val hostContext = context.applicationContext ?: context
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    hostContext,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val nm = hostContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+            val lang = LanguagePreference.resolve(languageCode)
+            val locCtx = hostContext.forLocale(lang)
+            ensureChannels(locCtx)
+            val notif = buildConnectionNotification(hostContext, locCtx, statusText)
+            runCatching { nm.notify(NOTIF_ID_CONNECTION, notif) }
         }
 
         /**

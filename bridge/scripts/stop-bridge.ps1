@@ -1,5 +1,5 @@
 ﻿param(
-  [string]$BridgeDir = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+  [string]$BridgeDir = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 )
 
 $ErrorActionPreference = 'SilentlyContinue'
@@ -17,24 +17,16 @@ try {
   Stop-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction SilentlyContinue
 } catch {}
 
-# 2. Read admin.json and bridge.pid before shutting down
+# 2. Read admin.json before shutting down (FRT-07 / BRG-10: always use -LiteralPath for [bracket] folders)
 $adminPid = 0
 $adminPort = 0
 $adminSecret = ''
-if (Test-Path $adminPath) {
+if (Test-Path -LiteralPath $adminPath) {
   try {
-    $adm = Get-Content $adminPath -Raw | ConvertFrom-Json
+    $adm = Get-Content -LiteralPath $adminPath -Raw | ConvertFrom-Json
     if ($adm.pid) { $adminPid = [int]$adm.pid }
     if ($adm.port) { $adminPort = [int]$adm.port }
     if ($adm.secret) { $adminSecret = [string]$adm.secret }
-  } catch {}
-}
-
-$startupPid = 0
-if (Test-Path $pidFilePath) {
-  try {
-    $pidInfo = Get-Content $pidFilePath -Raw | ConvertFrom-Json
-    if ($pidInfo.pid) { $startupPid = [int]$pidInfo.pid }
   } catch {}
 }
 
@@ -88,8 +80,8 @@ if ($adminPort -gt 0 -and $adminSecret) {
   } catch {}
 }
 
-# 5. Force-stop ONLY strictly verified Bridge node.exe processes (RT-V106-01).
-#    NEVER match bare dist/src/index.js or stale unverified PIDs from admin.json/bridge.pid.
+# 5. Force-stop ONLY strictly verified Bridge node.exe processes (RT-V106-01 / FRT-07).
+#    Scope strictly to $fullBridgeDir, $fullBridgeBinPrefix, $verifiedAdminPid, or $watchdogPids.
 function Test-IsBridgeNodeProcess {
   param($Proc)
   if (-not $Proc -or $Proc.Name -ne 'node.exe') { return $false }
@@ -101,14 +93,11 @@ function Test-IsBridgeNodeProcess {
   }
   $cmd = [string]$Proc.CommandLine
   if (-not $cmd) { return $false }
-  if ($cmd -like '*ARL_ADMIN_JSON*') {
+  if ($cmd -like '*ARL_ADMIN_JSON*' -and $cmd.IndexOf($fullBridgeDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
     return $true
   }
   if ($cmd -match 'dist[/\\]src[/\\](index|setup-cli|pair-cli|set-password-cli)\.js(?:\s|["'']|$)') {
-    if (
-      $cmd.IndexOf($fullBridgeDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
-      $cmd -match 'antigravity-remote-lite|Antigravity-Remote-Lite'
-    ) {
+    if ($cmd.IndexOf($fullBridgeDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
       return $true
     }
   }
@@ -137,14 +126,13 @@ if ($verifiedAdminPid -gt 0) {
   }
 }
 
-# 6. Force-stop ONLY verified Cloudflare Quick Tunnel helpers spawned by the Bridge
+# 6. Force-stop ONLY verified Cloudflare tunnel helpers owned by this Bridge (FRT-07: no generic wildcard!)
 Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" | Where-Object {
   $bridgePids.Contains([int]$_.ParentProcessId) -or
   ($_.ExecutablePath -and (
     $_.ExecutablePath.StartsWith($fullBridgeBinPrefix, [System.StringComparison]::OrdinalIgnoreCase) -or
     $_.ExecutablePath.StartsWith($dataDirBinPrefix, [System.StringComparison]::OrdinalIgnoreCase)
-  )) -or
-  ($_.CommandLine -and $_.CommandLine -like '*--no-autoupdate*' -and $_.CommandLine -like '*--protocol http2*' -and $_.CommandLine -like '*127.0.0.1*')
+  ))
 } | ForEach-Object {
   if (Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue) {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
@@ -152,10 +140,10 @@ Get-CimInstance Win32_Process -Filter "Name='cloudflared.exe'" | Where-Object {
   }
 }
 
-# 7. Clean up stale admin.json and bridge.pid if left behind
+# 7. Clean up stale admin.json and bridge.pid if left behind (strictly -LiteralPath)
 foreach ($marker in @($adminPath, $pidFilePath)) {
-  if (Test-Path $marker) {
-    Remove-Item $marker -Force -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $marker) {
+    Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue
   }
 }
 

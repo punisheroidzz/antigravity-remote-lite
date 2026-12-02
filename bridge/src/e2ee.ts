@@ -14,10 +14,13 @@ export const AUTH_V3_MAX_KDF_ITER = 1_500_000;
 export const AUTH_V3_MIN_PASSWORD_LEN = 10;
 export const AUTH_V3_MAX_PASSWORD_LEN = 128;
 
+export const ZERO_GIST_ID = '00000000000000000000000000000000';
+
 const X25519_SPKI_PREFIX = Buffer.from('302a300506032b656e032100', 'hex');
 const X25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b656e04220420', 'hex');
 
 const DPAPI_PROTECT_CMD =
+  '$ErrorActionPreference = "Stop"; ' +
   'Add-Type -AssemblyName System.Security; ' +
   '$raw=[Console]::In.ReadToEnd().Trim(); ' +
   '$b=[Convert]::FromBase64String($raw); ' +
@@ -25,46 +28,134 @@ const DPAPI_PROTECT_CMD =
   '[Console]::Out.Write([Convert]::ToBase64String($e))';
 
 const DPAPI_UNPROTECT_CMD =
+  '$ErrorActionPreference = "Stop"; ' +
   'Add-Type -AssemblyName System.Security; ' +
   '$raw=[Console]::In.ReadToEnd().Trim(); ' +
   '$b=[Convert]::FromBase64String($raw); ' +
   '$d=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ' +
   '[Console]::Out.Write([Convert]::ToBase64String($d))';
 
+const SLEEP_SYNC_ARR = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(SLEEP_SYNC_ARR, 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // Fallback busy wait only if Atomics.wait unavailable
+    }
+  }
+}
+
+/**
+ * Windows Defender / AV-resilient synchronous rename helper (BRG-22).
+ * Retries transient EPERM/EBUSY/EACCES locks briefly before surfacing the error.
+ */
+export function renameWithRetrySync(srcPath: string, destPath: string, maxAttempts = 5): void {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      fs.renameSync(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (attempt < maxAttempts && (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES')) {
+        sleepSyncMs(attempt * 50);
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Atomically writes a file via temp sibling + AV-resilient rename (FRT-05 / FRT-06 / BRG-22).
+ */
+export function writeFileAtomicWithRetrySync(
+  targetPath: string,
+  data: string | Buffer,
+  options?: { mode?: number; encoding?: BufferEncoding }
+): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    if (typeof data === 'string') {
+      fs.writeFileSync(tmpPath, data, {
+        encoding: options?.encoding ?? 'utf8',
+        mode: options?.mode,
+      });
+    } else {
+      fs.writeFileSync(tmpPath, data, { mode: options?.mode });
+    }
+    renameWithRetrySync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+}
+
 export function dpapiProtectBytes(plain: Buffer): string {
   if (process.platform !== 'win32') {
     throw new Error('Windows DPAPI is only available on win32.');
   }
-  const out = execFileSync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', DPAPI_PROTECT_CMD],
-    {
-      input: plain.toString('base64'),
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 15_000,
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', DPAPI_PROTECT_CMD],
+        {
+          input: plain.toString('base64'),
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 15_000,
+        }
+      ).trim();
+      if (!out) throw new Error('DPAPI Protect returned empty output.');
+      return out;
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        sleepSyncMs(300);
+      }
     }
-  ).trim();
-  if (!out) throw new Error('DPAPI Protect returned empty output.');
-  return out;
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 export function dpapiUnprotectBytes(protectedB64: string): Buffer {
   if (process.platform !== 'win32') {
     throw new Error('Windows DPAPI is only available on win32.');
   }
-  const out = execFileSync(
-    'powershell.exe',
-    ['-NoProfile', '-NonInteractive', '-Command', DPAPI_UNPROTECT_CMD],
-    {
-      input: protectedB64.trim(),
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 15_000,
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const out = execFileSync(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-Command', DPAPI_UNPROTECT_CMD],
+        {
+          input: protectedB64.trim(),
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: 15_000,
+        }
+      ).trim();
+      if (!out) throw new Error('DPAPI Unprotect returned empty output.');
+      return Buffer.from(out, 'base64');
+    } catch (err) {
+      lastErr = err;
+      if (attempt < 2) {
+        sleepSyncMs(300);
+      }
     }
-  ).trim();
-  if (!out) throw new Error('DPAPI Unprotect returned empty output.');
-  return Buffer.from(out, 'base64');
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
 }
 
 export function constantTimeEqualBytes(a: Buffer, b: Buffer): boolean {
@@ -218,6 +309,7 @@ export interface LocatorUriPayloadV3 {
   gistOwner: string;
   kLoc: string;
   serverIdPub: string;
+  u?: string;
 }
 
 const GITHUB_USERNAME_REGEX = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
@@ -227,18 +319,44 @@ export function isValidGistOwner(rawOwner: string): boolean {
   return GITHUB_USERNAME_REGEX.test(rawOwner);
 }
 
+export function isSyntheticZeroGistId(gistId: string): boolean {
+  return gistId.trim().toLowerCase() === ZERO_GIST_ID;
+}
+
+function isValidLocatorGistId(cleanGist: string): boolean {
+  if (cleanGist === ZERO_GIST_ID) return true;
+  return /^[0-9a-f]{16,64}$/.test(cleanGist) && !/^0+$/.test(cleanGist);
+}
+
+function normalizeOptionalLocatorRemoteUrl(raw?: string | null): string | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return undefined;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash) return undefined;
+    if (u.pathname && u.pathname !== '/') return undefined;
+    return `https://${u.hostname.toLowerCase()}${u.port && u.port !== '443' ? `:${u.port}` : ''}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Encodes a v3 public/locator discovery tuple as `arl-loc://<base64url-json>`.
  * Strictly excludes passwords, device tokens, master keys, and private keys.
+ * v1.0.8: Allows `ZERO_GIST_ID` (`0000...0000`) for built-in relay discovery without GitHub Gist,
+ * with optional direct remote URL hint `u`.
  */
 export function buildLocatorUriV3(params: {
   gistId: string;
   gistOwner?: string | null;
   kLoc: Buffer | string;
   serverIdPub: string;
+  remoteUrl?: string | null;
 }): string {
   const cleanGist = params.gistId.trim().toLowerCase();
-  if (!/^[0-9a-f]{16,64}$/.test(cleanGist) || /^0+$/.test(cleanGist)) {
+  if (!isValidLocatorGistId(cleanGist)) {
     throw new Error('Invalid gistId for arl-loc:// locator URI.');
   }
   const kLocBuf = typeof params.kLoc === 'string' ? Buffer.from(params.kLoc.trim(), 'base64url') : params.kLoc;
@@ -251,12 +369,14 @@ export function buildLocatorUriV3(params: {
   if (!isValidGistOwner(gistOwner)) {
     throw new Error('Invalid gistOwner for arl-loc:// locator URI.');
   }
+  const cleanRemoteUrl = normalizeOptionalLocatorRemoteUrl(params.remoteUrl);
   const payload: LocatorUriPayloadV3 = {
     v: 3,
     gistId: cleanGist,
-    gistOwner,
+    gistOwner: cleanGist === ZERO_GIST_ID ? '' : gistOwner,
     kLoc: kLocBuf.toString('base64url'),
     serverIdPub,
+    ...(cleanRemoteUrl ? { u: cleanRemoteUrl } : {}),
   };
   return `arl-loc://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
 }
@@ -266,16 +386,51 @@ export function parseLocatorUriV3(raw: string): LocatorUriPayloadV3 {
   if (!trimmed.toLowerCase().startsWith('arl-loc://')) {
     throw new Error('Locator URI must start with arl-loc://');
   }
-  const encoded = trimmed.slice('arl-loc://'.length).trim();
-  if (!encoded) {
+  const rest = trimmed.slice('arl-loc://'.length).trim();
+  if (!rest) {
     throw new Error('Empty arl-loc:// payload.');
   }
-  const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as Partial<LocatorUriPayloadV3>;
+
+  // Support path form: arl-loc://<gistId>/<kLoc>?pub=<serverIdPub>[&u=<remoteUrl>][&owner=<gistOwner>]
+  const qIdx = rest.indexOf('?');
+  const headPart = qIdx >= 0 ? rest.slice(0, qIdx).trim() : rest;
+  const queryPart = qIdx >= 0 ? rest.slice(qIdx + 1) : '';
+  const queryParams = new URLSearchParams(queryPart);
+
+  if (headPart.includes('/')) {
+    const slashIdx = headPart.indexOf('/');
+    const cleanGist = headPart.slice(0, slashIdx).trim().toLowerCase();
+    const kLoc = headPart.slice(slashIdx + 1).trim();
+    const serverIdPub = (queryParams.get('pub') || '').trim();
+    const gistOwner = (queryParams.get('owner') || '').trim();
+    const u = normalizeOptionalLocatorRemoteUrl(queryParams.get('u'));
+    if (!isValidLocatorGistId(cleanGist)) {
+      throw new Error('Invalid gistId in arl-loc:// URI.');
+    }
+    const kLocBuf = Buffer.from(kLoc, 'base64url');
+    if (kLocBuf.length !== 32) {
+      throw new Error('Invalid kLoc length in arl-loc:// URI.');
+    }
+    validateEcP256SpkiPublicKey(serverIdPub);
+    if (!isValidGistOwner(gistOwner)) {
+      throw new Error('Invalid gistOwner in arl-loc:// URI.');
+    }
+    return {
+      v: 3,
+      gistId: cleanGist,
+      gistOwner: cleanGist === ZERO_GIST_ID ? '' : gistOwner,
+      kLoc,
+      serverIdPub,
+      ...(u ? { u } : {}),
+    };
+  }
+
+  const parsed = JSON.parse(Buffer.from(headPart, 'base64url').toString('utf8')) as Partial<LocatorUriPayloadV3>;
   if (parsed.v !== 3 || typeof parsed.gistId !== 'string' || typeof parsed.kLoc !== 'string' || typeof parsed.serverIdPub !== 'string') {
     throw new Error('Invalid arl-loc:// JSON schema.');
   }
   const cleanGist = parsed.gistId.trim().toLowerCase();
-  if (!/^[0-9a-f]{16,64}$/.test(cleanGist) || /^0+$/.test(cleanGist)) {
+  if (!isValidLocatorGistId(cleanGist)) {
     throw new Error('Invalid gistId in arl-loc:// URI.');
   }
   const kLocBuf = Buffer.from(parsed.kLoc.trim(), 'base64url');
@@ -287,12 +442,16 @@ export function parseLocatorUriV3(raw: string): LocatorUriPayloadV3 {
   if (!isValidGistOwner(gistOwner)) {
     throw new Error('Invalid gistOwner in arl-loc:// URI.');
   }
+  const u = normalizeOptionalLocatorRemoteUrl(
+    typeof parsed.u === 'string' ? parsed.u : queryParams.get('u')
+  );
   return {
     v: 3,
     gistId: cleanGist,
-    gistOwner,
+    gistOwner: cleanGist === ZERO_GIST_ID ? '' : gistOwner,
     kLoc: parsed.kLoc.trim(),
     serverIdPub: parsed.serverIdPub.trim(),
+    ...(u ? { u } : {}),
   };
 }
 
@@ -1166,6 +1325,7 @@ interface PersistedIdentityBlob {
 
 export class BridgeIdentityStore {
   private readonly identityPath: string;
+  private readonly backupPath: string;
   private readonly useDpapi: boolean;
   private mk: Buffer;
   private kLoc: Buffer;
@@ -1182,6 +1342,7 @@ export class BridgeIdentityStore {
     fs.mkdirSync(dataDir, { recursive: true });
     this.useDpapi = process.platform === 'win32' && !options?.skipDpapi;
     this.identityPath = path.join(dataDir, 'master-key.dpapi');
+    this.backupPath = `${this.identityPath}.bak`;
 
     const loaded = this.loadOrCreateIdentity();
     this.mk = Buffer.from(loaded.mkB64Url, 'base64url');
@@ -1199,9 +1360,10 @@ export class BridgeIdentityStore {
     this.rotatedAt = loaded.rotatedAt;
   }
 
-  private readExistingIdentityBlob(): PersistedIdentityBlob | null {
-    if (!fs.existsSync(this.identityPath)) return null;
-    const rawText = fs.readFileSync(this.identityPath, 'utf8').trim();
+  private readExistingIdentityBlobFromPath(filePath: string): PersistedIdentityBlob | null {
+    if (!fs.existsSync(filePath)) return null;
+    const rawText = fs.readFileSync(filePath, 'utf8').trim();
+    if (!rawText) return null;
     let jsonStr: string;
     if (rawText.startsWith('dpapi:')) {
       jsonStr = dpapiUnprotectBytes(rawText.slice(6)).toString('utf8');
@@ -1253,21 +1415,75 @@ export class BridgeIdentityStore {
         createdAt: typeof parsed.createdAt === 'number' ? parsed.createdAt : Date.now(),
         rotatedAt: typeof parsed.rotatedAt === 'number' ? parsed.rotatedAt : Date.now(),
       };
-      if (needsUpgradePersist || parsed.v !== 3) {
+      if (filePath === this.identityPath && (needsUpgradePersist || parsed.v !== 3)) {
         // RT-V3-05: Preserve immutable serverIdPriv/Pub & MK while adding kLoc on v2->v3 upgrade
         this.persistIdentityBlob(upgraded);
       }
       return upgraded;
     }
+    throw new Error('Identity file JSON is missing required fields.');
+  }
+
+  private readExistingIdentityBlob(): PersistedIdentityBlob | null {
+    return this.readExistingIdentityBlobFromPath(this.identityPath);
+  }
+
+  private tryRecoverFromBackup(): PersistedIdentityBlob | null {
+    try {
+      if (!fs.existsSync(this.backupPath) || fs.statSync(this.backupPath).size === 0) {
+        return null;
+      }
+      const recovered = this.readExistingIdentityBlobFromPath(this.backupPath);
+      if (recovered) {
+        // RT-R1-10: Persist normalized/upgraded v3 blob (preserving synthesized kLoc if .bak was legacy v2)
+        // atomically to primary & synced .bak so kLoc never drifts across subsequent reboots.
+        this.persistIdentityBlob(recovered);
+        console.warn('[e2ee] Recovered Bridge identity from master-key.dpapi.bak.');
+        return recovered;
+      }
+    } catch {
+      // Backup unreadable as well
+    }
     return null;
   }
 
   private loadOrCreateIdentity(): PersistedIdentityBlob {
-    try {
-      const existing = this.readExistingIdentityBlob();
-      if (existing) return existing;
-    } catch {
-      // Corrupted or unreadable identity file -> regenerate cleanly
+    const primaryExists = fs.existsSync(this.identityPath);
+    const primarySize = primaryExists ? fs.statSync(this.identityPath).size : 0;
+
+    if (primaryExists && primarySize > 0) {
+      let primaryErr: unknown = null;
+      try {
+        const existing = this.readExistingIdentityBlobFromPath(this.identityPath);
+        if (existing) {
+          // Ensure a .bak copy exists for existing v1.0.7 installs on first v1.0.8 boot
+          try {
+            if (!fs.existsSync(this.backupPath) || fs.statSync(this.backupPath).size === 0) {
+              const rawCurrent = fs.readFileSync(this.identityPath, 'utf8');
+              writeFileAtomicWithRetrySync(this.backupPath, rawCurrent, { mode: 0o600 });
+            }
+          } catch {}
+          return existing;
+        }
+      } catch (err) {
+        primaryErr = err;
+      }
+
+      // FRT-05 / BRG-02: Try known-good .bak first; NEVER silently overwrite a non-empty unreadable master-key.dpapi!
+      const recovered = this.tryRecoverFromBackup();
+      if (recovered) {
+        return recovered;
+      }
+      const detail = primaryErr instanceof Error ? primaryErr.message : String(primaryErr ?? 'parse error');
+      throw new Error(
+        `Refusing to overwrite existing unreadable Bridge identity (${path.basename(this.identityPath)}): ${detail}`
+      );
+    }
+
+    // Primary absent or 0 bytes: check .bak before generating a brand-new identity
+    const recoveredFromBak = this.tryRecoverFromBackup();
+    if (recoveredFromBak) {
+      return recoveredFromBak;
     }
 
     const mk = crypto.randomBytes(32);
@@ -1309,7 +1525,14 @@ export class BridgeIdentityStore {
       ? `dpapi:${dpapiProtectBytes(plainBytes)}`
       : `plain-test:${plainBytes.toString('base64')}`;
     plainBytes.fill(0);
-    fs.writeFileSync(this.identityPath, serialized, { mode: 0o600 });
+
+    // Crash-consistent dual atomic write:
+    // 1. Primary is atomically swapped via tmp+rename (while existing .bak still holds prior valid blob)
+    writeFileAtomicWithRetrySync(this.identityPath, serialized, { mode: 0o600 });
+    // 2. Once primary is safely committed, atomically sync .bak to match latest committed identity/password
+    try {
+      writeFileAtomicWithRetrySync(this.backupPath, serialized, { mode: 0o600 });
+    } catch {}
   }
 
   /**

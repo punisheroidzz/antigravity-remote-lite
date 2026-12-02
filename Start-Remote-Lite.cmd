@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.7 — Setup Wizard
+title Antigravity Remote Lite v1.0.8 — Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
@@ -15,7 +15,7 @@ set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.7 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.8 — Windows PC Launcher
 echo ========================================================================
 echo.
 
@@ -49,10 +49,14 @@ call npm --prefix "%BRIDGE_DIR%" run build
 if errorlevel 1 goto :build_failed
 
 :check_config
-:: 4. Ensure safe default bridge.config.local.json exists
-if exist "%BRIDGE_DIR%\bridge.config.local.json" goto :check_running
+:: 4. Ensure valid bridge.config.local.json exists (FRT-11: quarantine 0-byte/truncated JSON and regenerate atomically)
+if exist "%BRIDGE_DIR%\bridge.config.local.json" (
+  node -e "const fs=require('fs'),p=require('path');const f=p.join(process.argv[1],'bridge.config.local.json');try{const raw=fs.readFileSync(f,'utf8').trim();const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))process.exit(1);process.exit(0);}catch{try{fs.renameSync(f,f+'.corrupt-'+Date.now());}catch{}process.exit(1);}" "%BRIDGE_DIR%" >nul 2>&1
+  if not errorlevel 1 goto :check_running
+  echo [WARN] Corrupted bridge.config.local.json backed up; regenerating safe defaults...
+)
 echo [3/4] Creating default bridge\bridge.config.local.json...
-node -e "const fs=require('fs'),p=require('path');const b=process.argv[1];const cfg=JSON.parse(fs.readFileSync(p.join(b,'bridge.config.example.json'),'utf8'));if(process.env.COMPUTERNAME){cfg.serverName=process.env.COMPUTERNAME.slice(0,48);}cfg.host='127.0.0.1';cfg.allowRemoteAuto=false;cfg.allowRemoteTurbo=false;fs.writeFileSync(p.join(b,'bridge.config.local.json'),JSON.stringify(cfg,null,2)+'\n','utf8');" "%BRIDGE_DIR%"
+node -e "const fs=require('fs'),p=require('path');const b=process.argv[1];const cfg=JSON.parse(fs.readFileSync(p.join(b,'bridge.config.example.json'),'utf8'));if(process.env.COMPUTERNAME){cfg.serverName=process.env.COMPUTERNAME.slice(0,48);}cfg.host='127.0.0.1';cfg.allowRemoteAuto=false;cfg.allowRemoteTurbo=false;const dst=p.join(b,'bridge.config.local.json');const tmp=dst+'.tmp.'+process.pid;fs.writeFileSync(tmp,JSON.stringify(cfg,null,2)+'\n','utf8');fs.renameSync(tmp,dst);" "%BRIDGE_DIR%"
 if errorlevel 1 goto :config_failed
 
 :check_running
@@ -81,24 +85,30 @@ if "%PROBE_CODE%"=="2" (
   echo [4/4] Updating running Bridge background service to match this folder...
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\install-autostart.ps1"
   call :stop_stale_bridge
-)
-
-echo [4/4] Starting Antigravity Remote Lite Bridge in the background...
-schtasks /Query /TN "%TASK_NAME%" >nul 2>&1
-if errorlevel 1 (
+) else (
+  :: FRT-03 / BRG-01: Always verify/sync run-bridge-daemon.ps1 & Scheduled Task to THIS exact folder before starting!
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\install-autostart.ps1"
 )
 
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Start-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction Stop; exit 0 } catch { exit 1 }" >nul 2>&1
-if errorlevel 1 (
-  call :spawn_bridge_fallback
-)
+echo [4/4] Starting Antigravity Remote Lite Bridge in the background...
+call :start_bridge_bg
 
-:: Wait up to 30 seconds (60 x 500ms) for Bridge readiness; if Scheduled Task lags after a recent stop, kick fallback at 6s only if no live node.exe is already booting
+:: Wait up to 30 seconds (60 x 500ms) for Bridge readiness; handle stale-folder PROBE_CODE=2 immediately
 set "WAIT_COUNT=0"
+set "STALE_FIXED=0"
 :wait_loop
 call :probe_bridge
-if not errorlevel 1 goto :launch_wizard
+set "WAIT_PROBE=%ERRORLEVEL%"
+if "%WAIT_PROBE%"=="0" goto :launch_wizard
+if "%WAIT_PROBE%"=="2" if "%STALE_FIXED%"=="0" (
+  set "STALE_FIXED=1"
+  echo [4/4] Detected stale Bridge folder/version during startup; refreshing service...
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%BRIDGE_DIR%\scripts\install-autostart.ps1"
+  call :stop_stale_bridge
+  call :start_bridge_bg
+  set "WAIT_COUNT=0"
+  goto :wait_loop
+)
 if %WAIT_COUNT% GEQ 60 goto :wait_timeout
 set /a WAIT_COUNT+=1
 if "%WAIT_COUNT%"=="12" (
@@ -130,12 +140,16 @@ set "ARL_CHECK_PID=%BRIDGE_PID%"
 powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "foreach ($p in @($env:ARL_CHECK_ADMIN, $env:ARL_CHECK_PID)) { if ($p -and (Test-Path -LiteralPath $p)) { try { $m = Get-Content -LiteralPath $p -Raw -ErrorAction Stop | ConvertFrom-Json; $id = [int]$m.pid; if ($id -gt 0) { $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $id) -ErrorAction SilentlyContinue; if ($proc -and $proc.Name -ieq 'node.exe' -and $proc.CommandLine -match 'dist[/\\]src[/\\]index\.js') { exit 0 } } } catch {} } }; exit 1" >nul 2>&1
 exit /b %ERRORLEVEL%
 
-:spawn_bridge_fallback
-if exist "%DATA_DIR%\run-bridge-hidden.vbs" (
-  wscript.exe //B //NoLogo "%DATA_DIR%\run-bridge-hidden.vbs" >nul 2>&1
-) else (
-  node -e "const cp=require('child_process'),p=require('path');cp.spawn(process.execPath,[p.join(p.resolve(process.argv[1]),'dist','src','index.js'),'--tunnel'],{cwd:process.argv[1],detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
+:start_bridge_bg
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "try { Start-ScheduledTask -TaskName 'AntigravityRemoteLiteBridge' -ErrorAction Stop; exit 0 } catch { exit 1 }" >nul 2>&1
+if errorlevel 1 (
+  call :spawn_bridge_fallback
 )
+exit /b 0
+
+:spawn_bridge_fallback
+:: FRT-03: Always spawn the CURRENT folder's Bridge directly instead of a potentially stale run-bridge-hidden.vbs
+node -e "const cp=require('child_process'),p=require('path');const b=p.resolve(process.argv[1]);cp.spawn(process.execPath,[p.join(b,'dist','src','index.js'),'--tunnel'],{cwd:b,detached:true,stdio:'ignore',windowsHide:true}).unref();" "%BRIDGE_DIR%"
 exit /b 0
 
 :stop_stale_bridge

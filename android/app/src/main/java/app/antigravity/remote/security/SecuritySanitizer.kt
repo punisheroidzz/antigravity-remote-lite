@@ -910,16 +910,92 @@ object SecuritySanitizer {
 
     private val SAFE_GIST_ID_REGEX = Regex("^[a-f0-9]{16,64}$")
     private val SAFE_GIST_OWNER_REGEX = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+    private val PUBLIC_DNS_LABEL_REGEX = Regex("^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+    private val PUBLIC_DNS_TLD_REGEX = Regex("^(?:[a-z]{2,63}|xn--[a-z0-9](?:[a-z0-9-]{0,57}[a-z0-9])?)$")
+    private val STRICT_DECIMAL_OCTET_REGEX = Regex("^(?:0|[1-9][0-9]{0,2})$")
+
+    /**
+     * Strict public multi-label DNS hostname check (`RT-R1-03` / `RT-R1-08`):
+     * - Rejects `localhost`, `.localhost`, `.local`, `.internal`, `.home.arpa`, `.lan`, `.invalid`.
+     * - Rejects all IPv4, IPv6, hex, octal, and decimal-integer IP literals via alphabetic/punycode TLD enforcement.
+     */
+    internal fun isSafePublicDnsHostname(rawHost: String?): Boolean {
+        val host = rawHost?.trim()?.lowercase().orEmpty()
+        if (host.isEmpty() || host.length > 253) return false
+        if (host.startsWith('.') || host.endsWith('.')) return false
+        if (host.contains(':') || host.contains('[') || host.contains(']') || host.contains("..")) return false
+        if (
+            host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            host.endsWith(".home.arpa") ||
+            host.endsWith(".lan") ||
+            host.endsWith(".invalid")
+        ) {
+            return false
+        }
+        val labels = host.split('.')
+        if (labels.size < 2) return false
+        if (!labels.all { PUBLIC_DNS_LABEL_REGEX.matches(it) }) return false
+        return PUBLIC_DNS_TLD_REGEX.matches(labels.last())
+    }
+
+    /**
+     * Strict RFC1918 private or IPv4 loopback literal check (`RT-R1-07`):
+     * Accepts ONLY canonical 4-octet decimal IPv4 in `10.0.0.0/8`, `172.16.0.0/12`,
+     * `192.168.0.0/16`, or `127.0.0.0/8` (rejects `169.254.0.0/16` metadata, public IPs,
+     * hostnames, and octal/leading-zero encodings).
+     */
+    internal fun isRfc1918OrLoopbackIpv4(rawHost: String?): Boolean {
+        val host = rawHost?.trim().orEmpty()
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val octets = IntArray(4)
+        for (i in 0 until 4) {
+            val part = parts[i]
+            if (!STRICT_DECIMAL_OCTET_REGEX.matches(part)) return false
+            val v = part.toIntOrNull() ?: return false
+            if (v !in 0..255) return false
+            octets[i] = v
+        }
+        val a = octets[0]
+        val b = octets[1]
+        return a == 10 ||
+            (a == 172 && b in 16..31) ||
+            (a == 192 && b == 168) ||
+            a == 127
+    }
+
+    /**
+     * Strict LAN origin URL validator (`RT-R1-07`):
+     * Accepts ONLY `https://<rfc1918-or-loopback-ipv4>:<1..65535>` with empty/`/` path,
+     * empty query/fragment, and no userinfo/`@`.
+     */
+    fun isSafeLanOriginUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.contains('@') || trimmed.contains('\\')) return false
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            if (uri.scheme?.lowercase() != "https") return@runCatching false
+            if (uri.rawUserInfo != null) return@runCatching false
+            if (uri.port !in 1..65535) return@runCatching false
+            val path = uri.rawPath.orEmpty()
+            if (path.isNotEmpty() && path != "/") return@runCatching false
+            if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return@runCatching false
+            isRfc1918OrLoopbackIpv4(uri.host)
+        }.getOrDefault(false)
+    }
 
     /**
      * Strict Discovery remoteUrl host allowlist (RT-AUTH-03 / Medium Gap iii / RT-UPD-06):
      * - Strictly https:// with default port only (-1 or 443), no userinfo or `@`, no non-root path, no query/fragment.
-     * - When `pinnedCustomHost` is non-blank, allows ONLY exact `host == pinned` (no fallback to `*.trycloudflare.com`).
+     * - When `pinnedCustomHost` is non-blank, allows ONLY exact `host == pinned` (public DNS hostname, no fallback to `*.trycloudflare.com`).
      * - Otherwise requires `^[a-z0-9][a-z0-9-]{1,62}\.trycloudflare\.com$`.
      */
     fun isSafeDiscoveryRemoteUrl(rawUrl: String, pinnedCustomHost: String? = null): Boolean {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty() || trimmed.contains('@')) return false
+        if (trimmed.isEmpty() || trimmed.contains('@') || trimmed.contains('\\')) return false
         return runCatching {
             val uri = java.net.URI(trimmed)
             val scheme = uri.scheme?.lowercase() ?: return@runCatching false
@@ -930,6 +1006,7 @@ object SecuritySanitizer {
             if (path.isNotEmpty() && path != "/") return@runCatching false
             if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return@runCatching false
             val host = uri.host?.lowercase() ?: return@runCatching false
+            if (!isSafePublicDnsHostname(host)) return@runCatching false
             val pinned = pinnedCustomHost?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
             if (pinned != null) {
                 return@runCatching host == pinned
@@ -968,12 +1045,14 @@ object SecuritySanitizer {
                 "api.github.com" -> {
                     segments.size == 2 &&
                         segments[0] == "gists" &&
-                        SAFE_GIST_ID_REGEX.matches(segments[1].lowercase())
+                        SAFE_GIST_ID_REGEX.matches(segments[1].lowercase()) &&
+                        !segments[1].all { it == '0' }
                 }
                 "gist.githubusercontent.com" -> {
                     segments.size >= 4 &&
                         SAFE_GIST_OWNER_REGEX.matches(segments[0]) &&
                         SAFE_GIST_ID_REGEX.matches(segments[1].lowercase()) &&
+                        !segments[1].all { it == '0' } &&
                         segments[2] == "raw" &&
                         segments.drop(3).all { seg ->
                             seg.isNotEmpty() && seg != "." && seg != ".." && !seg.contains(':')
@@ -981,6 +1060,45 @@ object SecuritySanitizer {
                 }
                 else -> false
             }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Strict validation for remote endpoint URLs discovered via signed `ARL Relay Discovery v1`
+     * events or `ag2://` hints (`RT-R1-03`):
+     * - Rejects cleartext `http://` unless `allowLoopbackHttpForTest == true` AND host is loopback (`127.0.0.1` / `localhost`).
+     * - Enforces default HTTPS port (`-1` or `443`), empty userinfo, empty query/fragment, empty/`/` path,
+     *   and public multi-label DNS hostname (rejects `localhost`, `.local`, `.internal`, and all IPv4/IPv6/hex/octal IP literals).
+     * - When `pinnedCustomHost` is non-blank, requires exact `host == pinnedCustomHost`; otherwise requires `*.trycloudflare.com`.
+     */
+    fun isSafeRelayRemoteUrl(
+        rawUrl: String,
+        pinnedCustomHost: String? = null,
+        allowLoopbackHttpForTest: Boolean = false
+    ): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.contains('@') || trimmed.contains('\\')) return false
+        return runCatching {
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme?.lowercase() ?: return@runCatching false
+            if (uri.rawUserInfo != null) return@runCatching false
+            val path = uri.rawPath.orEmpty()
+            if (path.isNotEmpty() && path != "/") return@runCatching false
+            if (!uri.rawQuery.isNullOrEmpty() || !uri.rawFragment.isNullOrEmpty()) return@runCatching false
+            val host = uri.host?.lowercase() ?: return@runCatching false
+            if (scheme == "http") {
+                return@runCatching allowLoopbackHttpForTest &&
+                    (host == "127.0.0.1" || host == "localhost") &&
+                    (uri.port == -1 || uri.port in 1..65535)
+            }
+            if (scheme != "https") return@runCatching false
+            if (uri.port != -1 && uri.port != 443) return@runCatching false
+            if (!isSafePublicDnsHostname(host)) return@runCatching false
+            val pinned = pinnedCustomHost?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+            if (pinned != null) {
+                return@runCatching host == pinned
+            }
+            TRYCLOUDFLARE_HOST_REGEX.matches(host)
         }.getOrDefault(false)
     }
 

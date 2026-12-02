@@ -11,10 +11,15 @@ export function resolveDesktopAntigravityBinary(configuredPath?: string): string
   if (configuredPath && fs.existsSync(configuredPath)) return configuredPath;
   const userProfile = process.env.USERPROFILE || os.homedir();
   const localAppData = process.env.LOCALAPPDATA || path.join(userProfile, 'AppData', 'Local');
+  const programFiles = process.env.ProgramFiles || 'C:\\Program Files';
+  const programFilesX86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
   const candidates = [
     path.join(localAppData, 'Programs', 'antigravity', 'Antigravity.exe'),
     path.join(localAppData, 'Programs', 'Antigravity', 'Antigravity.exe'),
     path.join(localAppData, 'antigravity', 'Antigravity.exe'),
+    path.join(localAppData, 'Antigravity', 'Antigravity.exe'),
+    path.join(programFiles, 'Antigravity', 'Antigravity.exe'),
+    path.join(programFilesX86, 'Antigravity', 'Antigravity.exe'),
   ];
   for (const c of candidates) {
     if (fs.existsSync(c)) return c;

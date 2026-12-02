@@ -42,9 +42,13 @@ try {
         stdio: 'ignore',
         windowsHide: true,
       });
+      this.helper.on('error', () => {
+        this.helper = null;
+      });
       this.helper.on('exit', () => {
         this.helper = null;
       });
+      this.helper.unref();
     } catch {
       this.helper = null;
     }

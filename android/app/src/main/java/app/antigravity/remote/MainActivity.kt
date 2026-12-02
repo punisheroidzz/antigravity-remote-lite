@@ -255,8 +255,6 @@ class MainActivity : FragmentActivity() {
         intent.clipData = null
 
         if (mime == null || !mime.startsWith("image/", ignoreCase = true)) return
-        val state = viewModel.uiState.value
-        if (!state.isPaired || state.isAppLocked) return
 
         val safeUris = rawUris
             .filter { uri ->
@@ -268,7 +266,8 @@ class MainActivity : FragmentActivity() {
             }
             .take(MAX_STAGED_ATTACHMENTS)
         if (safeUris.isNotEmpty()) {
-            viewModel.stageImageUris(safeUris)
+            // CHAT-02: Buffer on cold start / biometric lock and drain automatically once ready & unlocked
+            viewModel.queueSharedImagesFromIntent(safeUris)
         }
     }
 }
@@ -341,13 +340,19 @@ private fun launchBiometricPrompt(
     }
 }
 
+private sealed class ApkInstallResult {
+    data object Launched : ApkInstallResult()
+    data class NeedsUnknownSourcesPermission(val message: String) : ApkInstallResult()
+    data class Failed(val message: String) : ApkInstallResult()
+}
+
 private fun installDownloadedApk(
     activity: Context,
     localizedContext: Context,
     apkFile: File
-): String? {
+): ApkInstallResult {
     if (!apkFile.exists()) {
-        return localizedContext.getString(R.string.apk_error_missing)
+        return ApkInstallResult.Failed(localizedContext.getString(R.string.apk_error_missing))
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !activity.packageManager.canRequestPackageInstalls()) {
         val permIntent = Intent(
@@ -355,13 +360,15 @@ private fun installDownloadedApk(
             Uri.parse("package:${activity.packageName}")
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { activity.startActivity(permIntent) }
-        return localizedContext.getString(R.string.apk_error_unknown_sources)
+        return ApkInstallResult.NeedsUnknownSourcesPermission(
+            localizedContext.getString(R.string.apk_error_unknown_sources)
+        )
     }
 
     val uri = runCatching {
         FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", apkFile)
     }.getOrElse {
-        return localizedContext.getString(R.string.apk_error_prepare)
+        return ApkInstallResult.Failed(localizedContext.getString(R.string.apk_error_prepare))
     }
 
     val installIntent = Intent(Intent.ACTION_VIEW).apply {
@@ -369,7 +376,11 @@ private fun installDownloadedApk(
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
     }
     val started = runCatching { activity.startActivity(installIntent) }.isSuccess
-    return if (started) null else localizedContext.getString(R.string.apk_error_launch)
+    return if (started) {
+        ApkInstallResult.Launched
+    } else {
+        ApkInstallResult.Failed(localizedContext.getString(R.string.apk_error_launch))
+    }
 }
 
 @Composable
@@ -406,12 +417,14 @@ private fun AntigravityRemoteApp(
     val editorial = LocalEditorialPalette.current
     val localizedContext = LocalContext.current
     val latestLocalizedContext by rememberUpdatedState(localizedContext)
+    val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val coroutineScope = rememberCoroutineScope()
     var permissionRefreshTick by remember { mutableStateOf(0) }
     var biometricLockError by remember { mutableStateOf<String?>(null) }
     var showWorkspacePicker by rememberSaveable { mutableStateOf(false) }
+    var pendingApkInstallFile by remember { mutableStateOf<File?>(null) }
     val canUseBiometrics = remember(activity, permissionRefreshTick) { canAuthenticateWithBiometrics(activity) }
 
     // Feature 1: Multi-Photo Picker (up to 8 images) + multi-content fallback
@@ -464,15 +477,47 @@ private fun AntigravityRemoteApp(
     LaunchedEffect(Unit) {
         viewModel.apkReadyToInstall.collect { apkFile ->
             viewModel.suppressNextBiometricRelock()
-            val errMsg = installDownloadedApk(
-                activity = activity,
-                localizedContext = latestLocalizedContext,
-                apkFile = apkFile
-            )
-            if (!errMsg.isNullOrBlank()) {
-                snackbarHostState.showSnackbar(errMsg)
+            when (val res = installDownloadedApk(activity, latestLocalizedContext, apkFile)) {
+                ApkInstallResult.Launched -> {
+                    pendingApkInstallFile = null
+                }
+
+                is ApkInstallResult.NeedsUnknownSourcesPermission -> {
+                    pendingApkInstallFile = apkFile
+                    snackbarHostState.showSnackbar(res.message)
+                }
+
+                is ApkInstallResult.Failed -> {
+                    pendingApkInstallFile = null
+                    snackbarHostState.showSnackbar(res.message)
+                }
             }
         }
+    }
+
+    // CHAT-03: Auto-resume APK installation when returning from Settings after granting Unknown Sources
+    DisposableEffect(lifecycleOwner, pendingApkInstallFile) {
+        val observer = LifecycleEventObserver { _, event ->
+            val pending = pendingApkInstallFile
+            if (event == Lifecycle.Event.ON_RESUME && pending != null) {
+                pendingApkInstallFile = null
+                val canInstall = Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+                    activity.packageManager.canRequestPackageInstalls()
+                if (canInstall && pending.exists()) {
+                    viewModel.suppressNextBiometricRelock()
+                    val retryRes = installDownloadedApk(
+                        activity = activity,
+                        localizedContext = latestLocalizedContext,
+                        apkFile = pending
+                    )
+                    if (retryRes is ApkInstallResult.Failed) {
+                        coroutineScope.launch { snackbarHostState.showSnackbar(retryRes.message) }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     // Safety fallback: if biometrics were disabled in Android settings while app was locked, unlock gracefully
@@ -529,6 +574,7 @@ private fun AntigravityRemoteApp(
                             onImportLocatorUri = { viewModel.importLocatorUri(it) },
                             onScanResult = { viewModel.pairWithRawPayload(it) },
                             onCancelPairing = { viewModel.cancelPairing() },
+                            onClearPairingError = { viewModel.clearPairingError() },
                             onRequestNotificationPermission = requestNotifications,
                             onSensitiveUiChanged = { viewModel.setPairingSensitiveUiActive(it) },
                             modifier = Modifier
@@ -660,8 +706,14 @@ private fun AntigravityRemoteApp(
                                     inFlightPermissionIds = uiState.inFlightPermissionIds,
                                     capabilities = uiState.capabilities,
                                     availableSlashCommands = uiState.availableSlashCommands,
-                                    stagedAttachments = uiState.stagedAttachments,
+                                    stagedAttachments = uiState.activeStagedAttachments,
                                     heldQueuedPrompts = uiState.activeHeldQueuedPrompts,
+                                    draftText = uiState.activeDraft,
+                                    onDraftTextChange = { text ->
+                                        uiState.activeWindow?.windowId?.let { id ->
+                                            viewModel.updateDraftForWindow(id, text)
+                                        }
+                                    },
                                     isCompressingImage = uiState.isCompressingImage,
                                     isSendingPrompt = uiState.isSendingPrompt,
                                     isCreatingWindow = uiState.isCreatingWindow,
@@ -2069,7 +2121,7 @@ private fun EditorialSlideOutDrawerContent(
                                                 text = uiState.updateStatusText,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = editorial.textMuted,
-                                                maxLines = 1,
+                                                maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
