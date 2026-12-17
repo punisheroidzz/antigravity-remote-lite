@@ -21,6 +21,7 @@ import {
   deriveLoginRespWrapKeyV3,
   encryptAes256GcmB64Url,
   generateX25519Keypair,
+  renameWithRetrySync,
   signLoginServerTranscriptV3,
   validateEcP256SpkiPublicKey,
   writeFileAtomicWithRetrySync,
@@ -60,6 +61,17 @@ const DL_BAD_TOKEN_LOCKOUT_MS = 15 * 60 * 1000;
 
 const REQUIRED_BASELINE_DENY_PATTERNS = ['.ssh', '.env', '.aws'];
 
+export const DEFAULT_BASELINE_DENY_RULES: readonly string[] = [
+  'read_file(**/.ssh/**)',
+  'write_file(**/.ssh/**)',
+  'read_file(**/.env)',
+  'write_file(**/.env)',
+  'read_file(**/.env.*)',
+  'write_file(**/.env.*)',
+  'read_file(**/.aws/**)',
+  'write_file(**/.aws/**)',
+];
+
 export interface BaselineSettingsAudit {
   settingsPath: string;
   exists: boolean;
@@ -68,13 +80,64 @@ export interface BaselineSettingsAudit {
   missingRecommendedPatterns: string[];
 }
 
+export function resolveCliSettingsPath(customSettingsPath?: string): string {
+  const userProfile = process.env.USERPROFILE || os.homedir();
+  return customSettingsPath ?? path.join(userProfile, '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+/**
+ * Creates a baseline ~/.gemini/antigravity-cli/settings.json with required deny rules
+ * (`.ssh`, `.env`, `.aws`) ONLY when the file does not exist yet (pure UTF-8 without BOM).
+ * Never overwrites an existing user settings.json.
+ */
+export function ensureCliDenyBaseline(customSettingsPath?: string): {
+  settingsPath: string;
+  created: boolean;
+  audit: BaselineSettingsAudit;
+} {
+  const settingsPath = resolveCliSettingsPath(customSettingsPath);
+  if (fs.existsSync(settingsPath)) {
+    return {
+      settingsPath,
+      created: false,
+      audit: inspectCliDenyBaseline(settingsPath),
+    };
+  }
+  const dir = path.dirname(settingsPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const payload =
+    JSON.stringify(
+      {
+        permissions: {
+          deny: [...DEFAULT_BASELINE_DENY_RULES],
+        },
+      },
+      null,
+      2
+    ) + '\n';
+  const tmpPath = `${settingsPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+    renameWithRetrySync(tmpPath, settingsPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
+  return {
+    settingsPath,
+    created: true,
+    audit: inspectCliDenyBaseline(settingsPath),
+  };
+}
+
 /**
  * Read-only audit of ~/.gemini/antigravity-cli/settings.json baseline deny rules (P3 / RT-02 / C3).
+ * Strips UTF-8 BOM (\uFEFF) so PowerShell 5.1 `Set-Content -Encoding UTF8` files parse cleanly.
  */
 export function inspectCliDenyBaseline(customSettingsPath?: string): BaselineSettingsAudit {
-  const userProfile = process.env.USERPROFILE || os.homedir();
-  const settingsPath =
-    customSettingsPath ?? path.join(userProfile, '.gemini', 'antigravity-cli', 'settings.json');
+  const settingsPath = resolveCliSettingsPath(customSettingsPath);
   if (!fs.existsSync(settingsPath)) {
     return {
       settingsPath,
@@ -85,7 +148,8 @@ export function inspectCliDenyBaseline(customSettingsPath?: string): BaselineSet
     };
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
+    const rawText = fs.readFileSync(settingsPath, 'utf8').replace(/^\uFEFF/, '').trim();
+    const parsed = JSON.parse(rawText) as {
       permissions?: { deny?: unknown };
     };
     const denyList = Array.isArray(parsed?.permissions?.deny)

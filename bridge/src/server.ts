@@ -7,7 +7,13 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import QRCode from 'qrcode';
 import { WebSocket, WebSocketServer } from 'ws';
-import { AcpManager, type AcpManagerInterface, type AntigravityStatusDto } from './acp-manager.js';
+import {
+  AcpManager,
+  PromptRevertError,
+  RemotePolicyLockedError,
+  type AcpManagerInterface,
+  type AntigravityStatusDto,
+} from './acp-manager.js';
 import {
   ARTIFACT_ID_REGEX,
   ArtifactPreviewError,
@@ -249,8 +255,10 @@ export class BridgeServer {
   private readonly pcAutoUpdater: PcAutoUpdater;
 
   private bridgeStartedAtMs = Date.now();
-  private arl2VerifyBucketTokens = 50;
-  private arl2VerifyBucketLastMs = Date.now();
+  // RT-01 / CB-11 / RT-V1010-05 (v1.0.10): Per-deviceId ARL2 verify buckets + per-(deviceId, lockedClientKey) probe sub-buckets + isolated unknown-device bucket
+  private readonly knownArl2Buckets = new Map<string, { tokens: number; lastMs: number }>();
+  private readonly lockedKnownArl2Buckets = new Map<string, { tokens: number; lastMs: number }>();
+  private unknownArl2Bucket = { tokens: 15, lastMs: Date.now() };
   private loopbackTestLegacyOverride = false;
   private boundPort = 0;
   private lanBoundPort = 0;
@@ -438,6 +446,9 @@ export class BridgeServer {
         this.journal.append('chat.turn_end', { windowId, stopReason, error }, windowId)
       );
     });
+    this.acpManager.on('chatReverted', (payload) => {
+      this.broadcast(this.journal.append('chat.reverted', payload, payload.windowId));
+    });
     this.acpManager.on('permRequest', (permission) => {
       this.broadcast(
         this.journal.append('perm.request', { permission }, permission.windowId)
@@ -615,11 +626,20 @@ export class BridgeServer {
   }
 
   async syncDiscoveryGist(): Promise<string | null> {
+    const remoteUrl = this.remoteTunnelUrl;
+    // Gist v2 requires a non-null remoteUrl; Nostr dev/boot slots can publish LAN-only under ISP Cloudflare DPI (CB-03)!
     const canAttemptGist = Boolean(
-      this.discoveryPublisher && this.discoveryPublisher.canAttemptPublish()
+      remoteUrl && this.discoveryPublisher && this.discoveryPublisher.canAttemptPublish()
     );
-    const canAttemptRelay = this.relayPublisher.isEnabled();
-    if (!this.remoteTunnelUrl || (!canAttemptGist && !canAttemptRelay)) {
+    const relayEnabled = this.relayPublisher.isEnabled();
+    if (!canAttemptGist && !relayEnabled) {
+      return this.discoveryUrl;
+    }
+    const lanUrl = this.buildLanUrl();
+    const lanSpkiSha256 = this.lanSpkiSha256;
+    const hasLanEndpoints = Boolean(lanUrl && lanSpkiSha256);
+    const canAttemptRelay = Boolean(relayEnabled && (remoteUrl || hasLanEndpoints));
+    if (!canAttemptGist && !canAttemptRelay) {
       return this.discoveryUrl;
     }
 
@@ -636,23 +656,21 @@ export class BridgeServer {
     const seq = this.storage.nextDiscoverySeq();
     const mk = this.identity.getMasterKey();
     const kLoc = this.identity.getLocatorKey();
-    const lanUrl = this.buildLanUrl();
-    const lanSpkiSha256 = this.lanSpkiSha256;
-    const remoteUrl = this.remoteTunnelUrl;
 
     try {
-      const gistTask = canAttemptGist
-        ? this.discoveryPublisher!.publishV2({
-            remoteUrl,
-            lanUrl,
-            lanSpkiSha256,
-            serverName: this.config.serverName,
-            seq,
-            masterKey: mk,
-            locatorKey: kLoc,
-            activeV2Devices,
-          }).catch(() => null)
-        : Promise.resolve(null);
+      const gistTask =
+        canAttemptGist && remoteUrl
+          ? this.discoveryPublisher!.publishV2({
+              remoteUrl,
+              lanUrl,
+              lanSpkiSha256,
+              serverName: this.config.serverName,
+              seq,
+              masterKey: mk,
+              locatorKey: kLoc,
+              activeV2Devices,
+            }).catch(() => null)
+          : Promise.resolve(null);
 
       const relayTask = canAttemptRelay
         ? this.relayPublisher
@@ -666,7 +684,8 @@ export class BridgeServer {
               activeV2Devices,
               maxDevices: this.config.maxPairedDevices ?? 3,
               locatorKey: kLoc,
-              includeLocatorSlot: this.identity.hasAccessPassword(),
+              // RT-V3-01 / RT-R1-07: Keep `loc` slot strictly WAN-only
+              includeLocatorSlot: Boolean(remoteUrl) && this.identity.hasAccessPassword(),
               masterKey: mk,
               keyId: this.identity.getKeyId(),
               includeBootstrapSlot: this.enrollmentManager.isEnrollmentOpen(),
@@ -1564,14 +1583,59 @@ export class BridgeServer {
   // Security Guards: ARL2 ECDSA PoP (RT-AUTH-04b) + Legacy Bearer Opt-In
   // =========================================================================
 
-  private consumeArl2VerifyBudget(now = Date.now()): boolean {
-    const elapsedSec = (now - this.arl2VerifyBucketLastMs) / 1000;
-    if (elapsedSec > 0) {
-      this.arl2VerifyBucketTokens = Math.min(50, this.arl2VerifyBucketTokens + elapsedSec * 50);
-      this.arl2VerifyBucketLastMs = now;
+  private consumeKnownArl2VerifyBudget(deviceId: string, now = Date.now()): boolean {
+    let bucket = this.knownArl2Buckets.get(deviceId);
+    if (!bucket) {
+      if (this.knownArl2Buckets.size >= 64) {
+        const oldestKey = this.knownArl2Buckets.keys().next().value;
+        if (oldestKey !== undefined) this.knownArl2Buckets.delete(oldestKey);
+      }
+      bucket = { tokens: 50, lastMs: now };
+      this.knownArl2Buckets.set(deviceId, bucket);
     }
-    if (this.arl2VerifyBucketTokens < 1) return false;
-    this.arl2VerifyBucketTokens -= 1;
+    const elapsedSec = (now - bucket.lastMs) / 1000;
+    if (elapsedSec > 0) {
+      bucket.tokens = Math.min(50, bucket.tokens + elapsedSec * 50);
+      bucket.lastMs = now;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+
+  private consumeLockedKnownArl2ProbeBudget(
+    deviceId: string,
+    clientKey: string,
+    now = Date.now()
+  ): boolean {
+    const key = `${deviceId}|${clientKey}`;
+    let bucket = this.lockedKnownArl2Buckets.get(key);
+    if (!bucket) {
+      if (this.lockedKnownArl2Buckets.size >= 2_048) {
+        const oldestKey = this.lockedKnownArl2Buckets.keys().next().value;
+        if (oldestKey !== undefined) this.lockedKnownArl2Buckets.delete(oldestKey);
+      }
+      bucket = { tokens: 4, lastMs: now };
+      this.lockedKnownArl2Buckets.set(key, bucket);
+    }
+    const elapsedSec = (now - bucket.lastMs) / 1000;
+    if (elapsedSec > 0) {
+      bucket.tokens = Math.min(4, bucket.tokens + elapsedSec * 2);
+      bucket.lastMs = now;
+    }
+    if (bucket.tokens < 1) return false;
+    bucket.tokens -= 1;
+    return true;
+  }
+
+  private consumeUnknownArl2VerifyBudget(now = Date.now()): boolean {
+    const elapsedSec = (now - this.unknownArl2Bucket.lastMs) / 1000;
+    if (elapsedSec > 0) {
+      this.unknownArl2Bucket.tokens = Math.min(15, this.unknownArl2Bucket.tokens + elapsedSec * 15);
+      this.unknownArl2Bucket.lastMs = now;
+    }
+    if (this.unknownArl2Bucket.tokens < 1) return false;
+    this.unknownArl2Bucket.tokens -= 1;
     return true;
   }
 
@@ -1627,8 +1691,48 @@ export class BridgeServer {
         return this.rejectInvalidArl2(req, 'Invalid X-Content-SHA256 header.');
       }
 
-      // RT-P2-03: Bound global ECDSA/SQLite CPU throughput under unauthenticated ARL2 floods
-      if (!this.consumeArl2VerifyBudget()) {
+      // RT-01 / RT-P2-03 / CB-11 / RT-V1010-05: O(1) in-memory active v2 device + KeyObject cache (zero SQLite
+      // before cryptographic proof). Locked attacker IPs use a tiny per-(deviceId, clientKey) probe sub-bucket so
+      // a known-deviceId spoof flood NEVER starves the victim's shared knownArl2Buckets.get(deviceId)!
+      const clientKey = this.rateLimiter.getClientKey(req, this.isTrustingCfIp());
+      const cachedV2 = this.storage.getActiveV2DeviceCacheEntry(parsed.deviceId);
+      if (!cachedV2) {
+        if (this.rateLimiter.isLocked(clientKey)) {
+          return {
+            ok: false,
+            status: 429,
+            code: 'RATE_LIMITED',
+            authErrorHeader: null,
+            includeDateHeader: false,
+            message: 'Too many failed authentication attempts.',
+          };
+        }
+        if (!this.consumeUnknownArl2VerifyBudget()) {
+          return {
+            ok: false,
+            status: 429,
+            code: 'RATE_LIMITED',
+            authErrorHeader: null,
+            includeDateHeader: false,
+            message: 'Too many authentication requests.',
+          };
+        }
+        return this.rejectInvalidArl2(req, 'Device is unknown or revoked.');
+      }
+
+      const clientIsLocked = this.rateLimiter.isLocked(clientKey);
+      if (clientIsLocked) {
+        if (!this.consumeLockedKnownArl2ProbeBudget(parsed.deviceId, clientKey)) {
+          return {
+            ok: false,
+            status: 429,
+            code: 'RATE_LIMITED',
+            authErrorHeader: null,
+            includeDateHeader: false,
+            message: 'Too many failed authentication attempts.',
+          };
+        }
+      } else if (!this.consumeKnownArl2VerifyBudget(parsed.deviceId)) {
         return {
           ok: false,
           status: 429,
@@ -1640,8 +1744,9 @@ export class BridgeServer {
       }
 
       const contentSha256 = rawContentSha || EMPTY_SHA256_HEX;
-      const device = this.storage.findActiveDeviceById(parsed.deviceId);
-      if (!device || device.authScheme !== 'ecdsa_p256_v2' || !device.devicePubKey) {
+      const device = cachedV2.record;
+      const pubKeyOrB64 = cachedV2.pubKeyObj ?? device.devicePubKey;
+      if (device.authScheme !== 'ecdsa_p256_v2' || !pubKeyOrB64) {
         return this.rejectInvalidArl2(req, 'Device is unknown or revoked.');
       }
 
@@ -1655,13 +1760,15 @@ export class BridgeServer {
         nonce: parsed.nonce,
         contentSha256,
       });
-      if (!verifyArl2Signature(device.devicePubKey, canonical, parsed.sigDer)) {
+      if (!verifyArl2Signature(pubKeyOrB64, canonical, parsed.sigDer)) {
         return this.rejectInvalidArl2(req, 'Invalid device signature.');
       }
 
       // Signature is cryptographically valid for an active v2 device -> immune to scanner IP lockout!
-      const clientKey = this.rateLimiter.getClientKey(req, this.isTrustingCfIp());
       this.rateLimiter.clear(clientKey);
+      if (clientIsLocked) {
+        this.lockedKnownArl2Buckets.delete(`${parsed.deviceId}|${clientKey}`);
+      }
 
       // Check epoch/skew/replay ONLY after cryptographic proof of valid active device
       const now = Date.now();
@@ -2349,6 +2456,14 @@ export class BridgeServer {
             );
             this.sendJson(res, 200, { window: win });
           } catch (err) {
+            if (err instanceof RemotePolicyLockedError) {
+              this.sendJson(res, 409, {
+                code: err.code,
+                message: err.message,
+                messageRu: err.messageRu,
+              });
+              return;
+            }
             const msg = this.redactor.redactString((err as Error).message);
             this.sendJson(res, 500, { code: 'WINDOW_CREATE_FAILED', message: msg });
           }
@@ -2397,8 +2512,128 @@ export class BridgeServer {
           });
           this.sendJson(res, 200, { window: win });
         } catch (err) {
+          if (err instanceof RemotePolicyLockedError) {
+            this.sendJson(res, 409, {
+              code: err.code,
+              message: err.message,
+              messageRu: err.messageRu,
+            });
+            return;
+          }
           const msg = this.redactor.redactString((err as Error).message);
           this.sendJson(res, 500, { code: 'WINDOW_CREATE_FAILED', message: msg });
+        }
+        return;
+      }
+
+      // POST /api/windows/:windowId/revert/preview (v1.0.10 WS3 — 1:1 Desktop Prompt Revert preview)
+      const revertPreviewMatch =
+        method === 'POST' ? pathname.match(/^\/api\/windows\/([A-Za-z0-9_-]{3,80})\/revert\/preview$/) : null;
+      if (revertPreviewMatch) {
+        const windowId = revertPreviewMatch[1];
+        let body: { messageId?: unknown };
+        try {
+          const rawBuf = await readRawBodyAndVerifySha256(req, 8 * 1024, expectedContentSha256);
+          const text = rawBuf.toString('utf8').trim();
+          body = (text ? JSON.parse(text) : {}) as { messageId?: unknown };
+        } catch (err) {
+          const e = err as Error & { code?: string };
+          this.sendJson(res, 400, { code: e.code || 'INVALID_JSON', message: e.message });
+          return;
+        }
+        if (typeof body.messageId !== 'string' || !body.messageId.trim()) {
+          this.sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'messageId is required.' });
+          return;
+        }
+        if (!this.acpManager.getRevertPreview) {
+          this.sendJson(res, 409, {
+            code: 'REVERT_UNSUPPORTED_MODE',
+            message: 'Prompt revert is not supported by this bridge instance.',
+          });
+          return;
+        }
+        try {
+          const preview = await this.acpManager.getRevertPreview(windowId, body.messageId.trim());
+          this.sendJson(res, 200, preview);
+        } catch (err) {
+          if (err instanceof PromptRevertError) {
+            this.sendJson(res, err.statusCode, {
+              code: err.code,
+              message: err.message,
+              ...(err.messageRu ? { messageRu: err.messageRu } : {}),
+            });
+            return;
+          }
+          if (err instanceof RemotePolicyLockedError) {
+            this.sendJson(res, 409, {
+              code: err.code,
+              message: err.message,
+              messageRu: err.messageRu,
+            });
+            return;
+          }
+          const msg = this.redactor.redactString((err as Error).message);
+          this.sendJson(res, 409, { code: 'REVERT_PREVIEW_FAILED', message: msg });
+        }
+        return;
+      }
+
+      // POST /api/windows/:windowId/revert (v1.0.10 WS3 — 1:1 Desktop Prompt Revert execution)
+      const revertExecMatch =
+        method === 'POST' ? pathname.match(/^\/api\/windows\/([A-Za-z0-9_-]{3,80})\/revert$/) : null;
+      if (revertExecMatch) {
+        const windowId = revertExecMatch[1];
+        let body: { messageId?: unknown; conversationOnly?: unknown };
+        try {
+          const rawBuf = await readRawBodyAndVerifySha256(req, 8 * 1024, expectedContentSha256);
+          const text = rawBuf.toString('utf8').trim();
+          body = (text ? JSON.parse(text) : {}) as {
+            messageId?: unknown;
+            conversationOnly?: unknown;
+          };
+        } catch (err) {
+          const e = err as Error & { code?: string };
+          this.sendJson(res, 400, { code: e.code || 'INVALID_JSON', message: e.message });
+          return;
+        }
+        if (typeof body.messageId !== 'string' || !body.messageId.trim()) {
+          this.sendJson(res, 400, { code: 'INVALID_REQUEST', message: 'messageId is required.' });
+          return;
+        }
+        if (!this.acpManager.revertPrompt) {
+          this.sendJson(res, 409, {
+            code: 'REVERT_UNSUPPORTED_MODE',
+            message: 'Prompt revert is not supported by this bridge instance.',
+          });
+          return;
+        }
+        try {
+          const result = await this.acpManager.revertPrompt(
+            windowId,
+            body.messageId.trim(),
+            Boolean(body.conversationOnly),
+            device.deviceId
+          );
+          this.sendJson(res, 200, result);
+        } catch (err) {
+          if (err instanceof PromptRevertError) {
+            this.sendJson(res, err.statusCode, {
+              code: err.code,
+              message: err.message,
+              ...(err.messageRu ? { messageRu: err.messageRu } : {}),
+            });
+            return;
+          }
+          if (err instanceof RemotePolicyLockedError) {
+            this.sendJson(res, 409, {
+              code: err.code,
+              message: err.message,
+              messageRu: err.messageRu,
+            });
+            return;
+          }
+          const msg = this.redactor.redactString((err as Error).message);
+          this.sendJson(res, 409, { code: 'REVERT_FAILED', message: msg });
         }
         return;
       }
@@ -3226,11 +3461,16 @@ export class BridgeServer {
     client: ConnectedClient,
     code: string,
     message: string,
-    windowId: string | null = null
+    windowId: string | null = null,
+    messageRu?: string
   ): void {
     this.sendEnvelope(
       client,
-      this.journal.makeControlEnvelope('error', { code, message, windowId }, windowId)
+      this.journal.makeControlEnvelope(
+        'error',
+        { code, message, windowId, ...(messageRu ? { messageRu } : {}) },
+        windowId
+      )
     );
   }
 
@@ -3317,12 +3557,22 @@ export class BridgeServer {
             Boolean(frame.sendImmediate)
           );
         } catch (err) {
-          this.sendClientError(
-            client,
-            'PROMPT_FAILED',
-            this.redactor.redactString((err as Error).message),
-            frame.windowId
-          );
+          if (err instanceof RemotePolicyLockedError || err instanceof PromptRevertError) {
+            this.sendClientError(
+              client,
+              err.code,
+              this.redactor.redactString(err.message),
+              frame.windowId,
+              err.messageRu ? this.redactor.redactString(err.messageRu) : undefined
+            );
+          } else {
+            this.sendClientError(
+              client,
+              'PROMPT_FAILED',
+              this.redactor.redactString((err as Error).message),
+              frame.windowId
+            );
+          }
         }
         return;
       }
@@ -3492,11 +3742,15 @@ export class BridgeServer {
     activeV2Count: number;
     hasPassword: boolean;
     lanReady: boolean;
+    lanPort: number;
+    lanRendezvousPort: number;
     tunnelReady: boolean;
     locatorUri: string | null;
     discoveryStatus: string;
     relayStatus: RelayPublisherStatus;
     antigravityStatus: AntigravityStatusDto;
+    allowRemoteAuto: boolean;
+    allowRemoteTurbo: boolean;
     devices: Array<{
       deviceId: string;
       deviceName: string;
@@ -3569,6 +3823,7 @@ export class BridgeServer {
     const antigravityStatus: AntigravityStatusDto = this.acpManager.getAntigravityStatus
       ? this.acpManager.getAntigravityStatus()
       : { desktopConnected: false, desktopLsVersion: null, agyAvailable: false, mode: 'not_detected' };
+    const caps = this.acpManager.getCapabilities();
 
     return {
       setupUri,
@@ -3582,11 +3837,19 @@ export class BridgeServer {
       activeV2Count: this.storage.countActiveV2Devices(),
       hasPassword: this.identity.hasAccessPassword(),
       lanReady: Boolean(this.buildLanUrl()),
+      lanPort: this.getLanPort() || (this.config.lanPort ?? 8443),
+      lanRendezvousPort:
+        this.getLanRendezvousPort() ||
+        (this.config.enableLanRendezvous === false
+          ? 0
+          : (this.config.lanRendezvousPort ?? LAN_RENDEZVOUS_UDP_PORT)),
       tunnelReady: Boolean(this.remoteTunnelUrl),
       locatorUri,
       discoveryStatus,
       relayStatus,
       antigravityStatus,
+      allowRemoteAuto: caps.allowRemoteAuto,
+      allowRemoteTurbo: caps.allowRemoteTurbo,
       devices,
     };
   }
@@ -3652,9 +3915,9 @@ export class BridgeServer {
       }
 
       if (pathname === '/admin/auth/set-password' && method === 'POST') {
-        let body: { password?: unknown };
+        let body: { password?: unknown; rotateLocatorKey?: unknown };
         try {
-          body = (await readJsonBody(req, 4096)) as { password?: unknown };
+          body = (await readJsonBody(req, 4096)) as { password?: unknown; rotateLocatorKey?: unknown };
         } catch {
           this.sendJson(res, 400, { error: 'Invalid JSON body' });
           return;
@@ -3664,16 +3927,28 @@ export class BridgeServer {
           return;
         }
         try {
-          const resSet = this.identity.setAccessPassword(body.password);
+          // v1.0.9 (Opus L1): Rotating kLoc when changing an existing password invalidates any previously
+          // leaked arl-loc:// relay slot while preserving initial setup kLoc on first-time password creation.
+          const hadPassword = this.identity.hasAccessPassword();
+          const shouldRotateLocator =
+            typeof body.rotateLocatorKey === 'boolean' ? body.rotateLocatorKey : hadPassword;
+          const resSet = this.identity.setAccessPassword(body.password, {
+            rotateLocatorKey: shouldRotateLocator,
+          });
           this.passwordLoginManager.clearPendingChallenges();
           this.passwordLoginManager.resetLockout('admin-api');
-          this.storage.appendAudit('auth.v3_password_updated', 'operator', `kdfIter=${resSet.kdfIter}`);
+          this.storage.appendAudit(
+            'auth.v3_password_updated',
+            'operator',
+            `kdfIter=${resSet.kdfIter} locatorRotated=${resSet.locatorRotated}`
+          );
           void this.syncDiscoveryGist().catch(() => {});
           this.sendJson(res, 200, {
             ok: true,
             hasPassword: true,
             kdfIter: resSet.kdfIter,
             updatedAt: resSet.updatedAt,
+            locatorRotated: resSet.locatorRotated,
           });
         } catch (err) {
           const e = err as Error & { code?: string; messageRu?: string };
@@ -3687,11 +3962,77 @@ export class BridgeServer {
       }
 
       if (pathname === '/admin/auth/clear-password' && method === 'POST') {
-        this.identity.clearAccessPassword();
+        const cleared = this.identity.clearAccessPassword();
         this.passwordLoginManager.clearPendingChallenges();
         this.passwordLoginManager.resetLockout('admin-api');
-        this.storage.appendAudit('auth.v3_password_cleared', 'operator', 'Access password cleared');
-        this.sendJson(res, 200, { ok: true, hasPassword: false });
+        this.storage.appendAudit(
+          'auth.v3_password_cleared',
+          'operator',
+          `Access password cleared locatorRotated=${cleared.locatorRotated}`
+        );
+        void this.syncDiscoveryGist().catch(() => {});
+        this.sendJson(res, 200, {
+          ok: true,
+          hasPassword: false,
+          locatorRotated: cleared.locatorRotated,
+        });
+        return;
+      }
+
+      if (pathname === '/admin/remote-policy' && method === 'GET') {
+        const caps = this.acpManager.getCapabilities();
+        this.sendJson(res, 200, {
+          ok: true,
+          allowRemoteAuto: caps.allowRemoteAuto,
+          allowRemoteTurbo: caps.allowRemoteTurbo,
+        });
+        return;
+      }
+
+      if (pathname === '/admin/remote-policy' && method === 'POST') {
+        let body: { allowRemoteAuto?: unknown; allowRemoteTurbo?: unknown; enabled?: unknown };
+        try {
+          body = (await readJsonBody(req, 4096)) as {
+            allowRemoteAuto?: unknown;
+            allowRemoteTurbo?: unknown;
+            enabled?: unknown;
+          };
+        } catch {
+          this.sendJson(res, 400, { error: 'Invalid JSON body' });
+          return;
+        }
+        const caps = this.acpManager.getCapabilities();
+        const nextAuto =
+          typeof body.allowRemoteAuto === 'boolean'
+            ? body.allowRemoteAuto
+            : typeof body.enabled === 'boolean'
+              ? body.enabled
+              : caps.allowRemoteAuto;
+        const nextTurbo =
+          typeof body.allowRemoteTurbo === 'boolean'
+            ? body.allowRemoteTurbo
+            : typeof body.enabled === 'boolean'
+              ? body.enabled
+              : caps.allowRemoteTurbo;
+        if (!this.acpManager.setRemotePolicyFlags) {
+          this.sendJson(res, 501, { error: 'Runtime remote policy toggle is unavailable.' });
+          return;
+        }
+        try {
+          const updated = await this.acpManager.setRemotePolicyFlags(nextAuto, nextTurbo);
+          this.sendJson(res, 200, {
+            ok: true,
+            allowRemoteAuto: updated.allowRemoteAuto,
+            allowRemoteTurbo: updated.allowRemoteTurbo,
+            persisted: updated.persisted,
+            baselineCreated: updated.baselineCreated,
+          });
+        } catch (err) {
+          this.sendJson(res, 400, {
+            ok: false,
+            error: this.redactor.redactString((err as Error).message),
+          });
+        }
         return;
       }
 
@@ -3985,6 +4326,7 @@ export class BridgeServer {
         }
         if (body.all) {
           const revokedCount = this.storage.revokeAllDevices();
+          this.knownArl2Buckets.clear();
           this.identity.evictDeviceDiscKeyCache();
           const disconnectedSockets = this.revokeConnectedClients();
           this.storage.appendAudit(
@@ -3999,6 +4341,7 @@ export class BridgeServer {
         if (typeof body.deviceId === 'string' && body.deviceId.trim()) {
           const id = body.deviceId.trim();
           const revoked = this.storage.revokeDevice(id);
+          this.knownArl2Buckets.delete(id);
           this.identity.evictDeviceDiscKeyCache(id);
           const disconnectedSockets = this.revokeConnectedClients(id);
           void this.syncDiscoveryGist();

@@ -147,6 +147,19 @@ export class Redactor {
       }
     }
 
+    // RT-V1010-07: Also scrub any generic Windows user profile path (`C:\Users\<name>\...` or `C:/Users/<name>/...`)
+    // while strictly preserving `%USERPROFILE%` tokens.
+    if (s.includes(':\\') || s.includes(':/')) {
+      s = s.replace(
+        /\b[A-Za-z]:([\\/])Users\1[^\\/:*?"<>|\r\n\s]+(?: [^\\/:*?"<>|\r\n\s]+)?(?=\1)/gi,
+        '%USERPROFILE%'
+      );
+      s = s.replace(
+        /\b[A-Za-z]:([\\/])Users\1[^\\/:*?"<>|\r\n\s"'`),;]+/gi,
+        '%USERPROFILE%'
+      );
+    }
+
     s = redactPemPrivateKeys(s);
     if (s.includes('://')) {
       s = s.replace(AG2_SETUP_URI_REGEX, '<redacted-setup-uri>');

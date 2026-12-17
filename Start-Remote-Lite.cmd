@@ -2,7 +2,7 @@
 setlocal EnableExtensions DisableDelayedExpansion
 chcp 65001 >nul
 
-title Antigravity Remote Lite v1.0.8 — Setup Wizard
+title Antigravity Remote Lite v1.0.10 — Setup Wizard
 
 set "REPO_DIR=%~dp0"
 set "BRIDGE_DIR=%REPO_DIR%bridge"
@@ -15,7 +15,7 @@ set "TASK_NAME=AntigravityRemoteLiteBridge"
 
 echo.
 echo ========================================================================
-echo   Antigravity Remote Lite v1.0.8 — Windows PC Launcher
+echo   Antigravity Remote Lite v1.0.10 — Windows PC Launcher
 echo ========================================================================
 echo.
 
@@ -51,12 +51,12 @@ if errorlevel 1 goto :build_failed
 :check_config
 :: 4. Ensure valid bridge.config.local.json exists (FRT-11: quarantine 0-byte/truncated JSON and regenerate atomically)
 if exist "%BRIDGE_DIR%\bridge.config.local.json" (
-  node -e "const fs=require('fs'),p=require('path');const f=p.join(process.argv[1],'bridge.config.local.json');try{const raw=fs.readFileSync(f,'utf8').trim();const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))process.exit(1);process.exit(0);}catch{try{fs.renameSync(f,f+'.corrupt-'+Date.now());}catch{}process.exit(1);}" "%BRIDGE_DIR%" >nul 2>&1
+  node -e "const fs=require('fs'),p=require('path');const f=p.join(process.argv[1],'bridge.config.local.json');try{const raw=fs.readFileSync(f,'utf8').replace(/^\uFEFF/,'').trim();const parsed=JSON.parse(raw);if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))process.exit(1);process.exit(0);}catch{try{fs.renameSync(f,f+'.corrupt-'+Date.now());}catch{}process.exit(1);}" "%BRIDGE_DIR%" >nul 2>&1
   if not errorlevel 1 goto :check_running
   echo [WARN] Corrupted bridge.config.local.json backed up; regenerating safe defaults...
 )
 echo [3/4] Creating default bridge\bridge.config.local.json...
-node -e "const fs=require('fs'),p=require('path');const b=process.argv[1];const cfg=JSON.parse(fs.readFileSync(p.join(b,'bridge.config.example.json'),'utf8'));if(process.env.COMPUTERNAME){cfg.serverName=process.env.COMPUTERNAME.slice(0,48);}cfg.host='127.0.0.1';cfg.allowRemoteAuto=false;cfg.allowRemoteTurbo=false;const dst=p.join(b,'bridge.config.local.json');const tmp=dst+'.tmp.'+process.pid;fs.writeFileSync(tmp,JSON.stringify(cfg,null,2)+'\n','utf8');fs.renameSync(tmp,dst);" "%BRIDGE_DIR%"
+node -e "const fs=require('fs'),p=require('path');const b=process.argv[1];const cfg=JSON.parse(fs.readFileSync(p.join(b,'bridge.config.example.json'),'utf8').replace(/^\uFEFF/,''));if(process.env.COMPUTERNAME){cfg.serverName=process.env.COMPUTERNAME.slice(0,48);}cfg.host='127.0.0.1';if(typeof cfg.allowRemoteAuto!=='boolean'){cfg.allowRemoteAuto=true;}if(typeof cfg.allowRemoteTurbo!=='boolean'){cfg.allowRemoteTurbo=true;}const dst=p.join(b,'bridge.config.local.json');const tmp=dst+'.tmp.'+process.pid;fs.writeFileSync(tmp,JSON.stringify(cfg,null,2)+'\n','utf8');fs.renameSync(tmp,dst);" "%BRIDGE_DIR%"
 if errorlevel 1 goto :config_failed
 
 :check_running
@@ -119,6 +119,10 @@ node -e "setTimeout(()=>{},500)"
 goto :wait_loop
 
 :launch_wizard
+:: v1.0.10 (CB-01 / QA-DEFECT-01): Enlarge classic conhost.exe viewport non-destructively (clamped to MaxWindowSize, guarding BufferSize <= 9000 & >= 300). Skip under Windows Terminal (WT_SESSION).
+if not defined WT_SESSION (
+  powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "try { $raw = $Host.UI.RawUI; $max = $raw.MaxWindowSize; if ($max.Width -gt 0 -and $max.Height -gt 0) { $w = [Math]::Min($max.Width, [Math]::Max($raw.WindowSize.Width, 88)); $h = [Math]::Min($max.Height, [Math]::Max($raw.WindowSize.Height, 48)); $buf = $raw.BufferSize; if ($buf.Width -lt $w -or $buf.Height -lt [Math]::Max($h, 300)) { $raw.BufferSize = New-Object System.Management.Automation.Host.Size([Math]::Max($buf.Width, $w), [Math]::Min(9000, [Math]::Max($buf.Height, [Math]::Max($h, 300)))); }; $raw.WindowSize = New-Object System.Management.Automation.Host.Size($w, $h); } } catch {}; exit 0" >nul 2>&1
+)
 node "%BRIDGE_DIR%\dist\src\setup-cli.js" %*
 set "WIZARD_EXIT=%ERRORLEVEL%"
 if not "%WIZARD_EXIT%"=="0" (

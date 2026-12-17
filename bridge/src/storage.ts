@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { validateEcP256SpkiPublicKey } from './e2ee.js';
 import type {
   ArtifactPreviewKind,
   ChatMessageDto,
@@ -136,10 +138,16 @@ export class EventJournal {
   }
 }
 
+export interface CachedActiveV2Device {
+  record: PairedDeviceRecord;
+  pubKeyObj: crypto.KeyObject | null;
+}
+
 export class BridgeStorage {
   private db!: DatabaseSync;
   public readonly dbPath: string;
   private txDepth = 0;
+  private readonly activeV2DeviceCache = new Map<string, CachedActiveV2Device>();
 
   constructor(dataDir: string, options?: { skipAcl?: boolean }) {
     if (!options?.skipAcl) {
@@ -150,6 +158,48 @@ export class BridgeStorage {
     this.dbPath = path.join(dataDir, 'bridge.db');
     this.db = this.openOrRecoverDatabase();
     this.purgeOldRecords();
+    this.refreshActiveV2DeviceCache();
+  }
+
+  private buildCachedV2Entry(record: PairedDeviceRecord): CachedActiveV2Device {
+    let pubKeyObj: crypto.KeyObject | null = null;
+    if (record.devicePubKey) {
+      try {
+        pubKeyObj = validateEcP256SpkiPublicKey(record.devicePubKey);
+      } catch {
+        pubKeyObj = null;
+      }
+    }
+    return { record, pubKeyObj };
+  }
+
+  private refreshActiveV2DeviceCache(): void {
+    this.activeV2DeviceCache.clear();
+    const rows = this.db
+      .prepare("SELECT * FROM devices WHERE auth_scheme = 'ecdsa_p256_v2' AND revoked_at IS NULL")
+      .all() as Record<string, unknown>[];
+    for (const r of rows) {
+      const rec = this.mapDeviceRow(r);
+      if (rec.deviceId) {
+        this.activeV2DeviceCache.set(rec.deviceId, this.buildCachedV2Entry(rec));
+      }
+    }
+  }
+
+  /**
+   * O(1) in-memory check for active v2 device IDs (RT-01 / CB-11 / RT-V1010-05),
+   * keeping SQLite strictly behind the per-deviceId / unknown ARL2 verify budget.
+   */
+  hasActiveV2DeviceInCache(deviceId: string): boolean {
+    return this.activeV2DeviceCache.has(deviceId);
+  }
+
+  /**
+   * O(1) in-memory active v2 device record + pre-parsed ECDSA P-256 `KeyObject` cache
+   * (RT-V1010-05): eliminates SQLite reads and SPKI re-parsing on ARL2 auth hot paths.
+   */
+  getActiveV2DeviceCacheEntry(deviceId: string): CachedActiveV2Device | null {
+    return this.activeV2DeviceCache.get(deviceId) ?? null;
   }
 
   private openOrRecoverDatabase(): DatabaseSync {
@@ -228,6 +278,8 @@ export class BridgeStorage {
         has_image INTEGER NOT NULL DEFAULT 0,
         attachment_ids_json TEXT,
         thought_meta_json TEXT,
+        ls_step_index INTEGER,
+        revert_disabled_reason TEXT,
         created_at INTEGER NOT NULL,
         updated_at INTEGER,
         FOREIGN KEY (window_id) REFERENCES windows(window_id) ON DELETE CASCADE
@@ -301,6 +353,14 @@ export class BridgeStorage {
       this.db.exec('ALTER TABLE messages ADD COLUMN updated_at INTEGER;');
       this.db.exec('UPDATE messages SET updated_at = created_at WHERE updated_at IS NULL;');
     }
+    // Idempotent schema migration for v1.0.10 1:1 Desktop Prompt Revert (CB-08)
+    if (!msgColNames.has('ls_step_index')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN ls_step_index INTEGER;');
+    }
+    if (!msgColNames.has('revert_disabled_reason')) {
+      this.db.exec('ALTER TABLE messages ADD COLUMN revert_disabled_reason TEXT;');
+    }
+    this.backfillLegacyUserStepIndices();
 
     // Idempotent schema migration for v1.0.4 Antigravity Project grouping
     const winCols = this.db.prepare('PRAGMA table_info(windows)').all() as Array<{ name?: string }>;
@@ -311,6 +371,40 @@ export class BridgeStorage {
     if (!winColNames.has('project_name')) {
       this.db.exec('ALTER TABLE windows ADD COLUMN project_name TEXT;');
     }
+  }
+
+  /**
+   * Idempotent startup backfill for pre-v1.0.10 `msg_<windowId>_u_<stepIdx>` rows (CB-08).
+   * Uses an anchored JS regex so window IDs containing `_u_` never misparse.
+   */
+  private backfillLegacyUserStepIndices(): void {
+    const candidates = this.db
+      .prepare(
+        "SELECT message_id FROM messages WHERE role = 'user' AND ls_step_index IS NULL AND message_id LIKE 'msg_%'"
+      )
+      .all() as Array<{ message_id?: unknown }>;
+    if (candidates.length === 0) return;
+
+    const updates: Array<{ messageId: string; stepIndex: number }> = [];
+    for (const row of candidates) {
+      const id = typeof row.message_id === 'string' ? row.message_id : '';
+      const match = id.match(/^msg_.+_u_(\d+)$/);
+      if (!match) continue;
+      const idx = Number.parseInt(match[1], 10);
+      if (Number.isSafeInteger(idx) && idx >= 0) {
+        updates.push({ messageId: id, stepIndex: idx });
+      }
+    }
+    if (updates.length === 0) return;
+
+    this.runInTransaction(() => {
+      const stmt = this.db.prepare(
+        'UPDATE messages SET ls_step_index = ? WHERE message_id = ? AND ls_step_index IS NULL'
+      );
+      for (const u of updates) {
+        stmt.run(u.stepIndex, u.messageId);
+      }
+    });
   }
 
   purgeOldRecords(now = Date.now()): void {
@@ -613,17 +707,28 @@ export class BridgeStorage {
         ? createdAt
         : sanitizeEpochMs(msg.updatedAt, nowMs);
     const updatedAt = Math.max(createdAt, rawUpdated);
+    const lsStepIndex =
+      typeof msg.lsStepIndex === 'number' && Number.isSafeInteger(msg.lsStepIndex) && msg.lsStepIndex >= 0
+        ? msg.lsStepIndex
+        : null;
+    const revertDisabledReason =
+      typeof msg.revertDisabledReason === 'string' && msg.revertDisabledReason.trim().length > 0
+        ? msg.revertDisabledReason.trim().slice(0, 240)
+        : null;
     this.db
       .prepare(
         `INSERT INTO messages (
-          message_id, window_id, role, text, tool_name, tool_status, diff_json, has_image, attachment_ids_json, thought_meta_json, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          message_id, window_id, role, text, tool_name, tool_status, diff_json, has_image,
+          attachment_ids_json, thought_meta_json, ls_step_index, revert_disabled_reason, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET
           text = excluded.text,
           tool_status = excluded.tool_status,
           diff_json = excluded.diff_json,
           attachment_ids_json = COALESCE(excluded.attachment_ids_json, messages.attachment_ids_json),
           thought_meta_json = COALESCE(excluded.thought_meta_json, messages.thought_meta_json),
+          ls_step_index = COALESCE(excluded.ls_step_index, messages.ls_step_index),
+          revert_disabled_reason = COALESCE(excluded.revert_disabled_reason, messages.revert_disabled_reason),
           updated_at = MAX(COALESCE(messages.updated_at, messages.created_at), excluded.updated_at)`
       )
       .run(
@@ -637,9 +742,165 @@ export class BridgeStorage {
         msg.hasImage ? 1 : 0,
         attachmentIdsJson,
         thoughtMetaJson,
+        lsStepIndex,
+        revertDisabledReason,
         createdAt,
         updatedAt
       );
+  }
+
+  getMessageById(windowId: string, messageId: string): ChatMessageDto | null {
+    const row = this.db
+      .prepare('SELECT * FROM messages WHERE window_id = ? AND message_id = ?')
+      .get(windowId, messageId) as Record<string, unknown> | undefined;
+    return row ? this.mapMessageRow(row) : null;
+  }
+
+  updateMessageRevertMeta(
+    windowId: string,
+    messageId: string,
+    lsStepIndex: number | null,
+    revertDisabledReason?: string | null
+  ): boolean {
+    const cleanStep =
+      typeof lsStepIndex === 'number' && Number.isSafeInteger(lsStepIndex) && lsStepIndex >= 0
+        ? lsStepIndex
+        : null;
+    const cleanReason =
+      revertDisabledReason === undefined
+        ? undefined
+        : typeof revertDisabledReason === 'string' && revertDisabledReason.trim().length > 0
+          ? revertDisabledReason.trim().slice(0, 240)
+          : null;
+
+    if (cleanReason === undefined) {
+      const res = this.db
+        .prepare(
+          'UPDATE messages SET ls_step_index = COALESCE(?, ls_step_index) WHERE window_id = ? AND message_id = ?'
+        )
+        .run(cleanStep, windowId, messageId);
+      return Number(res.changes) > 0;
+    }
+    const res = this.db
+      .prepare(
+        'UPDATE messages SET ls_step_index = COALESCE(?, ls_step_index), revert_disabled_reason = ? WHERE window_id = ? AND message_id = ?'
+      )
+      .run(cleanStep, cleanReason, windowId, messageId);
+    return Number(res.changes) > 0;
+  }
+
+  /**
+   * Hybrid revert truncation (CB-08): deletes the anchor message plus all messages with
+   * `ls_step_index >= anchorStepIndex` OR (when `ls_step_index IS NULL`) ordered at/after
+   * the anchor by `(created_at, rowid)` — NEVER relying on raw `rowid >= anchorRowid` alone!
+   */
+  deleteMessagesFromRevertAnchor(
+    windowId: string,
+    anchorMessageId: string,
+    anchorStepIndex: number
+  ): number {
+    return this.runInTransaction(() => {
+      const anchor = this.db
+        .prepare('SELECT rowid AS _rid, created_at FROM messages WHERE window_id = ? AND message_id = ?')
+        .get(windowId, anchorMessageId) as { _rid?: number; created_at?: number } | undefined;
+      if (!anchor || typeof anchor._rid !== 'number' || typeof anchor.created_at !== 'number') {
+        const resFallback = this.db
+          .prepare(
+            'DELETE FROM messages WHERE window_id = ? AND (message_id = ? OR (ls_step_index IS NOT NULL AND ls_step_index >= ?))'
+          )
+          .run(windowId, anchorMessageId, anchorStepIndex);
+        return Number(resFallback.changes);
+      }
+      const res = this.db
+        .prepare(
+          `DELETE FROM messages
+           WHERE window_id = ?
+             AND (
+               message_id = ?
+               OR (ls_step_index IS NOT NULL AND ls_step_index >= ?)
+               OR (ls_step_index IS NULL AND (created_at > ? OR (created_at = ? AND rowid >= ?)))
+             )`
+        )
+        .run(windowId, anchorMessageId, anchorStepIndex, anchor.created_at, anchor.created_at, anchor._rid);
+      return Number(res.changes);
+    });
+  }
+
+  private mapMessageRow(r: Record<string, unknown>): ChatMessageDto {
+    let attachmentIds: string[] | undefined;
+    if (typeof r.attachment_ids_json === 'string' && r.attachment_ids_json.trim()) {
+      try {
+        const parsed = JSON.parse(r.attachment_ids_json);
+        if (Array.isArray(parsed)) {
+          const valid = parsed.filter((x): x is string => typeof x === 'string' && x.length > 0);
+          if (valid.length > 0) attachmentIds = valid;
+        }
+      } catch {}
+    }
+    let thoughtSummary: string | undefined;
+    let thoughtStepCount: number | undefined;
+    let thoughtSteps: string[] | undefined;
+    if (typeof r.thought_meta_json === 'string' && r.thought_meta_json.trim()) {
+      try {
+        const parsed = JSON.parse(r.thought_meta_json) as {
+          summary?: unknown;
+          stepCount?: unknown;
+          steps?: unknown;
+        };
+        if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
+          thoughtSummary = parsed.summary.trim();
+        }
+        if (
+          typeof parsed.stepCount === 'number' &&
+          Number.isInteger(parsed.stepCount) &&
+          parsed.stepCount > 0
+        ) {
+          thoughtStepCount = parsed.stepCount;
+        }
+        if (Array.isArray(parsed.steps)) {
+          const valid = parsed.steps.filter(
+            (x): x is string => typeof x === 'string' && x.trim().length > 0
+          );
+          if (valid.length > 0) thoughtSteps = valid;
+        }
+      } catch {}
+    }
+    const nowMs = Math.trunc(Date.now());
+    const createdAt = sanitizeEpochMs(Number(r.created_at), nowMs);
+    const rawUpdated =
+      r.updated_at === null || r.updated_at === undefined
+        ? createdAt
+        : sanitizeEpochMs(Number(r.updated_at), createdAt);
+    const updatedAt = Math.max(createdAt, rawUpdated);
+    const lsStepIndex =
+      r.ls_step_index !== null &&
+      r.ls_step_index !== undefined &&
+      Number.isSafeInteger(Number(r.ls_step_index)) &&
+      Number(r.ls_step_index) >= 0
+        ? Number(r.ls_step_index)
+        : undefined;
+    const revertDisabledReason =
+      typeof r.revert_disabled_reason === 'string' && r.revert_disabled_reason.trim().length > 0
+        ? r.revert_disabled_reason.trim()
+        : undefined;
+    return {
+      messageId: String(r.message_id),
+      role: r.role as ChatMessageDto['role'],
+      text: String(r.text),
+      isStreaming: false,
+      toolName: r.tool_name ? String(r.tool_name) : null,
+      toolStatus: r.tool_status ? String(r.tool_status) : null,
+      diff: r.diff_json ? (JSON.parse(String(r.diff_json)) as DiffDto) : null,
+      hasImage: Number(r.has_image) === 1,
+      ...(attachmentIds ? { attachmentIds } : {}),
+      ...(thoughtSummary !== undefined ? { thoughtSummary } : {}),
+      ...(thoughtStepCount !== undefined ? { thoughtStepCount } : {}),
+      ...(thoughtSteps !== undefined ? { thoughtSteps } : {}),
+      ...(lsStepIndex !== undefined ? { lsStepIndex } : {}),
+      ...(revertDisabledReason !== undefined ? { revertDisabledReason } : {}),
+      createdAt,
+      updatedAt,
+    };
   }
 
   getRecentMessages(windowId: string, limit = 80): ChatMessageDto[] {
@@ -651,69 +912,7 @@ export class BridgeStorage {
       )
       .all(windowId, limit) as Record<string, unknown>[];
 
-    return rows.map((r) => {
-      let attachmentIds: string[] | undefined;
-      if (typeof r.attachment_ids_json === 'string' && r.attachment_ids_json.trim()) {
-        try {
-          const parsed = JSON.parse(r.attachment_ids_json);
-          if (Array.isArray(parsed)) {
-            const valid = parsed.filter((x): x is string => typeof x === 'string' && x.length > 0);
-            if (valid.length > 0) attachmentIds = valid;
-          }
-        } catch {}
-      }
-      let thoughtSummary: string | undefined;
-      let thoughtStepCount: number | undefined;
-      let thoughtSteps: string[] | undefined;
-      if (typeof r.thought_meta_json === 'string' && r.thought_meta_json.trim()) {
-        try {
-          const parsed = JSON.parse(r.thought_meta_json) as {
-            summary?: unknown;
-            stepCount?: unknown;
-            steps?: unknown;
-          };
-          if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
-            thoughtSummary = parsed.summary.trim();
-          }
-          if (
-            typeof parsed.stepCount === 'number' &&
-            Number.isInteger(parsed.stepCount) &&
-            parsed.stepCount > 0
-          ) {
-            thoughtStepCount = parsed.stepCount;
-          }
-          if (Array.isArray(parsed.steps)) {
-            const valid = parsed.steps.filter(
-              (x): x is string => typeof x === 'string' && x.trim().length > 0
-            );
-            if (valid.length > 0) thoughtSteps = valid;
-          }
-        } catch {}
-      }
-      const nowMs = Math.trunc(Date.now());
-      const createdAt = sanitizeEpochMs(Number(r.created_at), nowMs);
-      const rawUpdated =
-        r.updated_at === null || r.updated_at === undefined
-          ? createdAt
-          : sanitizeEpochMs(Number(r.updated_at), createdAt);
-      const updatedAt = Math.max(createdAt, rawUpdated);
-      return {
-        messageId: String(r.message_id),
-        role: r.role as ChatMessageDto['role'],
-        text: String(r.text),
-        isStreaming: false,
-        toolName: r.tool_name ? String(r.tool_name) : null,
-        toolStatus: r.tool_status ? String(r.tool_status) : null,
-        diff: r.diff_json ? (JSON.parse(String(r.diff_json)) as DiffDto) : null,
-        hasImage: Number(r.has_image) === 1,
-        ...(attachmentIds ? { attachmentIds } : {}),
-        ...(thoughtSummary !== undefined ? { thoughtSummary } : {}),
-        ...(thoughtStepCount !== undefined ? { thoughtStepCount } : {}),
-        ...(thoughtSteps !== undefined ? { thoughtSteps } : {}),
-        createdAt,
-        updatedAt,
-      };
-    });
+    return rows.map((r) => this.mapMessageRow(r));
   }
 
   saveDevice(rec: PairedDeviceRecord): void {
@@ -734,6 +933,14 @@ export class BridgeStorage {
         rec.createdAt,
         rec.revokedAt
       );
+    if (scheme === 'ecdsa_p256_v2' && rec.revokedAt === null) {
+      this.activeV2DeviceCache.set(
+        rec.deviceId,
+        this.buildCachedV2Entry({ ...rec, authScheme: scheme })
+      );
+    } else {
+      this.activeV2DeviceCache.delete(rec.deviceId);
+    }
   }
 
   findActiveDeviceByTokenHash(tokenHash: string): PairedDeviceRecord | null {
@@ -786,6 +993,7 @@ export class BridgeStorage {
     const res = this.db
       .prepare('UPDATE devices SET revoked_at = ? WHERE device_id = ? AND revoked_at IS NULL')
       .run(Date.now(), deviceId);
+    this.activeV2DeviceCache.delete(deviceId);
     return Number(res.changes) > 0;
   }
 
@@ -795,6 +1003,7 @@ export class BridgeStorage {
         "UPDATE devices SET revoked_at = ? WHERE auth_scheme = 'bearer_v1' AND revoked_at IS NULL"
       )
       .run(Date.now());
+    this.refreshActiveV2DeviceCache();
     return Number(res.changes);
   }
 
@@ -802,6 +1011,7 @@ export class BridgeStorage {
     const res = this.db
       .prepare('UPDATE devices SET revoked_at = ? WHERE revoked_at IS NULL')
       .run(Date.now());
+    this.activeV2DeviceCache.clear();
     return Number(res.changes);
   }
 

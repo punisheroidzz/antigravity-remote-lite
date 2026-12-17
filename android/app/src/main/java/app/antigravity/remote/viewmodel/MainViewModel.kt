@@ -2,6 +2,7 @@ package app.antigravity.remote.viewmodel
 
 import android.app.Application
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
@@ -25,6 +26,7 @@ import app.antigravity.remote.data.ChatDeltaPayloadDto
 import app.antigravity.remote.data.ChatDisplayItem
 import app.antigravity.remote.data.ChatMessageDto
 import app.antigravity.remote.data.ChatMessagePayloadDto
+import app.antigravity.remote.data.ChatRevertedPayloadDto
 import app.antigravity.remote.data.ChatSnapshotPayloadDto
 import app.antigravity.remote.data.ChatTurnEndPayloadDto
 import app.antigravity.remote.data.DiscoveryBundleParser
@@ -38,6 +40,7 @@ import app.antigravity.remote.data.PermResolvedPayloadDto
 import app.antigravity.remote.data.PermissionRequestDto
 import app.antigravity.remote.data.ProjectSummaryDto
 import app.antigravity.remote.data.QrPairingPayload
+import app.antigravity.remote.data.RevertFilePreviewDto
 import app.antigravity.remote.data.SessionPulseInfo
 import app.antigravity.remote.data.SessionTimeFormatter
 import app.antigravity.remote.data.SetupUriV2Parser
@@ -243,15 +246,18 @@ internal fun reconcileIncomingChatMessage(
             else -> incoming.createdAt
         }
         val mergedUpdatedAt = maxOf(keptCreatedAt, prev.effectiveUpdatedAt, incoming.effectiveUpdatedAt)
+        val preservedLsStepIndex = incoming.lsStepIndex ?: prev.lsStepIndex
         val merged = if (incoming.attachmentIds.isEmpty() && prev.attachmentIds.isNotEmpty()) {
             incoming.copy(
                 hasImage = true,
                 attachmentIds = prev.attachmentIds,
+                lsStepIndex = preservedLsStepIndex,
                 createdAt = keptCreatedAt,
                 updatedAt = mergedUpdatedAt
             )
         } else {
             incoming.copy(
+                lsStepIndex = preservedLsStepIndex,
                 createdAt = keptCreatedAt,
                 updatedAt = mergedUpdatedAt
             )
@@ -342,6 +348,8 @@ internal fun hasSnapshotContentChanged(
             a.thoughtSummary != b.thoughtSummary ||
             a.thoughtSteps != b.thoughtSteps ||
             a.attachmentIds != b.attachmentIds ||
+            a.lsStepIndex != b.lsStepIndex ||
+            a.revertDisabledReason != b.revertDisabledReason ||
             a.effectiveUpdatedAt != b.effectiveUpdatedAt
         ) {
             return true
@@ -607,6 +615,18 @@ data class HeldQueuedPromptUi(
 )
 
 @Immutable
+data class RevertConfirmModalState(
+    val windowId: String,
+    val messageId: String,
+    val promptText: String,
+    val attachmentIds: List<String>,
+    val isLoadingPreview: Boolean = true,
+    val files: List<RevertFilePreviewDto> = emptyList(),
+    val filesTruncated: Boolean = false,
+    val previewError: String? = null
+)
+
+@Immutable
 data class MainUiState(
     val isInitialized: Boolean = false,
     val config: BridgeConnectionConfig? = null,
@@ -653,6 +673,9 @@ data class MainUiState(
     val isOfflineCachedView: Boolean = false,
     val demoStepIndex: Int = 0,
     val artifactPreview: ArtifactPreviewSheetState = ArtifactPreviewSheetState.Closed,
+    val revertConfirmModal: RevertConfirmModalState? = null,
+    val revertModalConversationOnly: Boolean = false,
+    val revertingWindowIds: Set<String> = emptySet(),
     val lastActivityAtMs: Map<String, Long> = emptyMap()
 ) {
     val isPaired: Boolean
@@ -792,6 +815,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val artifactPreviewCache = ArtifactPreviewLruCache()
     private var artifactFetchJob: Job? = null
+    private var revertPreviewJob: Job? = null
+    private val lastLocalRevertAnchorByWindow = HashMap<String, String>()
 
     @Volatile
     private var cachedDiscoveredRemoteUrl: String? = null
@@ -973,6 +998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         observeBiometricLock()
         observeHoldQueuedMessages()
         observeReplyNotificationPrefs()
+        observeRevertModalPreference()
         observeConnectionState()
         observeIncomingFrames()
         observeDiscoveredConfigUpdates()
@@ -1036,6 +1062,304 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             vault.saveNotificationTextPreviewEnabled(enabled)
         }
         _uiState.update { it.copy(notificationTextPreviewEnabled = enabled) }
+    }
+
+    private fun observeRevertModalPreference() {
+        viewModelScope.launch {
+            vault.revertModalConversationOnlyFlow.collect { convOnly ->
+                _uiState.update { it.copy(revertModalConversationOnly = convOnly) }
+            }
+        }
+    }
+
+    fun setRevertModalConversationOnly(value: Boolean) {
+        viewModelScope.launch(Dispatchers.IO) {
+            vault.saveRevertModalConversationOnly(value)
+        }
+        _uiState.update { it.copy(revertModalConversationOnly = value) }
+    }
+
+    fun showSnackbarMessage(message: String) {
+        val clean = SecuritySanitizer.sanitizeSingleLine(message, 220)
+        if (clean.isNotBlank()) {
+            _snackbarMessages.tryEmit(clean)
+        }
+    }
+
+    // =========================================================================
+    // WS3: 1:1 Desktop Prompt Revert (Preview, Confirm, Optimistic Rollback)
+    // =========================================================================
+
+    fun openRevertConfirm(windowId: String, message: ChatMessageDto) {
+        val cleanWinId = windowId.trim()
+        if (cleanWinId.isEmpty()) return
+        val curState = _uiState.value
+        if (cleanWinId in curState.revertingWindowIds) return
+        if (message.queued || message.messageId.startsWith("local_") || message.lsStepIndex == null) return
+
+        val disabledReason = message.revertDisabledReason?.takeIf { it.isNotBlank() }
+        if (disabledReason != null) {
+            _snackbarMessages.tryEmit(disabledReason)
+            return
+        }
+
+        revertPreviewJob?.cancel()
+        revertPreviewJob = null
+
+        val initialModal = RevertConfirmModalState(
+            windowId = cleanWinId,
+            messageId = message.messageId,
+            promptText = message.text,
+            attachmentIds = message.attachmentIds,
+            isLoadingPreview = true
+        )
+        _uiState.update { it.copy(revertConfirmModal = initialModal) }
+
+        revertPreviewJob = viewModelScope.launch {
+            val res = bridgeClient.fetchRevertPreview(cleanWinId, message.messageId)
+            ensureActive()
+            res.onSuccess { dto ->
+                val cleanFiles = dto.files.take(100).map { f ->
+                    val cleanAction = when (f.action.trim().lowercase()) {
+                        "create" -> "create"
+                        "delete" -> "delete"
+                        else -> "modify"
+                    }
+                    RevertFilePreviewDto(
+                        basename = SecuritySanitizer.sanitizeSingleLine(f.basename, 128),
+                        relativePath = SecuritySanitizer.sanitizeSingleLine(f.relativePath, 260),
+                        action = cleanAction,
+                        addedLines = f.addedLines?.coerceAtLeast(0),
+                        removedLines = f.removedLines?.coerceAtLeast(0),
+                        unifiedDiffPreview = f.unifiedDiffPreview
+                            ?.let { SecuritySanitizer.sanitizeMultiline(it, 32_000) }
+                            ?.takeIf { it.isNotBlank() }
+                    )
+                }
+                val localizedRespErr = if (
+                    _uiState.value.languagePreference.isRussian &&
+                    !dto.errorRu.isNullOrBlank()
+                ) {
+                    dto.errorRu
+                } else {
+                    dto.error
+                }
+                val cleanRespErr = localizedRespErr
+                    ?.let { SecuritySanitizer.sanitizeSingleLine(it, 280) }
+                    ?.takeIf { it.isNotBlank() }
+                _uiState.update { cur ->
+                    val open = cur.revertConfirmModal
+                    if (open == null || open.windowId != cleanWinId || open.messageId != message.messageId) {
+                        return@update cur
+                    }
+                    cur.copy(
+                        revertConfirmModal = open.copy(
+                            isLoadingPreview = false,
+                            files = cleanFiles,
+                            filesTruncated = dto.filesTruncated,
+                            previewError = cleanRespErr
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                val cleanErr = SecuritySanitizer.sanitizeSingleLine(
+                    err.message.orEmpty().ifBlank { "HTTP error" },
+                    240
+                ).ifBlank { "HTTP error" }
+                _uiState.update { cur ->
+                    val open = cur.revertConfirmModal
+                    if (open == null || open.windowId != cleanWinId || open.messageId != message.messageId) {
+                        return@update cur
+                    }
+                    cur.copy(
+                        revertConfirmModal = open.copy(
+                            isLoadingPreview = false,
+                            files = emptyList(),
+                            filesTruncated = false,
+                            previewError = cleanErr
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun dismissRevertConfirm() {
+        revertPreviewJob?.cancel()
+        revertPreviewJob = null
+        _uiState.update { it.copy(revertConfirmModal = null) }
+    }
+
+    fun confirmRevert() {
+        val stateBefore = _uiState.value
+        val modal = stateBefore.revertConfirmModal ?: return
+        if (modal.isLoadingPreview) return
+        val winId = modal.windowId
+        if (winId in stateBefore.revertingWindowIds) return
+        val messageId = modal.messageId
+        val conversationOnly = stateBefore.revertModalConversationOnly
+        val restoredText = modal.promptText.take(MAX_CHAT_MSG_LEN)
+        val restoreAttachmentIds = modal.attachmentIds
+
+        revertPreviewJob?.cancel()
+        revertPreviewJob = null
+
+        // Snapshot previous state for exact Desktop Qac failure rollback
+        val prevMessages = stateBefore.messagesByWindow[winId].orEmpty()
+        val prevDraft = stateBefore.draftsByWindow[winId]
+        val prevStaged = stateBefore.stagedAttachmentsByWindow[winId]
+        val prevHeld = stateBefore.heldQueuedByWindow[winId]
+        val prevPerms = stateBefore.pendingPermissions.filter { it.windowId == winId }
+        val prevRunState = stateBefore.windows.firstOrNull { it.windowId == winId }?.runState ?: "idle"
+
+        val anchorIdx = prevMessages.indexOfFirst { it.messageId == messageId }
+        val truncatedMessages = if (anchorIdx >= 0) prevMessages.take(anchorIdx) else prevMessages
+
+        lastLocalRevertAnchorByWindow[winId] = messageId
+
+        // Close modal immediately + optimistic truncation + composer restore + A3 held-queue/permission cleanup
+        _uiState.update { cur ->
+            val removedPermIds = cur.pendingPermissions
+                .filter { it.windowId == winId }
+                .mapTo(HashSet()) { it.permId }
+            val nextDrafts = if (restoredText.isEmpty()) {
+                cur.draftsByWindow - winId
+            } else {
+                cur.draftsByWindow + (winId to restoredText)
+            }
+            val nextStagedMap = cur.stagedAttachmentsByWindow - winId
+            val nextWindows = cur.windows.map { w ->
+                if (w.windowId == winId) w.copy(runState = "idle") else w
+            }
+            cur.copy(
+                revertConfirmModal = null,
+                revertingWindowIds = cur.revertingWindowIds + winId,
+                windows = nextWindows,
+                messagesByWindow = cur.messagesByWindow + (winId to truncatedMessages),
+                draftsByWindow = nextDrafts,
+                stagedAttachmentsByWindow = nextStagedMap,
+                stagedAttachments = if (cur.activeWindow?.windowId == winId) emptyList() else cur.stagedAttachments,
+                heldQueuedByWindow = cur.heldQueuedByWindow - winId,
+                pendingPermissions = cur.pendingPermissions.filterNot { it.windowId == winId },
+                inFlightPermissionIds = cur.inFlightPermissionIds - removedPermIds
+            )
+        }
+
+        // Best-effort async restoration of phone-sent attachmentIds (Desktop-origin hasImage stays text-only — A8)
+        val restoreAttachmentsJob: Job? = if (restoreAttachmentIds.isNotEmpty()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val restoredImages = mutableListOf<CompressedImage>()
+                restoreAttachmentIds.take(MAX_STAGED_ATTACHMENTS).forEachIndexed { idx, attId ->
+                    ensureActive()
+                    val bytes = loadChatPhotoBytes(attId) ?: return@forEachIndexed
+                    if (bytes.isEmpty() || bytes.size > ImageCompressor.MAX_UPLOAD_BYTES) return@forEachIndexed
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    runCatching { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds) }
+                    val width = bounds.outWidth.coerceAtLeast(1)
+                    val height = bounds.outHeight.coerceAtLeast(1)
+                    restoredImages += CompressedImage(
+                        bytes = bytes,
+                        width = width,
+                        height = height,
+                        displayName = "restored_${idx + 1}.jpg",
+                        sizeBytes = bytes.size
+                    )
+                }
+                if (restoredImages.isNotEmpty()) {
+                    _uiState.update { cur ->
+                        // Abort if rollback already restored the anchor message to chat history
+                        if (cur.messagesByWindow[winId]?.any { it.messageId == messageId } == true) return@update cur
+                        val currentForWin = cur.stagedAttachmentsByWindow[winId].orEmpty()
+                        if (currentForWin.isNotEmpty()) return@update cur
+                        val currentDraftNow = cur.draftsByWindow[winId] ?: ""
+                        if (restoredText.isNotEmpty() && currentDraftNow.isEmpty()) return@update cur
+                        val nextMap = cur.stagedAttachmentsByWindow + (winId to restoredImages)
+                        cur.copy(
+                            stagedAttachmentsByWindow = nextMap,
+                            stagedAttachments = if (cur.activeWindow?.windowId == winId) restoredImages else cur.stagedAttachments
+                        )
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        viewModelScope.launch {
+            val res = bridgeClient.revertToPrompt(
+                windowId = winId,
+                messageId = messageId,
+                conversationOnly = conversationOnly
+            )
+            res.onSuccess {
+                _uiState.update { cur ->
+                    cur.copy(revertingWindowIds = cur.revertingWindowIds - winId)
+                }
+                syncForegroundServiceNotification()
+                scheduleOfflineCacheSave()
+            }.onFailure { err ->
+                restoreAttachmentsJob?.cancel()
+                if (lastLocalRevertAnchorByWindow[winId] == messageId) {
+                    lastLocalRevertAnchorByWindow.remove(winId)
+                }
+                _uiState.update { cur ->
+                    val nextWindows = cur.windows.map { w ->
+                        if (w.windowId == winId) w.copy(runState = prevRunState) else w
+                    }
+                    val nextHeld = if (!prevHeld.isNullOrEmpty()) {
+                        cur.heldQueuedByWindow + (winId to prevHeld)
+                    } else {
+                        cur.heldQueuedByWindow
+                    }
+                    val mergedPerms = deduplicatePermissions(cur.pendingPermissions + prevPerms)
+                    // A4: Restore prevDraft and prevStaged ONLY IF user has not edited restoredText during RPC flight
+                    val currentDraft = cur.draftsByWindow[winId] ?: ""
+                    val draftUnmodified = currentDraft == restoredText
+                    val nextDrafts = if (draftUnmodified) {
+                        if (prevDraft.isNullOrEmpty()) {
+                            cur.draftsByWindow - winId
+                        } else {
+                            cur.draftsByWindow + (winId to prevDraft)
+                        }
+                    } else {
+                        cur.draftsByWindow
+                    }
+                    val nextStagedMap = if (draftUnmodified) {
+                        if (prevStaged.isNullOrEmpty()) {
+                            cur.stagedAttachmentsByWindow - winId
+                        } else {
+                            cur.stagedAttachmentsByWindow + (winId to prevStaged)
+                        }
+                    } else {
+                        cur.stagedAttachmentsByWindow
+                    }
+                    val nextActiveStaged = if (draftUnmodified && cur.activeWindow?.windowId == winId) {
+                        prevStaged.orEmpty()
+                    } else {
+                        cur.stagedAttachments
+                    }
+                    cur.copy(
+                        revertingWindowIds = cur.revertingWindowIds - winId,
+                        windows = nextWindows,
+                        messagesByWindow = cur.messagesByWindow + (winId to prevMessages),
+                        heldQueuedByWindow = nextHeld,
+                        pendingPermissions = mergedPerms,
+                        draftsByWindow = nextDrafts,
+                        stagedAttachmentsByWindow = nextStagedMap,
+                        stagedAttachments = nextActiveStaged
+                    )
+                }
+                val reason = err.message
+                    ?.let { SecuritySanitizer.sanitizeSingleLine(it, 200) }
+                    ?.takeIf { it.isNotBlank() }
+                val snack = if (reason != null) {
+                    str(R.string.revert_failed_with_reason, reason)
+                } else {
+                    str(R.string.revert_failed_title)
+                }
+                _snackbarMessages.tryEmit(snack)
+            }
+        }
     }
 
     fun setPairingSensitiveUiActive(active: Boolean) {
@@ -1847,6 +2171,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         artifactFetchJob?.cancel()
         artifactFetchJob = null
         artifactPreviewCache.clear()
+        revertPreviewJob?.cancel()
+        revertPreviewJob = null
+        lastLocalRevertAnchorByWindow.clear()
         clearPendingReplaceSecret()
         pairingJob?.cancel()
         pairingJob = null
@@ -1869,6 +2196,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isInitialized = true,
                 themeMode = it.themeMode,
                 languagePreference = it.languagePreference,
+                revertModalConversationOnly = it.revertModalConversationOnly,
                 hasDiscoveryBundle = activeBundle != null,
                 forceQrMode = false
             )
@@ -2670,7 +2998,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             nextToSend = null
             if (cur.connection.phase != ConnectionPhase.ONLINE) return@update cur
             val win = cur.windows.firstOrNull { it.windowId == windowId } ?: return@update cur
-            if (win.runState == "running" || cur.isSendingPrompt) return@update cur
+            if (win.runState == "running" || cur.isSendingPrompt || windowId in cur.revertingWindowIds) return@update cur
             val list = cur.heldQueuedByWindow[windowId].orEmpty()
             if (list.isEmpty()) return@update cur
             nextToSend = list.first()
@@ -3194,6 +3522,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { WireJson.decodeFromJsonElement<WindowClosedPayloadDto>(env.payload) }
                     .onSuccess { closed ->
                         latestWireSwarmsByWindow.remove(closed.windowId)
+                        lastLocalRevertAnchorByWindow.remove(closed.windowId)
                         _uiState.update { state ->
                             val remaining = state.windows.filterNot { it.windowId == closed.windowId }
                             val nextActive = if (state.activeWindowId == closed.windowId) {
@@ -3219,6 +3548,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 .filter { it.windowId == closed.windowId }
                                 .mapTo(HashSet()) { it.permId }
                             val nextStagedMap = state.stagedAttachmentsByWindow - closed.windowId
+                            val nextRevertModal = if (state.revertConfirmModal?.windowId == closed.windowId) {
+                                null
+                            } else {
+                                state.revertConfirmModal
+                            }
                             state.copy(
                                 windows = remaining,
                                 activeWindowId = nextActive,
@@ -3232,7 +3566,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 messagesByWindow = state.messagesByWindow - closed.windowId,
                                 lastActivityAtMs = state.lastActivityAtMs - closed.windowId,
                                 pendingPermissions = state.pendingPermissions.filterNot { it.windowId == closed.windowId },
-                                inFlightPermissionIds = state.inFlightPermissionIds - removedPermIds
+                                inFlightPermissionIds = state.inFlightPermissionIds - removedPermIds,
+                                revertConfirmModal = nextRevertModal,
+                                revertingWindowIds = state.revertingWindowIds - closed.windowId
                             )
                         }
                         syncForegroundServiceNotification()
@@ -3285,6 +3621,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (!changed) {
                                 return@update state
                             }
+                            // A1: Do not bump window sort order when only revert metadata (lsStepIndex/revertDisabledReason) back-filled
+                            val prevExisting = currentList.firstOrNull { it.messageId == clean.messageId }
+                            val isMetadataOnlyUpdate = prevExisting != null &&
+                                currentList.size == updatedList.size &&
+                                prevExisting.text == clean.text &&
+                                prevExisting.queued == clean.queued &&
+                                prevExisting.isStreaming == clean.isStreaming &&
+                                prevExisting.toolStatus == clean.toolStatus
+                            if (isMetadataOnlyUpdate) {
+                                return@update state.copy(
+                                    messagesByWindow = state.messagesByWindow + (msgPayload.windowId to updatedList)
+                                )
+                            }
                             val serverMsgTs = resolveMessageActivityTimestampMs(clean.effectiveUpdatedAt, env.ts)
                             val bumpTs = normalizeEventActivityTs(serverMsgTs, nowMs)
                             val bumpedWindows = bumpWindowAndSort(
@@ -3299,6 +3648,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 lastActivityAtMs = state.lastActivityAtMs + (msgPayload.windowId to nextActivity)
                             )
                         }
+                        scheduleOfflineCacheSave()
+                    }
+            }
+
+            "chat.reverted" -> {
+                runCatching { WireJson.decodeFromJsonElement<ChatRevertedPayloadDto>(env.payload) }
+                    .onSuccess { rev ->
+                        val winId = rev.windowId
+                        val anchorId = rev.revertedFromMessageId
+                        val wasLocalEcho = lastLocalRevertAnchorByWindow[winId] == anchorId
+                        if (wasLocalEcho) {
+                            lastLocalRevertAnchorByWindow.remove(winId)
+                        }
+                        val cleanRestoredText = SecuritySanitizer.sanitizeMultiline(rev.restoredPromptText, MAX_CHAT_MSG_LEN)
+                        _uiState.update { state ->
+                            val currentMsgs = state.messagesByWindow[winId].orEmpty()
+                            val anchorIdx = currentMsgs.indexOfFirst { it.messageId == anchorId }
+                            val nextMsgs = if (anchorIdx >= 0) currentMsgs.take(anchorIdx) else currentMsgs
+                            val removedPermIds = state.pendingPermissions
+                                .filter { it.windowId == winId }
+                                .mapTo(HashSet()) { it.permId }
+                            val nextWindows = state.windows.map { w ->
+                                if (w.windowId == winId) w.copy(runState = "idle") else w
+                            }
+                            // A4: Never overwrite local draft edits on own echo; for remote reverts, restore only if draft is blank
+                            val nextDrafts = if (
+                                !wasLocalEcho &&
+                                cleanRestoredText.isNotBlank() &&
+                                state.draftsByWindow[winId].isNullOrBlank()
+                            ) {
+                                state.draftsByWindow + (winId to cleanRestoredText)
+                            } else {
+                                state.draftsByWindow
+                            }
+                            val nextModal = if (state.revertConfirmModal?.windowId == winId) {
+                                null
+                            } else {
+                                state.revertConfirmModal
+                            }
+                            state.copy(
+                                windows = nextWindows,
+                                messagesByWindow = state.messagesByWindow + (winId to nextMsgs),
+                                heldQueuedByWindow = state.heldQueuedByWindow - winId,
+                                pendingPermissions = state.pendingPermissions.filterNot { it.windowId == winId },
+                                inFlightPermissionIds = state.inFlightPermissionIds - removedPermIds,
+                                draftsByWindow = nextDrafts,
+                                revertConfirmModal = nextModal
+                            )
+                        }
+                        syncForegroundServiceNotification()
                         scheduleOfflineCacheSave()
                     }
             }
@@ -3489,7 +3888,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             "error" -> {
                 runCatching { WireJson.decodeFromJsonElement<ErrorPayloadDto>(env.payload) }
                     .onSuccess { err ->
-                        val msg = SecuritySanitizer.sanitizeSingleLine(err.message, 180)
+                        val localizedRaw = if (
+                            _uiState.value.languagePreference.isRussian &&
+                            !err.messageRu.isNullOrBlank()
+                        ) {
+                            err.messageRu
+                        } else {
+                            err.message
+                        }
+                        val msg = SecuritySanitizer.sanitizeSingleLine(localizedRaw, 280)
                         if (msg.isNotBlank()) {
                             _snackbarMessages.tryEmit(msg)
                         }
@@ -3636,6 +4043,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .take(16),
             createdAt = safeCreatedAt,
             updatedAt = safeUpdatedAt,
+            lsStepIndex = m.lsStepIndex?.takeIf { it >= 0 },
+            revertDisabledReason = m.revertDisabledReason
+                ?.let { SecuritySanitizer.sanitizeSingleLine(it, 180) }
+                ?.takeIf { it.isNotEmpty() },
             diff = m.diff?.copy(
                 path = SecuritySanitizer.sanitizeSingleLine(m.diff.path, 160),
                 oldText = SecuritySanitizer.sanitizeMultiline(m.diff.oldText, 4_000),

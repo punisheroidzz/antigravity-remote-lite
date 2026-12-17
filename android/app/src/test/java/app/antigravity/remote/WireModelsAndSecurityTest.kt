@@ -10,15 +10,22 @@ import app.antigravity.remote.data.BridgeConnectionConfig
 import app.antigravity.remote.data.CapabilitiesDto
 import app.antigravity.remote.data.ChatDisplayItem
 import app.antigravity.remote.data.ChatMessageDto
+import app.antigravity.remote.data.ChatRevertedPayloadDto
 import app.antigravity.remote.data.ClipboardPayloadKind
 import app.antigravity.remote.data.ConfigOptionDto
 import app.antigravity.remote.data.DiscoveryBundleParser
+import app.antigravity.remote.data.ErrorPayloadDto
 import app.antigravity.remote.data.HelloPayloadDto
 import app.antigravity.remote.data.InlineMarkdownLinkTokenizer
 import app.antigravity.remote.data.InlineMarkdownToken
 import app.antigravity.remote.data.PairingPayloadParser
 import app.antigravity.remote.data.PermissionRequestDto
 import app.antigravity.remote.data.ProjectSummaryDto
+import app.antigravity.remote.data.RevertExecuteRequestDto
+import app.antigravity.remote.data.RevertExecuteResponseDto
+import app.antigravity.remote.data.RevertFilePreviewDto
+import app.antigravity.remote.data.RevertPreviewRequestDto
+import app.antigravity.remote.data.RevertPreviewResponseDto
 import app.antigravity.remote.data.SessionPulseStatus
 import app.antigravity.remote.data.SessionTimeFormatter
 import app.antigravity.remote.data.SetupUriV2Parser
@@ -2945,8 +2952,12 @@ class WireModelsAndSecurityTest {
 
         // 6. Public GitHub Releases APK parser & semver comparison (SHA-256 & repo URL allowlist)
         assertEquals(1, BridgeClient.compareSemverVersions("v1.0.5", "1.0.4"))
+        assertEquals(1, BridgeClient.compareSemverVersions("1.0.10", "1.0.9"))
+        assertEquals(1, BridgeClient.compareSemverVersions("v1.0.10", "1.0.8"))
+        assertEquals(0, BridgeClient.compareSemverVersions("1.0.10", "v1.0.10"))
         assertEquals(0, BridgeClient.compareSemverVersions("1.0.4", "1.0.4"))
         assertEquals(-1, BridgeClient.compareSemverVersions("1.0.3", "1.0.4"))
+        assertEquals(-1, BridgeClient.compareSemverVersions("1.0.9", "1.0.10"))
 
         val validSha = "a".repeat(64)
         val ghJson = """
@@ -3551,7 +3562,8 @@ class WireModelsAndSecurityTest {
             remoteUrl: String,
             lanUrl: String?,
             lanPin: String?,
-            kindFieldJson: String = "\"kind\":30078,"
+            kindFieldJson: String = "\"kind\":30078,",
+            createdAtFieldJson: String = "\"created_at\":1775000000,"
         ): String {
             val seq = 7L
             val ts = 1_775_000_000_000L
@@ -3567,32 +3579,45 @@ class WireModelsAndSecurityTest {
             val aad = E2eeCrypto.utf8("arl-relay-gcm-v1|${slot.pubKeyHex}|${slot.dTagHex}")
             val ct = E2eeCrypto.aesGcmEncrypt(slot.aesKey, iv, E2eeCrypto.utf8(innerJson), aad)
             val content = "arl1:${E2eeCrypto.b64UrlEncode(iv)}.${E2eeCrypto.b64UrlEncode(ct)}"
-            return """["EVENT","r1",{${kindFieldJson}"pubkey":"${slot.pubKeyHex}","content":"$content"}]"""
+            return """["EVENT","r1",{${kindFieldJson}${createdAtFieldJson}"pubkey":"${slot.pubKeyHex}","content":"$content"}]"""
         }
 
+        val fixedNowSec = 1_775_000_000L
         val validPin = "sha256/${"a".repeat(43)}="
         // Missing kind & string kind MUST be rejected
         assertNull(
             "Missing kind field MUST be rejected",
             RelayDiscoveryClient.parseRelayEventMessage(
                 buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", null, null, kindFieldJson = ""),
-                devSlot
+                devSlot,
+                nowSec = fixedNowSec
             )
         )
         assertNull(
             "String kind field MUST be rejected",
             RelayDiscoveryClient.parseRelayEventMessage(
                 buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", null, null, kindFieldJson = "\"kind\":\"30078\","),
-                devSlot
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+        // QA-F3: Missing created_at MUST be rejected
+        assertNull(
+            "Missing created_at field MUST be rejected (QA-F3)",
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", null, null, createdAtFieldJson = ""),
+                devSlot,
+                nowSec = fixedNowSec
             )
         )
         // Oversized raw WS frame MUST be rejected
-        assertNull(RelayDiscoveryClient.parseRelayEventMessage("x".repeat(RelayDiscoveryClient.MAX_RAW_WS_FRAME_CHARS + 1), devSlot))
+        assertNull(RelayDiscoveryClient.parseRelayEventMessage("x".repeat(RelayDiscoveryClient.MAX_RAW_WS_FRAME_CHARS + 1), devSlot, nowSec = fixedNowSec))
 
         // Hostile lanUrl (`javascript:alert(1)`) MUST be stripped to null on dev slot
         val devWithJsLan = RelayDiscoveryClient.parseRelayEventMessage(
             buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", "javascript:alert(1)", validPin),
-            devSlot
+            devSlot,
+            nowSec = fixedNowSec
         )
         assertNotNull(devWithJsLan)
         assertNull(devWithJsLan!!.lanUrl)
@@ -3601,7 +3626,8 @@ class WireModelsAndSecurityTest {
         // Valid RFC1918 HTTPS lanUrl preserved on dev slot
         val devWithGoodLan = RelayDiscoveryClient.parseRelayEventMessage(
             buildSignedEventFrame(devSlot, "https://steady-owl.trycloudflare.com", "https://192.168.1.50:3219", validPin),
-            devSlot
+            devSlot,
+            nowSec = fixedNowSec
         )
         assertNotNull(devWithGoodLan)
         assertEquals("https://192.168.1.50:3219", devWithGoodLan!!.lanUrl)
@@ -3611,7 +3637,8 @@ class WireModelsAndSecurityTest {
         val locWithLan = RelayDiscoveryClient.parseRelayEventMessage(
             buildSignedEventFrame(locSlot, "https://steady-owl.trycloudflare.com", "https://192.168.1.50:3219", validPin),
             locSlot,
-            stripLanHints = false
+            stripLanHints = false,
+            nowSec = fixedNowSec
         )
         assertNotNull(locWithLan)
         assertNull("loc slot MUST force lanUrl=null (RT-V3-01 / RT-R1-07)", locWithLan!!.lanUrl)
@@ -3648,5 +3675,279 @@ class WireModelsAndSecurityTest {
 
         devSlot.zeroize()
         locSlot.zeroize()
+    }
+
+    @Test
+    fun v109ServerErrorExtractionAndFutureRelayTimestampRejection() {
+        // 1. BridgeClient.extractServerErrorMessage parses localized human-readable JSON error fields
+        val policyErrJson =
+            """{"code":"REMOTE_POLICY_LOCKED","message":"Press [T] in Start-Remote-Lite.cmd","messageRu":"Нажмите [T] в Start-Remote-Lite.cmd"}"""
+        assertEquals(
+            "Нажмите [T] в Start-Remote-Lite.cmd",
+            BridgeClient.extractServerErrorMessage(policyErrJson, isRussian = true)
+        )
+        assertEquals(
+            "Press [T] in Start-Remote-Lite.cmd",
+            BridgeClient.extractServerErrorMessage(policyErrJson, isRussian = false)
+        )
+        assertEquals(
+            "Only English message",
+            BridgeClient.extractServerErrorMessage("""{"code":"WINDOW_CREATE_FAILED","message":"Only English message"}""", isRussian = true)
+        )
+        assertEquals(
+            "Fallback error field",
+            BridgeClient.extractServerErrorMessage("""{"error":"Fallback\n  error\tfield"}""", isRussian = false)
+        )
+        assertNull(BridgeClient.extractServerErrorMessage("<html>502 Bad Gateway</html>", isRussian = true))
+        assertNull(BridgeClient.extractServerErrorMessage("   ", isRussian = false))
+
+        // 2. Opus L1: RelayDiscoveryClient rejects events stamped far in the future (> +600s)
+        val kLoc = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        val kpg = KeyPairGenerator.getInstance("EC").apply { initialize(ECGenParameterSpec("secp256r1")) }
+        val serverKp = kpg.generateKeyPair()
+        val serverSpkiB64 = Base64.getEncoder().encodeToString(serverKp.public.encoded)
+        val devSlot = RelayDiscoveryClient.deriveDevSlot(kLoc, serverSpkiB64, "dev_v109_skew")!!
+
+        val fixedNowSec = 1_800_000_000L
+
+        fun buildFrame(createdAtJson: String, innerTsMs: Long): String {
+            val seq = 12L
+            val remoteUrl = "https://steady-owl.trycloudflare.com"
+            val canonical = RelayDiscoveryClient.buildCanonicalSigInput(devSlot.domain, seq, innerTsMs, remoteUrl, null, null)
+            val signer = java.security.Signature.getInstance("SHA256withECDSA")
+            signer.initSign(serverKp.private)
+            signer.update(E2eeCrypto.utf8(canonical))
+            val sigB64Url = E2eeCrypto.b64UrlEncode(signer.sign())
+            val innerJson = """{"v":1,"seq":$seq,"ts":$innerTsMs,"remoteUrl":"$remoteUrl","lanUrl":null,"lanSpkiSha256":null,"sig":"$sigB64Url"}"""
+            val iv = ByteArray(12) { (it + 3).toByte() }
+            val aad = E2eeCrypto.utf8("arl-relay-gcm-v1|${devSlot.pubKeyHex}|${devSlot.dTagHex}")
+            val ct = E2eeCrypto.aesGcmEncrypt(devSlot.aesKey, iv, E2eeCrypto.utf8(innerJson), aad)
+            val content = "arl1:${E2eeCrypto.b64UrlEncode(iv)}.${E2eeCrypto.b64UrlEncode(ct)}"
+            return """["EVENT","r1",{"kind":30078,"created_at":$createdAtJson,"pubkey":"${devSlot.pubKeyHex}","content":"$content"}]"""
+        }
+
+        // Normal clock skew (+300s) MUST pass
+        assertNotNull(
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildFrame("${fixedNowSec + 300L}", (fixedNowSec + 300L) * 1000L),
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+        // Far-future created_at (+601s and +1 year) MUST be rejected
+        assertNull(
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildFrame("${fixedNowSec + RelayDiscoveryClient.MAX_FUTURE_CREATED_AT_SKEW_SEC + 1L}", fixedNowSec * 1000L),
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+        assertNull(
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildFrame("${fixedNowSec + 31_536_000L}", fixedNowSec * 1000L),
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+        // Malformed string/zero created_at MUST be rejected
+        assertNull(
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildFrame("\"$fixedNowSec\"", fixedNowSec * 1000L),
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+        assertNull(
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildFrame("0", fixedNowSec * 1000L),
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+        // Far-future inner.ts MUST also be rejected
+        assertNull(
+            RelayDiscoveryClient.parseRelayEventMessage(
+                buildFrame("$fixedNowSec", (fixedNowSec + RelayDiscoveryClient.MAX_FUTURE_CREATED_AT_SKEW_SEC + 60L) * 1000L),
+                devSlot,
+                nowSec = fixedNowSec
+            )
+        )
+
+        devSlot.zeroize()
+    }
+
+    @Test
+    fun v1010PromptRevertAndLocalizedErrorTests() {
+        // 1. QA-F2: ErrorPayloadDto deserializes messageRu and stays backward-compatible with legacy JSON
+        val localizedErr = WireJson.decodeFromString(
+            ErrorPayloadDto.serializer(),
+            """{"code":"REMOTE_POLICY_LOCKED","message":"Locked on PC","messageRu":"Заблокировано на ПК","windowId":"win_abc"}"""
+        )
+        assertEquals("REMOTE_POLICY_LOCKED", localizedErr.code)
+        assertEquals("Locked on PC", localizedErr.message)
+        assertEquals("Заблокировано на ПК", localizedErr.messageRu)
+        assertEquals("win_abc", localizedErr.windowId)
+
+        val legacyErr = WireJson.decodeFromString(
+            ErrorPayloadDto.serializer(),
+            """{"code":"PROMPT_FAILED","message":"Legacy error"}"""
+        )
+        assertEquals("PROMPT_FAILED", legacyErr.code)
+        assertEquals("Legacy error", legacyErr.message)
+        assertNull(legacyErr.messageRu)
+
+        // 2. WindowSummaryDto & ChatMessageDto additive revert fields + legacy JSON defaults
+        val legacyWin = WireJson.decodeFromString(
+            WindowSummaryDto.serializer(),
+            """{"windowId":"win_1","title":"Old chat"}"""
+        )
+        assertFalse(legacyWin.canRevertPrompt)
+
+        val revertWin = WireJson.decodeFromString(
+            WindowSummaryDto.serializer(),
+            """{"windowId":"win_2","title":"Live chat","canRevertPrompt":true}"""
+        )
+        assertTrue(revertWin.canRevertPrompt)
+
+        val legacyMsg = WireJson.decodeFromString(
+            ChatMessageDto.serializer(),
+            """{"messageId":"m_1","role":"user","text":"hello"}"""
+        )
+        assertNull(legacyMsg.lsStepIndex)
+        assertNull(legacyMsg.revertDisabledReason)
+
+        val stepMsg = WireJson.decodeFromString(
+            ChatMessageDto.serializer(),
+            """{"messageId":"m_2","role":"user","text":"fix bug","lsStepIndex":4,"revertDisabledReason":"Cleared to save space"}"""
+        )
+        assertEquals(4, stepMsg.lsStepIndex)
+        assertEquals("Cleared to save space", stepMsg.revertDisabledReason)
+
+        // 3. Prompt Revert REST & WS DTO round-trip serialization / deserialization
+        val previewReqJson = WireJson.encodeToString(
+            RevertPreviewRequestDto.serializer(),
+            RevertPreviewRequestDto(messageId = "msg_42")
+        )
+        assertEquals("msg_42", WireJson.decodeFromString(RevertPreviewRequestDto.serializer(), previewReqJson).messageId)
+
+        val previewResp = WireJson.decodeFromString(
+            RevertPreviewResponseDto.serializer(),
+            """
+            {
+              "files": [
+                {
+                  "basename": "server.ts",
+                  "relativePath": "bridge/src/server.ts",
+                  "action": "modify",
+                  "addedLines": 12,
+                  "removedLines": 3,
+                  "unifiedDiffPreview": "@@ -1,3 +1,4 @@\n+const ok = true;"
+                },
+                {
+                  "basename": "new.txt",
+                  "relativePath": "new.txt",
+                  "action": "delete"
+                }
+              ],
+              "filesTruncated": true
+            }
+            """.trimIndent()
+        )
+        assertEquals(2, previewResp.files.size)
+        assertEquals("server.ts", previewResp.files[0].basename)
+        assertEquals(12, previewResp.files[0].addedLines)
+        assertEquals(3, previewResp.files[0].removedLines)
+        assertEquals(
+            RevertFilePreviewDto(basename = "new.txt", relativePath = "new.txt", action = "delete"),
+            previewResp.files[1]
+        )
+        assertTrue(previewResp.filesTruncated)
+        assertNull(previewResp.error)
+        assertNull(previewResp.errorRu)
+
+        // Opus W-G: RevertPreviewResponseDto deserializes localized errorRu cleanly
+        val maskedPreviewResp = WireJson.decodeFromString(
+            RevertPreviewResponseDto.serializer(),
+            """{"files":[{"basename":"[protected file]","relativePath":"[protected file]","action":"modify"}],"filesTruncated":false,"error":"Protected path","errorRu":"Защищённая папка"}"""
+        )
+        assertEquals("Protected path", maskedPreviewResp.error)
+        assertEquals("Защищённая папка", maskedPreviewResp.errorRu)
+
+        val emptyPreviewResp = WireJson.decodeFromString(RevertPreviewResponseDto.serializer(), "{}")
+        assertTrue(emptyPreviewResp.files.isEmpty())
+        assertFalse(emptyPreviewResp.filesTruncated)
+
+        val execReqJson = WireJson.encodeToString(
+            RevertExecuteRequestDto.serializer(),
+            RevertExecuteRequestDto(messageId = "msg_42", conversationOnly = true)
+        )
+        val execReqDecoded = WireJson.decodeFromString(RevertExecuteRequestDto.serializer(), execReqJson)
+        assertEquals("msg_42", execReqDecoded.messageId)
+        assertTrue(execReqDecoded.conversationOnly)
+
+        val execResp = WireJson.decodeFromString(
+            RevertExecuteResponseDto.serializer(),
+            """{"ok":true,"revertedFromMessageId":"msg_42","restoredPromptText":"fix bug","conversationOnly":false,"revertedFilesCount":2}"""
+        )
+        assertTrue(execResp.ok)
+        assertEquals("msg_42", execResp.revertedFromMessageId)
+        assertEquals("fix bug", execResp.restoredPromptText)
+        assertFalse(execResp.conversationOnly)
+        assertEquals(2, execResp.revertedFilesCount)
+
+        val revertedWs = WireJson.decodeFromString(
+            ChatRevertedPayloadDto.serializer(),
+            """{"windowId":"win_2","revertedFromMessageId":"msg_42","restoredPromptText":"fix bug","conversationOnly":false,"revertedFilesCount":2}"""
+        )
+        assertEquals("win_2", revertedWs.windowId)
+        assertEquals("msg_42", revertedWs.revertedFromMessageId)
+        assertEquals("fix bug", revertedWs.restoredPromptText)
+        assertEquals(2, revertedWs.revertedFilesCount)
+
+        // 4. A1 regression: hasSnapshotContentChanged detects lsStepIndex & revertDisabledReason back-fills
+        val baseUserMsg = ChatMessageDto(
+            messageId = "u_100",
+            role = "user",
+            text = "Run tests",
+            createdAt = 1_775_000_000_000L,
+            updatedAt = 1_775_000_000_000L,
+            lsStepIndex = null,
+            revertDisabledReason = null
+        )
+        val withStepIndex = baseUserMsg.copy(lsStepIndex = 4)
+        assertTrue(
+            "A1: hasSnapshotContentChanged MUST return true when lsStepIndex back-fills from null -> 4",
+            hasSnapshotContentChanged(listOf(baseUserMsg), listOf(withStepIndex))
+        )
+        val withDisabledReason = withStepIndex.copy(revertDisabledReason = "Step cleared")
+        assertTrue(
+            "A1: hasSnapshotContentChanged MUST return true when revertDisabledReason changes",
+            hasSnapshotContentChanged(listOf(withStepIndex), listOf(withDisabledReason))
+        )
+        assertFalse(
+            "Unchanged message list MUST return false",
+            hasSnapshotContentChanged(listOf(withStepIndex), listOf(withStepIndex.copy()))
+        )
+
+        // 5. A1 regression: reconcileIncomingChatMessage back-fills lsStepIndex & preserves it across null re-deliveries
+        val backfilled = reconcileIncomingChatMessage(
+            currentList = listOf(baseUserMsg),
+            incoming = withStepIndex,
+            nowMs = 1_775_000_005_000L
+        )
+        assertEquals(1, backfilled.size)
+        assertEquals(4, backfilled[0].lsStepIndex)
+
+        val redeliveredWithoutStep = reconcileIncomingChatMessage(
+            currentList = backfilled,
+            incoming = baseUserMsg.copy(updatedAt = 1_775_000_010_000L),
+            nowMs = 1_775_000_010_000L
+        )
+        assertEquals(1, redeliveredWithoutStep.size)
+        assertEquals(
+            "reconcileIncomingChatMessage MUST preserve known lsStepIndex when incoming omits it",
+            4,
+            redeliveredWithoutStep[0].lsStepIndex
+        )
     }
 }

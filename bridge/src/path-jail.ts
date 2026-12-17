@@ -144,6 +144,343 @@ export function hasSensitivePathSegment(
   return false;
 }
 
+/**
+ * Checks ancestor-descendant normalized path segment pairs at ANY nesting depth
+ * (e.g. `browser_sandbox/.../uploads` or `browser_sandbox/.../downloads`, v1.0.10 CB-10b / RT-V1010-03)
+ * with Windows trailing-dot/space stripping.
+ */
+export function hasDeniedSegmentPair(
+  resolvedPath: string,
+  deniedPairs: readonly (readonly [string, string])[]
+): boolean {
+  if (deniedPairs.length === 0) return false;
+  const parts = resolvedPath
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => seg.replace(/[. ]+$/, '').trim().toLowerCase())
+    .filter(Boolean);
+  for (const [da, db] of deniedPairs) {
+    const firstIdx = parts.indexOf(da);
+    if (firstIdx !== -1 && parts.indexOf(db, firstIdx + 1) !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const REVERT_BRAIN_DENIED_SEGMENTS = new Set([
+  '.system_generated',
+  'logs',
+  'daemon',
+  'swarm',
+  '.user_uploaded',
+]);
+
+const REVERT_BRAIN_DENIED_PAIRS: readonly (readonly [string, string])[] = [
+  ['browser_sandbox', 'uploads'],
+  ['browser_sandbox', 'downloads'],
+];
+
+// Opus W-D.2: Deny `.git` metadata/hooks unconditionally in revert PathJail (`.gitignore` & `.github` remain allowed).
+const REVERT_GIT_DENYLIST = new Set(['.git']);
+
+const WINDOWS_SYSTEM_ROOT_REGEX =
+  /^[a-z]:\/(?:windows|program files|program files \(x86\)|programdata)(?:\/|$)/i;
+
+/**
+ * Validates a `GetRevertPreview` target path before previewing or executing `RevertToCascadeStep`
+ * (v1.0.10 CB-09 / RT-V1010-01 / RT-V1010-03):
+ * - Enforces positive root containment strictly inside ONE of: `windowCwd`, `allowedWorkspaceRoots`,
+ *   THIS conversation's own `brain/<cascadeId>/`, or `.gemini/antigravity(-cli)?/scratch/`.
+ * - Blocks Windows system roots, UNC/ADS/control chars, symlinks/junctions on target OR any
+ *   existing intermediate ancestor segment between matched root and target (`ANCESTOR_SYMLINK_BLOCKED`),
+ *   hardlinks (`nlink !== 1`), `dataDir`, all `extraDeniedSegments`, and all sensitive filenames.
+ * - Requires BOTH lexical and canonical containment inside the same matched root.
+ */
+export function isRevertTargetPathAllowed(
+  rawLocalPath: string,
+  options: {
+    cascadeId: string;
+    desktopBrainRoots: string[];
+    scratchRoots: string[];
+    dataDir: string;
+    windowCwd?: string;
+    allowedWorkspaceRoots?: string[];
+    extraDeniedSegments?: string[];
+  }
+): { allowed: boolean; reason: string | null } {
+  let syntaxChecked: string;
+  try {
+    syntaxChecked = assertSafeWindowsPathSyntax(rawLocalPath);
+  } catch (err) {
+    return { allowed: false, reason: err instanceof PathJailError ? err.code : 'INVALID_PATH_SYNTAX' };
+  }
+
+  const normalizeCmp = (p: string): string => {
+    const fwd = path.resolve(p).replace(/\\/g, '/').replace(/\/+$/, '');
+    return process.platform === 'win32' ? fwd.toLowerCase() : fwd;
+  };
+  const tryRealPath = (p: string): string | null => {
+    try {
+      return fs.realpathSync.native(p);
+    } catch {
+      return null;
+    }
+  };
+  const tryRealNorm = (p: string): string | null => {
+    const r = tryRealPath(p);
+    return r ? normalizeCmp(r) : null;
+  };
+
+  // Resolve canonical path safely (handles existing files AND non-existent files for CREATE/DELETE)
+  let canonicalPath: string;
+  try {
+    let existingLstat: fs.Stats | null = null;
+    try {
+      existingLstat = fs.lstatSync(syntaxChecked);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return { allowed: false, reason: 'LSTAT_FAILED' };
+      }
+    }
+    if (existingLstat !== null) {
+      if (existingLstat.isSymbolicLink()) {
+        return { allowed: false, reason: 'SYMLINK_BLOCKED' };
+      }
+      if (existingLstat.isFile() && existingLstat.nlink !== 1) {
+        return { allowed: false, reason: 'HARDLINK_BLOCKED' };
+      }
+      canonicalPath = fs.realpathSync.native(syntaxChecked);
+    } else {
+      const resolvedLex = path.resolve(syntaxChecked);
+      const remaining: string[] = [];
+      let cursor = resolvedLex;
+      let ancestorLstat: fs.Stats | null = null;
+      while (true) {
+        try {
+          ancestorLstat = fs.lstatSync(cursor);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+            return { allowed: false, reason: 'ANCESTOR_LSTAT_FAILED' };
+          }
+          const parent = path.dirname(cursor);
+          if (parent === cursor) {
+            return { allowed: false, reason: 'NO_EXISTING_ANCESTOR' };
+          }
+          remaining.unshift(path.basename(cursor));
+          cursor = parent;
+        }
+      }
+      if (ancestorLstat.isSymbolicLink() || !ancestorLstat.isDirectory()) {
+        return { allowed: false, reason: 'ANCESTOR_INVALID' };
+      }
+      const realAncestor = fs.realpathSync.native(cursor);
+      canonicalPath = path.join(realAncestor, ...remaining);
+    }
+  } catch {
+    return { allowed: false, reason: 'REALPATH_FAILED' };
+  }
+
+  const lexicalNorm = normalizeCmp(syntaxChecked);
+  const canonicalNorm = normalizeCmp(canonicalPath);
+
+  // 0. Unconditionally block Windows system roots and `.git` internal metadata/hooks (W-D.2)
+  if (WINDOWS_SYSTEM_ROOT_REGEX.test(lexicalNorm) || WINDOWS_SYSTEM_ROOT_REGEX.test(canonicalNorm)) {
+    return { allowed: false, reason: 'SYSTEM_ROOT_BLOCKED' };
+  }
+  if (
+    hasSensitivePathSegment(lexicalNorm, REVERT_GIT_DENYLIST) ||
+    hasSensitivePathSegment(canonicalNorm, REVERT_GIT_DENYLIST)
+  ) {
+    return { allowed: false, reason: 'GIT_INTERNAL_BLOCKED' };
+  }
+
+  // 1. Block Bridge's own dataDir (lexical and canonical)
+  const dataDirNorms = [normalizeCmp(options.dataDir)];
+  const realDataDir = tryRealNorm(options.dataDir);
+  if (realDataDir) dataDirNorms.push(realDataDir);
+  for (const dd of dataDirNorms) {
+    if (
+      lexicalNorm === dd ||
+      lexicalNorm.startsWith(`${dd}/`) ||
+      canonicalNorm === dd ||
+      canonicalNorm.startsWith(`${dd}/`)
+    ) {
+      return { allowed: false, reason: 'DATA_DIR_BLOCKED' };
+    }
+  }
+
+  // 2. Block sensitive filenames on basename or any path segment
+  const checkSensitiveFilenames = (p: string): boolean => {
+    if (isSensitiveFilename(path.basename(p))) return true;
+    const parts = p
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    return parts.some((seg) => isSensitiveFilename(seg));
+  };
+  if (checkSensitiveFilenames(syntaxChecked) || checkSensitiveFilenames(canonicalPath)) {
+    return { allowed: false, reason: 'SENSITIVE_FILENAME' };
+  }
+
+  // 3. Enforce extraDeniedSegments unconditionally across entire lexical & canonical path
+  const extraDeny = new Set<string>();
+  for (const seg of options.extraDeniedSegments ?? []) {
+    const cleaned = seg.trim().toLowerCase();
+    if (cleaned) extraDeny.add(cleaned);
+  }
+  if (
+    extraDeny.size > 0 &&
+    (hasSensitivePathSegment(lexicalNorm, extraDeny) || hasSensitivePathSegment(canonicalNorm, extraDeny))
+  ) {
+    return { allowed: false, reason: 'EXTRA_DENIED_SEGMENT' };
+  }
+
+  const fullDenylist = new Set([...DEFAULT_SENSITIVE_SEGMENT_DENYLIST, ...extraDeny]);
+  const brainRelDenylist = new Set([...fullDenylist, ...REVERT_BRAIN_DENIED_SEGMENTS]);
+
+  const checkStrictlyUnder = (baseNorm: string, targetNorm: string): string | null => {
+    const prefix = `${baseNorm}/`;
+    if (!targetNorm.startsWith(prefix)) return null;
+    return targetNorm.slice(prefix.length);
+  };
+
+  // Walk every existing intermediate segment strictly below `rootBaseAbs` via lstatSync to catch
+  // Windows NTFS directory junctions & symlinks transparently traversed by realpath/lstat on leaf.
+  const hasIntermediateSymlink = (rootBaseAbs: string, relForward: string): boolean => {
+    const segments = relForward.split('/').filter(Boolean);
+    let cur = path.resolve(rootBaseAbs);
+    for (const seg of segments) {
+      cur = path.join(cur, seg);
+      try {
+        const st = fs.lstatSync(cur);
+        if (st.isSymbolicLink()) return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const matchContainedRoot = (
+    rawRoot: string
+  ):
+    | { status: 'matched'; relLex: string; relCanon: string; rootCanonNorm: string }
+    | { status: 'symlink_blocked' }
+    | { status: 'no_match' } => {
+    const rootLexAbs = path.resolve(rawRoot);
+    const rootLexNorm = normalizeCmp(rootLexAbs);
+    const rootCanonReal = tryRealPath(rootLexAbs);
+    const rootCanonNorm = rootCanonReal ? normalizeCmp(rootCanonReal) : rootLexNorm;
+
+    const relLexFromLex = checkStrictlyUnder(rootLexNorm, lexicalNorm);
+    const relLexFromCanon = checkStrictlyUnder(rootCanonNorm, lexicalNorm);
+    const relLex = relLexFromLex ?? relLexFromCanon;
+    if (relLex !== null) {
+      const walkBase = relLexFromLex !== null ? rootLexAbs : (rootCanonReal ?? rootLexAbs);
+      if (hasIntermediateSymlink(walkBase, relLex)) {
+        return { status: 'symlink_blocked' };
+      }
+    }
+
+    const relCanon = checkStrictlyUnder(rootCanonNorm, canonicalNorm);
+    if (relLex === null || relCanon === null) {
+      return { status: 'no_match' };
+    }
+    return { status: 'matched', relLex, relCanon, rootCanonNorm };
+  };
+
+  // 4. Carve-out A: strictly inside THIS conversation's brain/<cascadeId>/ (both lexical & canonical)
+  const cleanCascadeId = options.cascadeId.trim();
+  if (/^[A-Za-z0-9_-]{4,128}$/.test(cleanCascadeId)) {
+    for (const rawBrain of options.desktopBrainRoots) {
+      if (!rawBrain) continue;
+      const m = matchContainedRoot(path.join(rawBrain, cleanCascadeId));
+      if (m.status === 'symlink_blocked') {
+        return { allowed: false, reason: 'ANCESTOR_SYMLINK_BLOCKED' };
+      }
+      if (m.status === 'matched') {
+        if (
+          hasSensitivePathSegment(m.relCanon, brainRelDenylist) ||
+          hasSensitivePathSegment(m.relLex, brainRelDenylist) ||
+          hasDeniedSegmentPair(m.relCanon, REVERT_BRAIN_DENIED_PAIRS) ||
+          hasDeniedSegmentPair(m.relLex, REVERT_BRAIN_DENIED_PAIRS)
+        ) {
+          return { allowed: false, reason: 'BRAIN_INTERNAL_BLOCKED' };
+        }
+        return { allowed: true, reason: null };
+      }
+    }
+  }
+
+  // 5. Carve-out B: strictly inside official .gemini/antigravity(-cli)?/scratch/ (both lexical & canonical)
+  for (const rawScratch of options.scratchRoots) {
+    if (!rawScratch) continue;
+    const m = matchContainedRoot(rawScratch);
+    if (m.status === 'symlink_blocked') {
+      return { allowed: false, reason: 'ANCESTOR_SYMLINK_BLOCKED' };
+    }
+    if (m.status === 'matched') {
+      if (
+        hasSensitivePathSegment(m.relCanon, fullDenylist) ||
+        hasSensitivePathSegment(m.relLex, fullDenylist)
+      ) {
+        return { allowed: false, reason: 'SCRATCH_SENSITIVE_BLOCKED' };
+      }
+      return { allowed: true, reason: null };
+    }
+  }
+
+  // 6. Standard workspace files: POSITIVE containment strictly inside windowCwd or allowedWorkspaceRoots
+  const homeNorms = new Set<string>([normalizeCmp(os.homedir())]);
+  const realHome = tryRealNorm(os.homedir());
+  if (realHome) homeNorms.add(realHome);
+
+  const workspaceCandidates = [
+    ...(options.windowCwd ? [options.windowCwd] : []),
+    ...(options.allowedWorkspaceRoots ?? []),
+  ];
+  const seenWsRoots = new Set<string>();
+  for (const rawWs of workspaceCandidates) {
+    if (!rawWs || !rawWs.trim()) continue;
+    const wsNorm = normalizeCmp(rawWs);
+    if (seenWsRoots.has(wsNorm)) continue;
+    seenWsRoots.add(wsNorm);
+    // Never treat drive roots, Windows system roots, or raw user home dir as a broad workspace root
+    if (!wsNorm || /^[a-z]:$/i.test(wsNorm) || WINDOWS_SYSTEM_ROOT_REGEX.test(wsNorm) || homeNorms.has(wsNorm)) {
+      continue;
+    }
+    const m = matchContainedRoot(rawWs);
+    if (m.status === 'symlink_blocked') {
+      return { allowed: false, reason: 'ANCESTOR_SYMLINK_BLOCKED' };
+    }
+    if (m.status === 'matched') {
+      const effectiveFullDenylist = hasSensitivePathSegment(m.rootCanonNorm, new Set(['appdata']))
+        ? new Set([...ALWAYS_SENSITIVE_SEGMENTS_EVEN_IN_TEMP, ...extraDeny])
+        : fullDenylist;
+      if (
+        hasSensitivePathSegment(m.relCanon, fullDenylist) ||
+        hasSensitivePathSegment(m.relLex, fullDenylist) ||
+        hasSensitivePathSegment(canonicalNorm, effectiveFullDenylist)
+      ) {
+        return { allowed: false, reason: 'SENSITIVE_PATH_SEGMENT' };
+      }
+      return { allowed: true, reason: null };
+    }
+  }
+
+  // 7. Fail closed for any path outside windowCwd, allowedWorkspaceRoots, brain/<cascadeId>, and scratch
+  return { allowed: false, reason: 'OUTSIDE_ALLOWED_ROOTS' };
+}
+
 export function isSensitiveFilename(name: string): boolean {
   const lower = name.replace(/[. ]+$/, '').trim().toLowerCase();
   if (!lower) return false;

@@ -6,6 +6,7 @@ import { AttachmentError, detectAndValidateImage } from './attachments.js';
 import {
   assertSafeWindowsPathSyntax,
   expandLocalEnvVars,
+  hasDeniedSegmentPair,
   hasSensitivePathSegment,
   isSensitiveFilename,
   resolveWindowsDocumentsDir,
@@ -52,9 +53,14 @@ const BASE_DENIED_SEGMENTS = [
 const BRAIN_ONLY_DENIED_SEGMENTS = [
   '.system_generated',
   'logs',
-  'browser_sandbox',
   'daemon',
   'swarm',
+  '.user_uploaded',
+];
+
+const BRAIN_DENIED_SEGMENT_PAIRS: readonly (readonly [string, string])[] = [
+  ['browser_sandbox', 'uploads'],
+  ['browser_sandbox', 'downloads'],
 ];
 
 export class ArtifactPreviewError extends Error {
@@ -214,6 +220,11 @@ export class ArtifactPreviewStore {
   private readonly hmacKey: Buffer;
   private readonly roots: ResolvedArtifactRoot[] = [];
   private readonly seenRoots = new Set<string>();
+  private readonly candidateLazyRoots: Array<{
+    rawDir: string;
+    normPrefix: string;
+    kind: 'brain' | 'preview';
+  }> = [];
   private readonly userProfileNorm: string;
   private readonly forbiddenNormDirs: string[] = [];
   private readonly workspaceDenylist: Set<string>;
@@ -251,51 +262,84 @@ export class ArtifactPreviewStore {
       } catch {}
     }
 
-    const addRoot = (rawDir: string | undefined, kind: 'brain' | 'workspace') => {
-      if (!rawDir || !rawDir.trim()) return;
-      const expanded = expandLocalEnvVars(rawDir.trim());
-      try {
-        const checked = assertSafeWindowsPathSyntax(expanded);
-        const lstat = fs.lstatSync(checked);
-        if (lstat.isSymbolicLink() || !lstat.isDirectory()) return;
-        const real = fs.realpathSync.native(checked);
-        const normLower = normalizeForContainment(real);
-        if (this.seenRoots.has(`${kind}:${normLower}`)) return;
-        this.seenRoots.add(`${kind}:${normLower}`);
-        this.roots.push({ kind, realPath: real, normLower });
-      } catch {
-        // Skip non-existent or inaccessible root safely
-      }
-    };
-
-    // Group A: Antigravity brain roots
+    // Group A: Antigravity brain & official General-chat scratch roots (v1.0.10 CB-10)
     const brainCandidates = [
       ...(options.config.brainRoots ?? []),
       options.config.desktopBrainRoot,
       path.join(userProfile, '.gemini', 'antigravity', 'brain'),
       path.join(userProfile, '.gemini', 'antigravity-cli', 'brain'),
+      path.join(userProfile, '.gemini', 'antigravity', 'scratch'),
+      path.join(userProfile, '.gemini', 'antigravity-cli', 'scratch'),
     ];
-    for (const b of brainCandidates) addRoot(b, 'brain');
+    for (const b of brainCandidates) {
+      if (!b || !b.trim()) continue;
+      if (!this.tryAddTrustedRoot(b, 'brain')) {
+        this.registerLazyCandidate(b, 'brain');
+      }
+    }
 
     // Group B: Configured workspaceRoots + %USERPROFILE%\Documents
     for (const ws of options.config.workspaceRoots ?? []) {
-      addRoot(ws.path, 'workspace');
+      this.tryAddTrustedRoot(ws.path, 'workspace');
     }
     if (options.includeDocumentsRoot !== false) {
-      addRoot(resolveWindowsDocumentsDir(userProfile), 'workspace');
+      this.tryAddTrustedRoot(resolveWindowsDocumentsDir(userProfile), 'workspace');
+    }
+
+    // Group C: Optional user-configured read-only previewRoots (hardened like dynamic workspace roots)
+    for (const previewRoot of options.config.previewRoots ?? []) {
+      if (!previewRoot || !previewRoot.trim()) continue;
+      if (!this.addDynamicWorkspaceRoot(previewRoot)) {
+        this.registerLazyCandidate(previewRoot, 'preview');
+      }
     }
   }
 
+  private tryAddTrustedRoot(rawDir: string | undefined, kind: 'brain' | 'workspace'): boolean {
+    if (!rawDir || !rawDir.trim()) return false;
+    const expanded = expandLocalEnvVars(rawDir.trim());
+    try {
+      const checked = assertSafeWindowsPathSyntax(expanded);
+      const lstat = fs.lstatSync(checked);
+      if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
+      const real = fs.realpathSync.native(checked);
+      const normLower = normalizeForContainment(real);
+      if (this.seenRoots.has(`${kind}:${normLower}`)) return true;
+      this.seenRoots.add(`${kind}:${normLower}`);
+      this.roots.push({ kind, realPath: real, normLower });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private registerLazyCandidate(rawDir: string, kind: 'brain' | 'preview'): void {
+    const expanded = expandLocalEnvVars(rawDir.trim());
+    try {
+      const checked = assertSafeWindowsPathSyntax(expanded);
+      if (fs.existsSync(checked)) return; // Already existed and failed validation — never retry lazily!
+      const normPrefix = normalizeForContainment(path.resolve(checked));
+      if (!normPrefix || /^[a-z]:$/i.test(normPrefix) || normPrefix === '/') return;
+      if (this.candidateLazyRoots.some((c) => c.kind === kind && c.normPrefix === normPrefix)) return;
+      this.candidateLazyRoots.push({ rawDir, normPrefix, kind });
+    } catch {}
+  }
+
   /**
-   * Safely registers an explicit Desktop Antigravity Project directory as a read-only
-   * workspace root (rejecting drive roots, `%USERPROFILE%` root itself, Windows system dirs,
-   * symlinks, and forbidden directories).
+   * Safely registers an explicit Desktop Antigravity Project directory or opt-in `previewRoot`
+   * as a read-only workspace root (rejecting drive roots, `%USERPROFILE%` root itself,
+   * Windows system dirs, symlinks, forbidden directories, and ANY sensitive/extraDenied segment
+   * across the full path — CB-10c).
    */
   addDynamicWorkspaceRoot(rawDir: string): boolean {
     if (!rawDir || !rawDir.trim()) return false;
     const expanded = expandLocalEnvVars(rawDir.trim());
     try {
       const checked = assertSafeWindowsPathSyntax(expanded);
+      const lexicalNorm = normalizeForContainment(path.resolve(checked));
+      if (hasSensitivePathSegment(lexicalNorm, this.workspaceDenylist)) {
+        return false;
+      }
       const lstat = fs.lstatSync(checked);
       if (lstat.isSymbolicLink() || !lstat.isDirectory()) return false;
       const real = fs.realpathSync.native(checked);
@@ -312,10 +356,7 @@ export class ArtifactPreviewStore {
       for (const forbidden of this.forbiddenNormDirs) {
         if (normLower === forbidden || normLower.startsWith(`${forbidden}/`)) return false;
       }
-      const relFromHome = normLower.startsWith(`${this.userProfileNorm}/`)
-        ? normLower.slice(this.userProfileNorm.length + 1)
-        : '';
-      if (relFromHome && hasSensitivePathSegment(relFromHome, this.workspaceDenylist)) {
+      if (hasSensitivePathSegment(normLower, this.workspaceDenylist)) {
         return false;
       }
       if (this.seenRoots.has(`workspace:${normLower}`)) return true;
@@ -412,9 +453,9 @@ export class ArtifactPreviewStore {
           ),
         };
       }
-      if (realSpec.kind === 'image' && fst.size <= 0n) {
+      if (realSpec.kind === 'image' && fst.size < 16n) {
         return {
-          error: new ArtifactPreviewError(415, 'INVALID_IMAGE', 'Image artifact is empty.'),
+          error: new ArtifactPreviewError(415, 'INVALID_IMAGE', 'Artifact is too small to be a valid image.'),
         };
       }
 
@@ -428,6 +469,36 @@ export class ArtifactPreviewStore {
               'ARTIFACT_TOO_LARGE',
               `Artifact exceeds ${realSpec.maxBytes} byte preview cap.`
             ),
+          };
+        }
+      } else if (realSpec.kind === 'image') {
+        // RT-V1010-07: Pre-check first 16 image magic bytes during registration so polyglot HTML/SVG
+        // disguised as .png/.jpg/.webp never pre-issues dead clickable preview chips.
+        const headerBuf = Buffer.allocUnsafe(16);
+        const headerRead = fs.readSync(fd, headerBuf, 0, 16, 0);
+        const isPng =
+          headerRead >= 16 &&
+          headerBuf[0] === 0x89 &&
+          headerBuf[1] === 0x50 &&
+          headerBuf[2] === 0x4e &&
+          headerBuf[3] === 0x47 &&
+          headerBuf[4] === 0x0d &&
+          headerBuf[5] === 0x0a &&
+          headerBuf[6] === 0x1a &&
+          headerBuf[7] === 0x0a &&
+          headerBuf.toString('ascii', 12, 16) === 'IHDR';
+        const isJpeg =
+          headerRead >= 16 &&
+          headerBuf[0] === 0xff &&
+          headerBuf[1] === 0xd8 &&
+          headerBuf[2] === 0xff;
+        const isWebp =
+          headerRead >= 16 &&
+          headerBuf.toString('ascii', 0, 4) === 'RIFF' &&
+          headerBuf.toString('ascii', 8, 12) === 'WEBP';
+        if (!isPng && !isJpeg && !isWebp) {
+          return {
+            error: new ArtifactPreviewError(415, 'INVALID_IMAGE', 'Artifact is not a valid image.'),
           };
         }
       }
@@ -474,16 +545,39 @@ export class ArtifactPreviewStore {
       }
     }
 
-    for (const root of this.roots) {
-      const { inside, rel } = isStrictlyInsideRoot(root.normLower, normPath);
-      if (!inside || !rel) continue;
-      const denylist = root.kind === 'brain' ? this.brainDenylist : this.workspaceDenylist;
-      if (hasSensitivePathSegment(rel, denylist)) {
-        return false;
+    const checkRoots = (): boolean => {
+      for (const root of this.roots) {
+        const { inside, rel } = isStrictlyInsideRoot(root.normLower, normPath);
+        if (!inside || !rel) continue;
+        const denylist = root.kind === 'brain' ? this.brainDenylist : this.workspaceDenylist;
+        if (hasSensitivePathSegment(rel, denylist)) {
+          return false;
+        }
+        if (root.kind === 'brain' && hasDeniedSegmentPair(rel, BRAIN_DENIED_SEGMENT_PAIRS)) {
+          return false;
+        }
+        return true;
       }
-      return true;
+      return false;
+    };
+
+    if (checkRoots()) return true;
+
+    // CB-10d: Lazily register scratch/previewRoots that did not exist yet when Bridge booted
+    let addedAny = false;
+    for (let i = this.candidateLazyRoots.length - 1; i >= 0; i--) {
+      const cand = this.candidateLazyRoots[i];
+      if (!normPath.startsWith(`${cand.normPrefix}/`)) continue;
+      const registered =
+        cand.kind === 'brain'
+          ? this.tryAddTrustedRoot(cand.rawDir, 'brain')
+          : this.addDynamicWorkspaceRoot(cand.rawDir);
+      if (registered) {
+        this.candidateLazyRoots.splice(i, 1);
+        addedAny = true;
+      }
     }
-    return false;
+    return addedAny ? checkRoots() : false;
   }
 
   /**

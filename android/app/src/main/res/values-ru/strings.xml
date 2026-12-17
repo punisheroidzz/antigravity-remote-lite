@@ -291,4 +291,28 @@
     <string name="artifact_webview_unavailable_title">Системный WebView недоступен</string>
     <string name="artifact_webview_unavailable_body">Компонент Android System WebView сейчас обновляется или отключён. Попробуйте открыть превью чуть позже.</string>
     <string name="chat_photo_tap_retry">Фото на ПК · повторить</string>
+
+    <!-- v1.0.10 Prompt Revert (1:1 Desktop Confirm Undo) & Copy Controls -->
+    <string name="chat_cd_copy_message">Копировать сообщение</string>
+    <string name="chat_cd_copied">Скопировано</string>
+    <string name="chat_cd_copy_reply">Копировать ответ</string>
+    <string name="chat_undo_to_point">Откатить до этого места</string>
+    <string name="chat_menu_copy_message">Копировать сообщение</string>
+    <string name="chat_menu_undo_to_here">Откатить до этого места</string>
+    <string name="revert_modal_title">Подтвердить откат</string>
+    <string name="revert_loading_preview">Проверяем изменения файлов…</string>
+    <string name="revert_sub_conv_only">Будет откатан только диалог; ваши файлы останутся без изменений.</string>
+    <string name="revert_sub_preview_error">Не удалось определить изменения файлов для отката: %1$s</string>
+    <string name="revert_sub_with_files">Подтверждение отката внесёт следующие изменения:</string>
+    <string name="revert_sub_no_files">Этот откат не внесёт изменений в файлы.</string>
+    <string name="revert_checkbox_files">Откатить изменения файлов</string>
+    <string name="revert_action_modified">Изменён</string>
+    <string name="revert_action_create">Создать</string>
+    <string name="revert_action_delete">Удалить</string>
+    <string name="revert_view_diff">Показать diff</string>
+    <string name="revert_hide_diff">Скрыть diff</string>
+    <string name="revert_files_truncated">Часть дополнительных изменений файлов скрыта.</string>
+    <string name="revert_confirm_btn">Подтвердить</string>
+    <string name="revert_failed_title">Не удалось откатить диалог</string>
+    <string name="revert_failed_with_reason">Не удалось откатить диалог: %1$s</string>
 </resources>

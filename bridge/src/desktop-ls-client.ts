@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { MAX_PROMPT_ATTACHMENTS } from './attachments.js';
 import type { Redactor } from './redactor.js';
-import type { NamedOptionDto, PolicyPreset } from './types.js';
+import type { NamedOptionDto, PolicyPreset, RevertFileAction } from './types.js';
 
 const DEFAULT_DISCOVER_RETRY_COUNT = 5;
 const DEFAULT_DISCOVER_RETRY_DELAY_MS = 1_200;
@@ -90,6 +90,175 @@ export interface DesktopConversationSummary {
   archived: boolean;
   parentConversationId: string | null;
   projectId?: string | null;
+  /** Raw Desktop LS metadata for ghost/blank-tab filtering (v1.0.10) */
+  source?: string | null;
+  stepCount?: number | null;
+  hasExplicitTimestamp?: boolean;
+  hasRealTitleOrSummary?: boolean;
+  isHollowTombstone?: boolean;
+}
+
+export interface DesktopListConversationsResult {
+  items: DesktopConversationSummary[];
+  /** True ONLY when pagination ended cleanly with empty nextPageToken, zero errors, and no cap hit (CB-04). */
+  complete: boolean;
+}
+
+export interface DesktopRevertDiffLine {
+  text: string;
+  type: 'insert' | 'delete' | 'unchanged';
+}
+
+export interface DesktopRawRevertFilePreview {
+  fileUri: string;
+  action: RevertFileAction;
+  hasDiff: boolean;
+  addedLines: number | null;
+  removedLines: number | null;
+  unifiedDiffPreview: string | null;
+}
+
+export function isHollowDesktopSummary(input: {
+  hasExplicitTimestamp: boolean;
+  hasRealTitleOrSummary: boolean;
+  stepCount: number | null;
+  runState: 'idle' | 'running';
+}): boolean {
+  return (
+    !input.hasExplicitTimestamp &&
+    !input.hasRealTitleOrSummary &&
+    (input.stepCount === null || input.stepCount <= 0) &&
+    input.runState !== 'running'
+  );
+}
+
+export function isUnstartedBlankDesktopSummary(summary: DesktopConversationSummary): boolean {
+  if (summary.isHollowTombstone) return true;
+  if (summary.runState === 'running') return false;
+  if (summary.hasRealTitleOrSummary === true) return false;
+  if (typeof summary.stepCount === 'number' && summary.stepCount > 0) return false;
+  const titleNorm = (summary.title || '').trim();
+  const hasNonDefaultTitle = Boolean(titleNorm && !isDefaultConversationTitle(titleNorm));
+  if (hasNonDefaultTitle || Boolean(summary.summary?.trim())) return false;
+  return summary.updatedAtMs <= 0 || summary.updatedAtMs === summary.createdAtMs;
+}
+
+export function normalizeRevertActionType(raw: unknown): RevertFileAction {
+  if (raw === 2 || raw === '2' || raw === 'CODE_REVERT_ACTION_TYPE_CREATE' || raw === 'create') {
+    return 'create';
+  }
+  if (raw === 3 || raw === '3' || raw === 'CODE_REVERT_ACTION_TYPE_DELETE' || raw === 'delete') {
+    return 'delete';
+  }
+  return 'modify';
+}
+
+export function normalizeUnifiedDiffLineType(raw: unknown): 'insert' | 'delete' | 'unchanged' {
+  if (raw === 1 || raw === '1' || raw === 'UNIFIED_DIFF_LINE_TYPE_INSERT') {
+    return 'insert';
+  }
+  if (raw === 2 || raw === '2' || raw === 'UNIFIED_DIFF_LINE_TYPE_DELETE') {
+    return 'delete';
+  }
+  return 'unchanged';
+}
+
+const MAX_REVERT_DIFF_PREVIEW_LINES = 120;
+const MAX_REVERT_DIFF_PREVIEW_BYTES = 8 * 1024;
+const REVERT_DIFF_CONTEXT_LINES = 3;
+
+/**
+ * Counts insertions/deletions across ALL diff lines and compacts unchanged runs into +/-3-line
+ * unified-diff hunks bounded to <=120 lines and <=8 KiB UTF-8 per file (v1.0.10 CB-07).
+ */
+export function compactUnifiedDiffPreview(lines: DesktopRevertDiffLine[]): {
+  addedLines: number;
+  removedLines: number;
+  unifiedDiffPreview: string;
+} {
+  let addedLines = 0;
+  let removedLines = 0;
+  const changedIndices: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const t = lines[i].type;
+    if (t === 'insert') {
+      addedLines += 1;
+      changedIndices.push(i);
+    } else if (t === 'delete') {
+      removedLines += 1;
+      changedIndices.push(i);
+    }
+  }
+
+  const outLines: string[] = [];
+  let truncated = false;
+  let usedBytes = 0;
+  const pushBounded = (lineText: string): boolean => {
+    if (outLines.length >= MAX_REVERT_DIFF_PREVIEW_LINES) {
+      truncated = true;
+      return false;
+    }
+    const clean = lineText.replace(/\r?\n/g, ' ');
+    const lineBytes = Buffer.byteLength(clean, 'utf8') + 1;
+    if (usedBytes + lineBytes > MAX_REVERT_DIFF_PREVIEW_BYTES) {
+      truncated = true;
+      return false;
+    }
+    outLines.push(clean);
+    usedBytes += lineBytes;
+    return true;
+  };
+
+  const formatLine = (line: DesktopRevertDiffLine): string => {
+    const prefix = line.type === 'insert' ? '+' : line.type === 'delete' ? '-' : ' ';
+    return `${prefix}${line.text}`;
+  };
+
+  if (changedIndices.length === 0) {
+    const cap = Math.min(lines.length, 40);
+    for (let i = 0; i < cap; i++) {
+      if (!pushBounded(formatLine(lines[i]))) break;
+    }
+    if (lines.length > cap) truncated = true;
+  } else {
+    // Merge overlapping [idx - 3, idx + 3] ranges
+    const ranges: Array<[number, number]> = [];
+    for (const idx of changedIndices) {
+      const start = Math.max(0, idx - REVERT_DIFF_CONTEXT_LINES);
+      const end = Math.min(lines.length - 1, idx + REVERT_DIFF_CONTEXT_LINES);
+      if (ranges.length > 0 && start <= ranges[ranges.length - 1][1] + 1) {
+        ranges[ranges.length - 1][1] = Math.max(ranges[ranges.length - 1][1], end);
+      } else {
+        ranges.push([start, end]);
+      }
+    }
+    for (let rIdx = 0; rIdx < ranges.length; rIdx++) {
+      const [start, end] = ranges[rIdx];
+      if (rIdx > 0 || start > 0) {
+        if (!pushBounded(`@@ -${start + 1} @@`)) break;
+      }
+      let hitLimit = false;
+      for (let i = start; i <= end; i++) {
+        if (!pushBounded(formatLine(lines[i]))) {
+          hitLimit = true;
+          break;
+        }
+      }
+      if (hitLimit) break;
+    }
+    if (!truncated && ranges.length > 0 && ranges[ranges.length - 1][1] < lines.length - 1) {
+      pushBounded('...');
+    }
+  }
+
+  if (truncated) {
+    outLines.push('... (diff truncated)');
+  }
+  return {
+    addedLines,
+    removedLines,
+    unifiedDiffPreview: outLines.join('\n'),
+  };
 }
 
 export interface DesktopRequestedInteraction {
@@ -337,7 +506,8 @@ export function readCliDenyRules(cliSettingsPath?: string, userProfile?: string)
     cliSettingsPath ?? path.join(home, '.gemini', 'antigravity-cli', 'settings.json');
   if (!fs.existsSync(target)) return [];
   try {
-    const parsed = JSON.parse(fs.readFileSync(target, 'utf8')) as {
+    const rawText = fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, '').trim();
+    const parsed = JSON.parse(rawText) as {
       permissions?: { deny?: unknown };
     };
     if (!Array.isArray(parsed?.permissions?.deny)) return [];
@@ -1354,7 +1524,14 @@ export class DesktopLsClient {
       return preferred?.modelEnum;
     }
 
-    // Static fallback reverse lookup when live GetAvailableModels() hasn't populated yet
+    // v1.0.9: When the live account catalog (GetAvailableModels) is already populated, NEVER fall
+    // back to STATIC_MODEL_ENUM_MAP for models absent from this account (prevents `model unavailable`
+    // on public accounts that do not have internal models like `gemini-4-neon`).
+    if (this.modelCatalog.size > 0) {
+      return undefined;
+    }
+
+    // Static fallback reverse lookup ONLY when live GetAvailableModels() hasn't populated yet
     let fallbackMatch: string | undefined;
     for (const [enumName, entry] of Object.entries(STATIC_MODEL_ENUM_MAP)) {
       if (entry.isAlias) continue;
@@ -1392,17 +1569,18 @@ export class DesktopLsClient {
       .map(([id, name]) => ({ id, name }));
   }
 
-  async listConversations(
+  async listConversationsWithStatus(
     maxResults = 500,
     options?: { projectId?: string }
-  ): Promise<DesktopConversationSummary[]> {
+  ): Promise<DesktopListConversationsResult> {
     const ep = this.endpoint;
-    if (!ep) return [];
+    if (!ep) return { items: [], complete: false };
     const targetLimit = Math.min(Math.max(Math.trunc(maxResults), 1), 1_000);
     const out: DesktopConversationSummary[] = [];
     const seenIds = new Set<string>();
     let pageToken = '';
     const maxPages = Math.min(20, Math.max(1, Math.ceil(targetLimit / 100) + 2));
+    let complete = false;
 
     for (let page = 0; page < maxPages && out.length < targetLimit; page++) {
       const remaining = targetLimit - out.length;
@@ -1427,18 +1605,28 @@ export class DesktopLsClient {
           25_000
         );
       } catch (err) {
-        if (out.length > 0) break;
+        // CB-04: Mid-pagination error MUST return complete=false so callers never mass-prune page 2+!
+        if (out.length > 0) return { items: out, complete: false };
         throw err;
       }
-      if (res.status !== 200 || !res.json) break;
+      if (res.status !== 200 || !res.json) {
+        return { items: out, complete: false };
+      }
       const rawList = Array.isArray(res.json.conversations)
         ? (res.json.conversations as Array<Record<string, unknown>>)
         : [];
-      if (rawList.length === 0) break;
+      if (rawList.length === 0) {
+        complete = true;
+        break;
+      }
 
       let addedOnPage = 0;
+      let hitTargetCapMidPage = false;
       for (const c of rawList as unknown[]) {
-        if (out.length >= targetLimit) break;
+        if (out.length >= targetLimit) {
+          hitTargetCapMidPage = true;
+          break;
+        }
         if (!c || typeof c !== 'object' || Array.isArray(c)) continue;
         const rec = c as Record<string, unknown>;
         const id = sanitizeCascadeId(rec.id);
@@ -1470,33 +1658,79 @@ export class DesktopLsClient {
             : null;
         const annTitle = typeof ann.title === 'string' ? ann.title.trim() : '';
         const rawSummary = typeof st.summary === 'string' ? st.summary.trim() : '';
+        const hasRealTitleOrSummary = Boolean(
+          (annTitle && !isDefaultConversationTitle(annTitle)) || rawSummary
+        );
         const rawTitle =
           (annTitle && !isDefaultConversationTitle(annTitle) ? annTitle : '') ||
           rawSummary ||
           annTitle ||
           'Диалог на ноутбуке';
+        // W4 + zero Date.now() fabrication: parse both raw timestamps without inventing now()
+        const rawUpdatedMs = parseTimestampMs(st.updateTime, 0);
+        const rawCreatedMs = parseTimestampMs(meta.createTime, 0);
+        const hasExplicitTimestamp = rawCreatedMs > 0 || rawUpdatedMs > 0;
+        const createdAtMs = rawCreatedMs > 0 ? rawCreatedMs : rawUpdatedMs;
+        const updatedAtMs = rawUpdatedMs > 0 ? rawUpdatedMs : rawCreatedMs;
+        const rawStep = st.stepCount ?? rec.stepCount;
+        const stepCount =
+          typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep >= 0
+            ? Math.trunc(rawStep)
+            : null;
+        const source =
+          typeof rec.source === 'string' && rec.source.trim()
+            ? rec.source.trim()
+            : typeof meta.source === 'string' && meta.source.trim()
+              ? meta.source.trim()
+              : null;
+        const runState: 'idle' | 'running' =
+          String(st.runState || '') === 'RUN_STATE_RUNNING' ? 'running' : 'idle';
+        const isHollowTombstone = isHollowDesktopSummary({
+          hasExplicitTimestamp,
+          hasRealTitleOrSummary,
+          stepCount,
+          runState,
+        });
         out.push({
           cascadeId: id,
           title: this.redactor.redactString(rawTitle).slice(0, 64) || 'Диалог на ноутбуке',
           summary: this.redactor.redactString(rawSummary).slice(0, 200),
-          createdAtMs: parseTimestampMs(meta.createTime, Date.now()),
-          updatedAtMs: parseTimestampMs(st.updateTime, parseTimestampMs(meta.createTime, Date.now())),
-          runState: String(st.runState || '') === 'RUN_STATE_RUNNING' ? 'running' : 'idle',
+          createdAtMs,
+          updatedAtMs,
+          runState,
           workspaceUris: [],
           archived: Boolean(ann.archived),
           parentConversationId: parentId,
           projectId,
+          source,
+          stepCount,
+          hasExplicitTimestamp,
+          hasRealTitleOrSummary,
+          isHollowTombstone,
         });
       }
 
       const nextToken =
         typeof res.json.nextPageToken === 'string' ? res.json.nextPageToken.trim() : '';
-      if (!nextToken || nextToken === pageToken || addedOnPage === 0) {
+      if (!nextToken) {
+        complete = !hitTargetCapMidPage;
+        break;
+      }
+      if (nextToken === pageToken || addedOnPage === 0) {
+        complete = false;
         break;
       }
       pageToken = nextToken;
     }
-    return out;
+    return { items: out, complete };
+  }
+
+  async listConversations(
+    maxResults = 500,
+    options?: { projectId?: string }
+  ): Promise<DesktopConversationSummary[]> {
+    const res = await this.listConversationsWithStatus(maxResults, options);
+    return res.items;
   }
 
   /**
@@ -1694,6 +1928,32 @@ export class DesktopLsClient {
   }
 
   /**
+   * Permanently deletes a Desktop conversation via `/product.v1.ConversationService/DeleteConversation`
+   * (with fallback to `DeleteCascadeTrajectory` for CLI trajectories and `archiveConversation` on older LS builds).
+   */
+  async deleteConversation(conversationId: string): Promise<boolean> {
+    const ep = this.endpoint;
+    const cleanId = conversationId.trim();
+    if (!ep || !cleanId) return false;
+    try {
+      const res = await this.callUnaryOnEndpoint(
+        ep,
+        '/product.v1.ConversationService/DeleteConversation',
+        { conversationId: cleanId },
+        'x-antigravity-csrf-token',
+        8_000
+      );
+      if (res.status === 200) return true;
+    } catch {
+      // Fall through to DeleteCascadeTrajectory / archive fallback below
+    }
+    if (await this.deleteCascadeTrajectory(cleanId)) {
+      return true;
+    }
+    return this.archiveConversation(cleanId);
+  }
+
+  /**
    * Read-only lookup of a single Desktop conversation's existence, archived flag, and projectId.
    * Returns `null` if LS is disconnected or the RPC is unavailable/errored transiently.
    */
@@ -1865,6 +2125,132 @@ export class DesktopLsClient {
       'x-codeium-csrf-token',
       8_000
     );
+  }
+
+  /**
+   * 1:1 Desktop `GetRevertPreview` Connect-RPC call (v1.0.10 CB-07):
+   * - Supports `stepIndex = userStepIndex - 1` including `-1` for Prompt #1 (`userStepIndex === 0`).
+   * - Parses real Connect-JSON string enums AND numeric enums, `diff.lines` AND `diff.unifiedDiff.lines`,
+   *   and `{}` empty response cleanly, compacting diffs into bounded +/-3-line hunks.
+   */
+  async getRevertPreview(options: {
+    cascadeId: string;
+    stepIndex: number;
+    overrideConfig?: Record<string, unknown>;
+  }): Promise<DesktopRawRevertFilePreview[]> {
+    const ep = this.requireEndpoint();
+    const payload: Record<string, unknown> = {
+      cascadeId: options.cascadeId,
+      stepIndex: options.stepIndex,
+    };
+    if (options.overrideConfig) {
+      payload.overrideConfig = options.overrideConfig;
+    }
+    const res = await this.callUnaryOnEndpoint(
+      ep,
+      '/exa.language_server_pb.LanguageServerService/GetRevertPreview',
+      payload,
+      'x-codeium-csrf-token',
+      20_000
+    );
+    if (res.status !== 200) {
+      const msg =
+        (res.json && typeof res.json.message === 'string' ? res.json.message : '') ||
+        res.raw.slice(0, 300) ||
+        `HTTP ${res.status}`;
+      throw new Error(`GetRevertPreview failed (HTTP ${res.status}): ${msg}`);
+    }
+    const rawList =
+      res.json && Array.isArray(res.json.codeEditPreviews)
+        ? (res.json.codeEditPreviews as Array<Record<string, unknown>>)
+        : [];
+    const previews: DesktopRawRevertFilePreview[] = [];
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const fileUri = typeof item.fileUri === 'string' ? item.fileUri.trim() : '';
+      if (!fileUri) continue;
+      const action = normalizeRevertActionType(item.actionType);
+      const diffObj =
+        item.diff && typeof item.diff === 'object' && !Array.isArray(item.diff)
+          ? (item.diff as Record<string, unknown>)
+          : null;
+      const nestedUnified =
+        diffObj?.unifiedDiff &&
+        typeof diffObj.unifiedDiff === 'object' &&
+        !Array.isArray(diffObj.unifiedDiff)
+          ? (diffObj.unifiedDiff as Record<string, unknown>)
+          : null;
+      const rawLines = Array.isArray(diffObj?.lines)
+        ? (diffObj.lines as Array<Record<string, unknown>>)
+        : Array.isArray(nestedUnified?.lines)
+          ? (nestedUnified.lines as Array<Record<string, unknown>>)
+          : null;
+
+      if (rawLines && rawLines.length > 0) {
+        const parsedLines: DesktopRevertDiffLine[] = [];
+        for (const ln of rawLines) {
+          if (!ln || typeof ln !== 'object') continue;
+          parsedLines.push({
+            text: typeof ln.text === 'string' ? ln.text : '',
+            type: normalizeUnifiedDiffLineType(ln.type),
+          });
+        }
+        const compacted = compactUnifiedDiffPreview(parsedLines);
+        previews.push({
+          fileUri,
+          action,
+          hasDiff: true,
+          addedLines: compacted.addedLines,
+          removedLines: compacted.removedLines,
+          unifiedDiffPreview: compacted.unifiedDiffPreview,
+        });
+      } else {
+        previews.push({
+          fileUri,
+          action,
+          hasDiff: Boolean(diffObj),
+          addedLines: null,
+          removedLines: null,
+          unifiedDiffPreview: null,
+        });
+      }
+    }
+    return previews;
+  }
+
+  /**
+   * 1:1 Desktop `RevertToCascadeStep` Connect-RPC call (v1.0.10):
+   * - Sends `{ cascadeId, stepIndex, conversationOnly, overrideConfig? }` (explicitly omits `suppressErrorStep`).
+   */
+  async revertToCascadeStep(options: {
+    cascadeId: string;
+    stepIndex: number;
+    conversationOnly: boolean;
+    overrideConfig?: Record<string, unknown>;
+  }): Promise<void> {
+    const ep = this.requireEndpoint();
+    const payload: Record<string, unknown> = {
+      cascadeId: options.cascadeId,
+      stepIndex: options.stepIndex,
+      conversationOnly: Boolean(options.conversationOnly),
+    };
+    if (options.overrideConfig) {
+      payload.overrideConfig = options.overrideConfig;
+    }
+    const res = await this.callUnaryOnEndpoint(
+      ep,
+      '/exa.language_server_pb.LanguageServerService/RevertToCascadeStep',
+      payload,
+      'x-codeium-csrf-token',
+      25_000
+    );
+    if (res.status !== 200) {
+      const msg =
+        (res.json && typeof res.json.message === 'string' ? res.json.message : '') ||
+        res.raw.slice(0, 300) ||
+        `HTTP ${res.status}`;
+      throw new Error(`RevertToCascadeStep failed (HTTP ${res.status}): ${msg}`);
+    }
   }
 
   async updateConversationAnnotations(
@@ -2067,25 +2453,52 @@ export class DesktopLsClient {
               ? raw.projectId.trim()
               : null;
 
-      const createdAtMs = parseTimestampMs(
-        raw.createdTime ?? meta.createTime ?? trajMeta.createdAt,
-        Date.now()
+      // W4 + zero Date.now() fabrication (v1.0.10): parse both raw timestamps cleanly without inventing now()
+      const rawCreated = raw.createdTime ?? meta.createTime ?? trajMeta.createdAt;
+      const rawUpdated = raw.lastModifiedTime ?? st.updateTime ?? raw.updatedAt;
+      const rawCreatedMs = parseTimestampMs(rawCreated, 0);
+      const rawUpdatedMs = parseTimestampMs(rawUpdated, 0);
+      const hasExplicitTimestamp = rawCreatedMs > 0 || rawUpdatedMs > 0;
+      const createdAtMs = rawCreatedMs > 0 ? rawCreatedMs : rawUpdatedMs;
+      const updatedAtMs = rawUpdatedMs > 0 ? rawUpdatedMs : rawCreatedMs;
+      const hasRealTitleOrSummary = Boolean(
+        (annTitle && !isDefaultConversationTitle(annTitle)) || rawSummary
       );
+      const rawStep = raw.stepCount ?? st.stepCount;
+      const stepCount =
+        typeof rawStep === 'number' && Number.isFinite(rawStep) && rawStep >= 0
+          ? Math.trunc(rawStep)
+          : null;
+      const source =
+        typeof raw.source === 'string' && raw.source.trim()
+          ? raw.source.trim()
+          : typeof meta.source === 'string' && meta.source.trim()
+            ? meta.source.trim()
+            : null;
+      const runState: 'idle' | 'running' = isRunning ? 'running' : 'idle';
+      const isHollowTombstone = isHollowDesktopSummary({
+        hasExplicitTimestamp,
+        hasRealTitleOrSummary,
+        stepCount,
+        runState,
+      });
       seen.add(cascadeId);
       out.push({
         cascadeId,
         title: this.redactor.redactString(rawTitle).slice(0, 64) || 'Диалог на ноутбуке',
         summary: this.redactor.redactString(rawSummary).slice(0, 200),
         createdAtMs,
-        updatedAtMs: parseTimestampMs(
-          raw.lastModifiedTime ?? st.updateTime ?? raw.updatedAt ?? raw.createdTime ?? meta.createTime ?? trajMeta.createdAt,
-          createdAtMs
-        ),
-        runState: isRunning ? 'running' : 'idle',
+        updatedAtMs,
+        runState,
         workspaceUris: uris,
         archived: Boolean(ann.archived ?? raw.archived),
         parentConversationId: parentId,
         projectId,
+        source,
+        stepCount,
+        hasExplicitTimestamp,
+        hasRealTitleOrSummary,
+        isHollowTombstone,
       });
     };
 

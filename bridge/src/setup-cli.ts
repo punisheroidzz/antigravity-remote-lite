@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import QRCode from 'qrcode';
 import { BRIDGE_VERSION, loadBridgeConfig } from './config.js';
 import { validateAccessPasswordStrength } from './e2ee.js';
@@ -37,6 +37,8 @@ export interface SetupCardDataResponse {
   activeV2Count: number;
   hasPassword: boolean;
   lanReady: boolean;
+  lanPort?: number;
+  lanRendezvousPort?: number;
   tunnelReady: boolean;
   locatorUri: string | null;
   discoveryStatus?: string;
@@ -52,7 +54,22 @@ export interface SetupCardDataResponse {
     agyAvailable: boolean;
     mode: 'live_desktop' | 'cli_ready' | 'not_detected';
   };
+  allowRemoteAuto?: boolean;
+  allowRemoteTurbo?: boolean;
   devices: SetupCardDeviceDto[];
+}
+
+export interface LanFirewallStatus {
+  allowed: boolean;
+  networkCategory: string;
+  ruleCount: number;
+  checked: boolean;
+}
+
+export interface FirewallEnableResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
 }
 
 export interface SetupCliFlags {
@@ -70,6 +87,10 @@ export interface SetupCliDeps {
   passwordReader?: (promptText: string) => Promise<string | null>;
   qrRenderer?: (setupUri: string) => Promise<string>;
   pollIntervalMs?: number;
+  initialTunnelWaitMs?: number;
+  initialTunnelPollMs?: number;
+  firewallChecker?: (lanPort: number) => Promise<LanFirewallStatus>;
+  firewallEnabler?: (lanPort: number, rendezvousPort: number) => Promise<FirewallEnableResult>;
   installRootDir?: string;
   allowPcUpdateInTest?: boolean;
 }
@@ -217,91 +238,262 @@ export async function readMaskedPassword(
   });
 }
 
+export function validatePortInt(port: unknown, min: number, max = 65535): number {
+  if (typeof port !== 'number' || !Number.isInteger(port) || port < min || port > max) {
+    throw new Error(`Invalid port number: expected integer in ${min}..${max}.`);
+  }
+  return port;
+}
+
+/**
+ * Non-admin Windows Defender Firewall status probe for Direct LAN Wi-Fi (v1.0.10 CB-02).
+ * Uses env-var parameter passing (`ARL_FW_TCP`) with zero shell interpolation.
+ */
+export async function checkLanFirewallStatus(
+  lanPort: number,
+  options?: { allowInTest?: boolean; spawnImpl?: typeof spawn }
+): Promise<LanFirewallStatus> {
+  const safePort = validatePortInt(lanPort, 1, 65535);
+  if (!options?.spawnImpl && !options?.allowInTest && isAutomatedTestEnvironment()) {
+    return { allowed: false, networkCategory: 'Test', ruleCount: 0, checked: false };
+  }
+  if (!options?.spawnImpl && process.platform !== 'win32') {
+    return { allowed: false, networkCategory: 'NonWindows', ruleCount: 0, checked: false };
+  }
+  const spawnFn = options?.spawnImpl ?? spawn;
+  const psScript = [
+    "$ErrorActionPreference = 'SilentlyContinue';",
+    '$port = [string]$env:ARL_FW_TCP;',
+    '$cats = @(Get-NetConnectionProfile | Select-Object -ExpandProperty NetworkCategory | ForEach-Object { [string]$_ } | Sort-Object -Unique);',
+    "$catStr = if ($cats.Count -gt 0) { $cats -join ',' } else { 'Public' };",
+    "$rules = @(Get-NetFirewallRule -Direction Inbound -Action Allow -Enabled True | Where-Object { $_.DisplayName -like 'Antigravity Remote Lite Bridge*' });",
+    '$matched = 0;',
+    'foreach ($r in $rules) {',
+    '  $pf = Get-NetFirewallPortFilter -AssociatedNetFirewallRule $r;',
+    '  $af = Get-NetFirewallAddressFilter -AssociatedNetFirewallRule $r;',
+    '  $protoOk = ($pf.Protocol -eq "TCP" -or $pf.Protocol -eq "Any");',
+    '  $portOk = ($pf.LocalPort -contains $port -or $pf.LocalPort -eq $port -or $pf.LocalPort -eq "Any");',
+    '  $addrOk = ($af.RemoteAddress -contains "LocalSubnet" -or $af.RemoteAddress -eq "LocalSubnet" -or $af.RemoteAddress -eq "Any");',
+    '  $prof = [string]$r.Profile;',
+    '  $profOk = ($prof -match "Any");',
+    '  if (-not $profOk) {',
+    '    $profOk = $true;',
+    '    foreach ($c in $cats) {',
+    '      $need = if ($c -eq "DomainAuthenticated") { "Domain" } else { $c };',
+    '      if ($prof -notmatch $need) { $profOk = $false; break }',
+    '    }',
+    '  }',
+    '  if ($protoOk -and $portOk -and $addrOk -and $profOk) { $matched++ }',
+    '}',
+    'Write-Output (@{ allowed = ($matched -gt 0); networkCategory = $catStr; ruleCount = $rules.Count; checked = $true } | ConvertTo-Json -Compress)',
+  ].join(' ');
+
+  return new Promise<LanFirewallStatus>((resolve) => {
+    let stdoutBuf = '';
+    const child = spawnFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psScript],
+      {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        env: { ...process.env, ARL_FW_TCP: String(safePort) },
+      }
+    );
+    const timer = setTimeout(() => {
+      try {
+        child.kill();
+      } catch {}
+      resolve({ allowed: false, networkCategory: 'Unknown', ruleCount: 0, checked: false });
+    }, 12_000);
+    timer.unref?.();
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      stdoutBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    });
+    child.once('error', () => {
+      clearTimeout(timer);
+      resolve({ allowed: false, networkCategory: 'Unknown', ruleCount: 0, checked: false });
+    });
+    child.once('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolve({ allowed: false, networkCategory: 'Unknown', ruleCount: 0, checked: false });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(stdoutBuf.trim()) as Partial<LanFirewallStatus>;
+        resolve({
+          allowed: Boolean(parsed.allowed),
+          networkCategory: typeof parsed.networkCategory === 'string' ? parsed.networkCategory : 'Unknown',
+          ruleCount: typeof parsed.ruleCount === 'number' ? parsed.ruleCount : 0,
+          checked: Boolean(parsed.checked),
+        });
+      } catch {
+        resolve({ allowed: false, networkCategory: 'Unknown', ruleCount: 0, checked: false });
+      }
+    });
+  });
+}
+
+/**
+ * Elevates `scripts/enable-lan-firewall.ps1` via UAC (`-Verb RunAs`) using strictly validated
+ * environment variables (`ARL_FW_SCRIPT`, `ARL_FW_TCP`, `ARL_FW_UDP`) — zero shell interpolation
+ * even on paths containing quotes, spaces, or Cyrillic characters (v1.0.10 CB-02).
+ */
+export async function enableLanFirewallRules(
+  lanPort: number,
+  rendezvousPort: number,
+  options?: { scriptPath?: string; allowInTest?: boolean; spawnImpl?: typeof spawn }
+): Promise<FirewallEnableResult> {
+  const safeTcp = validatePortInt(lanPort, 1, 65535);
+  const safeUdp = validatePortInt(rendezvousPort, 0, 65535);
+  if (!options?.spawnImpl && !options?.allowInTest && isAutomatedTestEnvironment()) {
+    return { ok: false, error: 'Firewall UAC elevation is disabled in automated tests.' };
+  }
+  if (!options?.spawnImpl && process.platform !== 'win32') {
+    return { ok: false, error: 'Windows Firewall helper is only available on Windows.' };
+  }
+  const scriptPath =
+    options?.scriptPath ??
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'enable-lan-firewall.ps1');
+  if (/["\r\n]/.test(scriptPath)) {
+    return { ok: false, error: 'Firewall helper script path contains invalid characters.' };
+  }
+  if (!options?.spawnImpl && !fs.existsSync(scriptPath)) {
+    return { ok: false, error: 'Firewall helper script (enable-lan-firewall.ps1) not found.' };
+  }
+
+  const spawnFn = options?.spawnImpl ?? spawn;
+  // RT-V1010-02: Quote $env:ARL_FW_SCRIPT with [char]34 so PowerShell 5.1 Start-Process -ArgumentList
+  // never splits install paths containing spaces (fixes spaced-path crash & CWE-428 elevated .ps1 hijack).
+  const psCommand =
+    "try { $q = [char]34; $s = $env:ARL_FW_SCRIPT; if (-not $s -or $s.IndexOf($q) -ge 0) { exit 2 }; $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',($q + $s + $q),'-LanPort',$env:ARL_FW_TCP,'-RendezvousPort',$env:ARL_FW_UDP); exit $p.ExitCode } catch { if ($_.Exception.Message -match 'canceled|cancelled|1223') { exit 1223 }; Write-Error $_.Exception.Message; exit 1 }";
+
+  return new Promise<FirewallEnableResult>((resolve) => {
+    let stderrBuf = '';
+    const child = spawnFn(
+      'powershell.exe',
+      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCommand],
+      {
+        shell: false,
+        windowsHide: true,
+        stdio: ['ignore', 'ignore', 'pipe'],
+        env: {
+          ...process.env,
+          ARL_FW_SCRIPT: scriptPath,
+          ARL_FW_TCP: String(safeTcp),
+          ARL_FW_UDP: String(safeUdp),
+        },
+      }
+    );
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      stderrBuf += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+    });
+    child.once('error', (err) => {
+      resolve({ ok: false, error: err.message });
+    });
+    child.once('close', (code) => {
+      if (code === 0) {
+        resolve({ ok: true });
+      } else if (code === 1223 || /cancel/i.test(stderrBuf)) {
+        resolve({ ok: false, cancelled: true });
+      } else {
+        resolve({
+          ok: false,
+          error: stderrBuf.trim().split(/\r?\n/)[0]?.slice(0, 120) || `Exit code ${code ?? 'unknown'}`,
+        });
+      }
+    });
+  });
+}
+
 export function formatSetupScreen(
   data: SetupCardDataResponse,
   qrText: string,
-  options?: { notice?: string; interactive?: boolean; nowMs?: number }
+  options?: {
+    notice?: string;
+    interactive?: boolean;
+    nowMs?: number;
+    firewallStatus?: LanFirewallStatus | null;
+  }
 ): string {
   const now = options?.nowMs ?? Date.now();
   const remainingMin =
     data.enrollmentWindowExpiresAt > now
       ? Math.max(1, Math.ceil((data.enrollmentWindowExpiresAt - now) / 60_000))
       : 0;
-  const enrollmentStatus = data.keepEnrollmentAlwaysOpen
+  const enrollmentShort = data.keepEnrollmentAlwaysOpen
     ? 'Always open'
     : data.enrollmentOpen
       ? remainingMin > 0
-        ? `Open (${remainingMin} min)`
-        : 'Open (first device)'
+        ? `Open ${remainingMin}m`
+        : 'Open'
       : 'Locked';
 
+  const pcName = (data.serverName || 'Antigravity-PC').slice(0, 20);
   const agStatus = data.antigravityStatus;
-  const agLine = agStatus
+  const agShort = agStatus
     ? agStatus.desktopConnected
-      ? `● Desktop connected${agStatus.desktopLsVersion ? ` (${agStatus.desktopLsVersion})` : ''}`
+      ? `● Desktop${agStatus.desktopLsVersion ? ` ${agStatus.desktopLsVersion}` : ''}`
       : agStatus.agyAvailable
-        ? '● CLI ready (open Antigravity Desktop for live sync)'
-        : '○ Not detected (open Antigravity Desktop or install agy CLI)'
-    : null;
-  const syncLine =
+        ? '● CLI ready'
+        : '○ Offline'
+    : '● Ready';
+
+  const fw = options?.firewallStatus;
+  const fwTag = fw?.checked ? (fw.allowed ? 'FW: ● OK' : 'FW: ⚠ [F]') : '';
+  const lanPart = `${data.lanReady ? '● Ready' : '○ Wait'}${fwTag ? ` (${fwTag})` : ''}`;
+  const remotePart = data.tunnelReady ? '● Ready' : '○ Wait';
+  const syncPart =
     data.discoveryStatus === 'static_tunnel'
-      ? '● Static tunnel'
+      ? 'Static'
       : data.discoveryStatus === 'gist_ready'
         ? data.relayStatus?.enabled
-          ? `● Relays (${data.relayStatus.acceptedRelays}/${data.relayStatus.configuredRelays}) + Gist`
-          : '● GitHub Gist active'
+          ? `Relays ${data.relayStatus.acceptedRelays}/${data.relayStatus.configuredRelays}+Gist`
+          : 'Gist'
         : data.relayStatus?.enabled
-          ? `● Built-in relays (${data.relayStatus.acceptedRelays}/${data.relayStatus.configuredRelays})`
-          : null;
+          ? `Relays ${data.relayStatus.acceptedRelays}/${data.relayStatus.configuredRelays}`
+          : 'LAN';
+
+  const turboEnabled = Boolean(data.allowRemoteTurbo || data.allowRemoteAuto);
+  const pwdPart = data.hasPassword ? '● Configured' : '○ Off';
+  const bar = '============================================================================';
+  const sep = '----------------------------------------------------------------------------';
 
   const lines: string[] = [
-    '',
-    '========================================================================',
+    bar,
     `  Antigravity Remote Lite v${BRIDGE_VERSION} — PC Setup Wizard`,
-    '========================================================================',
-    `  Server name     : ${data.serverName}`,
-    '  Bridge service  : ● Running',
-    ...(agLine ? [`  Antigravity     : ${agLine}`] : []),
-    `  Direct LAN TLS  : ${data.lanReady ? '● Ready' : '○ Starting…'}`,
-    `  Remote relay    : ${data.tunnelReady ? '● Ready' : '○ Starting…'}`,
-    ...(syncLine ? [`  Cross-reboot    : ${syncLine}`] : []),
-    `  Access password : ${data.hasPassword ? '● Configured' : '○ Not set (optional)'}`,
-    `  Paired devices  : ${data.activeV2Count} / ${data.maxPairedDevices}`,
-    `  Enrollment      : ${enrollmentStatus} (keyId=${data.keyId})`,
-    '------------------------------------------------------------------------',
-    '  Scan this QR code in Antigravity Remote Lite on your Android phone:',
-    '',
+    sep,
+    `  PC: ${pcName} | Bridge: ● Running | AG: ${agShort}`,
+    `  LAN TLS: ${lanPart} | Remote: ${remotePart} | ${syncPart}`,
+    `  Remote Auto/Trb: ${turboEnabled ? '● ON' : '○ OFF'} | Pwd: ${pwdPart} | Paired: ${data.activeV2Count}/${data.maxPairedDevices} | ${enrollmentShort}`,
+    sep,
+    '  Scan in Antigravity Remote Lite on Android (keys stay in RAM only):',
     qrText.trimEnd(),
-    '',
-    '  Security: pairing keys stay in memory only and are never saved to disk.',
-    '------------------------------------------------------------------------',
+    sep,
   ];
 
   if (options?.interactive) {
-    const primaryActions = [
-      '[C] Copy pairing link',
-      '[R] Refresh QR',
-      '[D] Unpair devices',
+    const row1 = '  [C] Copy link  [R] Refresh QR  [F] Wi-Fi Firewall  [D] Unpair all';
+    const row2Parts = [
+      '[P] Password',
+      `[T] Auto/Turbo: ${turboEnabled ? 'ON' : 'OFF'}`,
+      ...(data.locatorUri ? ['[L] Locator'] : []),
+      '[U] Update',
+      '[Q] Quit',
     ];
-    const secondaryActions = [
-      '[P] Set password',
-      ...(data.locatorUri ? ['[L] Copy locator code'] : []),
-      '[U] Check updates',
-      '[Q] Close window',
-    ];
-    lines.push(`  ${primaryActions.join('   ')}`);
-    lines.push(`  ${secondaryActions.join('   ')}`);
+    lines.push(row1);
+    lines.push(`  ${row2Parts.join('  ')}`);
   } else {
-    lines.push('  Run `npm run setup` or `Start-Remote-Lite.cmd` in a terminal for hotkeys.');
+    lines.push('  Run `Start-Remote-Lite.cmd` or `npm run setup` in a terminal for hotkeys.');
   }
 
   if (options?.notice) {
-    lines.push('');
-    lines.push(`  ${options.notice}`);
+    const cleanNotice = options.notice.replace(/[\r\n]+/g, ' ').trim();
+    lines.push(`  ${cleanNotice}`);
   }
-  lines.push('========================================================================');
-  lines.push('');
-  return lines.join('\n');
+  lines.push(bar);
+  return `${lines.join('\n')}\n`;
 }
 
 async function fetchSetupCard(
@@ -385,7 +577,7 @@ async function postSetPassword(
   baseUrl: string,
   secret: string,
   password: string
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; locatorRotated?: boolean }> {
   const resp = await fetchImpl(`${baseUrl}/admin/auth/set-password`, {
     method: 'POST',
     headers: {
@@ -394,11 +586,45 @@ async function postSetPassword(
     },
     body: JSON.stringify({ password }),
   });
-  const body = (await resp.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+  const body = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean;
+    error?: string;
+    locatorRotated?: boolean;
+  };
   if (!resp.ok || !body.ok) {
     return { ok: false, error: body.error || `HTTP ${resp.status}` };
   }
-  return { ok: true };
+  return { ok: true, locatorRotated: Boolean(body.locatorRotated) };
+}
+
+async function postToggleRemotePolicy(
+  fetchImpl: typeof fetch,
+  baseUrl: string,
+  secret: string,
+  enabled: boolean
+): Promise<{ ok: boolean; allowRemoteAuto?: boolean; allowRemoteTurbo?: boolean; error?: string }> {
+  const resp = await fetchImpl(`${baseUrl}/admin/remote-policy`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Bridge-Admin': secret,
+    },
+    body: JSON.stringify({ allowRemoteAuto: enabled, allowRemoteTurbo: enabled }),
+  });
+  const body = (await resp.json().catch(() => ({}))) as {
+    ok?: boolean;
+    allowRemoteAuto?: boolean;
+    allowRemoteTurbo?: boolean;
+    error?: string;
+  };
+  if (!resp.ok || !body.ok) {
+    return { ok: false, error: body.error || `HTTP ${resp.status}` };
+  }
+  return {
+    ok: true,
+    allowRemoteAuto: Boolean(body.allowRemoteAuto),
+    allowRemoteTurbo: Boolean(body.allowRemoteTurbo),
+  };
 }
 
 async function defaultRenderQr(setupUri: string): Promise<string> {
@@ -424,6 +650,10 @@ export async function runSetupCli(
   const passwordReader =
     deps?.passwordReader ?? ((promptText: string) => readMaskedPassword(promptText, { stdin, stdout }));
   const qrRenderer = deps?.qrRenderer ?? defaultRenderQr;
+  const firewallChecker = deps?.firewallChecker ?? ((port: number) => checkLanFirewallStatus(port));
+  const firewallEnabler =
+    deps?.firewallEnabler ??
+    ((lanPort: number, rPort: number) => enableLanFirewallRules(lanPort, rPort));
 
   const adminFile = resolveAdminJsonPath({
     configPath: flags.configPath,
@@ -440,16 +670,85 @@ export async function runSetupCli(
   let adminSecret = initialAdmin.secret;
 
   let currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'open');
+  let firewallStatus: LanFirewallStatus | null = null;
+  try {
+    firewallStatus = await firewallChecker(currentData.lanPort ?? 8443);
+  } catch {
+    firewallStatus = null;
+  }
+
+  const pollIntervalMs =
+    deps?.pollIntervalMs !== undefined
+      ? deps.pollIntervalMs
+      : deps?.fetchImpl
+        ? 0
+        : 2_500;
+  const initialTunnelWaitMs =
+    deps?.initialTunnelWaitMs !== undefined
+      ? deps.initialTunnelWaitMs
+      : !interactive || pollIntervalMs === 0 || isAutomatedTestEnvironment()
+        ? 0
+        : 8_000;
+  const initialTunnelPollMs = Math.max(20, deps?.initialTunnelPollMs ?? 1_000);
+
+  let initialNotice: string | undefined;
+  if (interactive && !currentData.tunnelReady && initialTunnelWaitMs > 0) {
+    const waitSec = Math.max(1, Math.ceil(initialTunnelWaitMs / 1_000));
+    stdout.write(`Preparing encrypted tunnel & local Wi-Fi (up to ${waitSec}s)...\n`);
+    const deadline = Date.now() + initialTunnelWaitMs;
+    let abortedEarly = false;
+    const wasRawWait = Boolean(stdin.isRaw);
+    const onWaitKey = (chunk: Buffer | string) => {
+      const s = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      if (s.includes('\u0003') || s.toLowerCase().includes('q')) {
+        abortedEarly = true;
+      }
+    };
+    if (typeof stdin.setRawMode === 'function') {
+      try {
+        stdin.setRawMode(true);
+      } catch {}
+    }
+    stdin.resume?.();
+    stdin.on('data', onWaitKey);
+    try {
+      while (!currentData.tunnelReady && !abortedEarly && Date.now() < deadline) {
+        const sleepMs = Math.min(initialTunnelPollMs, Math.max(1, deadline - Date.now()));
+        await new Promise((r) => setTimeout(r, sleepMs));
+        if (abortedEarly) break;
+        try {
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
+        } catch {}
+      }
+    } finally {
+      stdin.off('data', onWaitKey);
+      if (typeof stdin.setRawMode === 'function') {
+        try {
+          stdin.setRawMode(wasRawWait);
+        } catch {}
+      }
+    }
+    if (abortedEarly) {
+      stdin.pause?.();
+      stdout.write('\nWizard closed. Antigravity Remote Lite Bridge keeps running in the background.\n');
+      return;
+    }
+    if (!currentData.tunnelReady) {
+      initialNotice = '⚠ Remote tunnel offline/blocked — LAN QR ready. Press [F] for Wi-Fi.';
+    }
+  }
+
   let currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
 
   const render = (notice?: string) => {
     if (interactive) {
-      stdout.write('\u001b[2J\u001b[H');
+      // v1.0.10 (CB-01): Clear scrollback buffer (\x1b[3J) + viewport (\x1b[2J) + home (\x1b[H)
+      stdout.write('\u001b[3J\u001b[2J\u001b[H');
     }
-    stdout.write(formatSetupScreen(currentData, currentQr, { notice, interactive }));
+    stdout.write(formatSetupScreen(currentData, currentQr, { notice, interactive, firewallStatus }));
   };
 
-  render();
+  render(initialNotice);
 
   if (!interactive) {
     return;
@@ -463,12 +762,6 @@ export async function runSetupCli(
     let consecutivePollFailures = 0;
     let pendingUnpairConfirmUntil = 0;
     const wasRaw = Boolean(stdin.isRaw);
-    const pollIntervalMs =
-      deps?.pollIntervalMs !== undefined
-        ? deps.pollIntervalMs
-        : deps?.fetchImpl
-          ? 0
-          : 2_500;
 
     const setRaw = (enabled: boolean) => {
       if (typeof stdin.setRawMode === 'function') {
@@ -488,21 +781,23 @@ export async function runSetupCli(
             const next = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
             consecutivePollFailures = 0;
             if (busy || finished) return;
-            const changed =
-              next.lanReady !== currentData.lanReady ||
-              next.tunnelReady !== currentData.tunnelReady ||
+            // v1.0.10 (CB-01): Strictly suppress QR redraws on telemetry churn (acceptedRelays/antigravityStatus)
+            const qrChanged = next.setupUri !== currentData.setupUri;
+            const materialChanged =
+              qrChanged ||
+              next.enrollmentOpen !== currentData.enrollmentOpen ||
               next.activeV2Count !== currentData.activeV2Count ||
               next.hasPassword !== currentData.hasPassword ||
-              next.enrollmentOpen !== currentData.enrollmentOpen ||
-              next.locatorUri !== currentData.locatorUri ||
-              next.setupUri !== currentData.setupUri ||
-              next.relayStatus?.acceptedRelays !== currentData.relayStatus?.acceptedRelays ||
-              next.antigravityStatus?.mode !== currentData.antigravityStatus?.mode;
-            if (changed) {
-              const becameReady = !currentData.tunnelReady && next.tunnelReady;
-              const pairedDelta = next.activeV2Count > currentData.activeV2Count;
-              currentData = next;
-              currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+              next.allowRemoteAuto !== currentData.allowRemoteAuto ||
+              next.allowRemoteTurbo !== currentData.allowRemoteTurbo;
+            const becameReady = !currentData.tunnelReady && next.tunnelReady;
+            const pairedDelta = next.activeV2Count > currentData.activeV2Count;
+            // Always update currentData silently so [C]/[L] copy fresh values without jumping the QR!
+            currentData = next;
+            if (materialChanged) {
+              if (qrChanged) {
+                currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+              }
               if (!busy && !finished) {
                 const autoNotice = pairedDelta
                   ? '✓ Phone paired! Connection active.'
@@ -602,6 +897,28 @@ export async function runSetupCli(
         return;
       }
 
+      if (key === 'f') {
+        const tcpPort = currentData.lanPort ?? 8443;
+        const udpPort = currentData.lanRendezvousPort ?? 41927;
+        render('Opening Windows Firewall prompt (LocalSubnet TCP+UDP only)...');
+        try {
+          const res = await firewallEnabler(tcpPort, udpPort);
+          try {
+            firewallStatus = await firewallChecker(tcpPort);
+          } catch {}
+          if (res.ok) {
+            render(`✓ Wi-Fi Firewall enabled (LocalSubnet TCP ${tcpPort}${udpPort > 0 ? ` + UDP ${udpPort}` : ''}).`);
+          } else if (res.cancelled) {
+            render('⚠ Firewall setup cancelled (UAC declined).');
+          } else {
+            render(`✗ Firewall setup failed: ${res.error ?? 'Unknown error'}`);
+          }
+        } catch (err) {
+          render(`✗ Firewall setup failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
       if (key === 'd') {
         // W4 / BRG-11: Require 2-press confirmation within 3 seconds so accidental keypresses never wipe paired phones
         if (now > pendingUnpairConfirmUntil) {
@@ -693,6 +1010,28 @@ export async function runSetupCli(
         return;
       }
 
+      if (key === 't') {
+        const currentlyOn = Boolean(currentData.allowRemoteTurbo || currentData.allowRemoteAuto);
+        const targetState = !currentlyOn;
+        try {
+          const res = await postToggleRemotePolicy(fetchImpl, baseUrl, adminSecret, targetState);
+          if (!res.ok) {
+            render(`✗ Failed to change Remote Auto/Turbo: ${res.error ?? 'Unknown error'}`);
+            return;
+          }
+          currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
+          currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
+          render(
+            res.allowRemoteTurbo || res.allowRemoteAuto
+              ? '✓ Remote Auto/Turbo ENABLED (saved to bridge.config.local.json).'
+              : '✓ Remote Auto/Turbo LOCKED (saved to bridge.config.local.json).'
+          );
+        } catch (err) {
+          render(`✗ Remote Auto/Turbo toggle failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
       if (key === 'p') {
         stdin.off('data', onData);
         setRaw(false);
@@ -726,9 +1065,15 @@ export async function runSetupCli(
           currentData = await fetchSetupCard(fetchImpl, baseUrl, adminSecret, 'poll');
           currentQr = currentData.setupUri ? await qrRenderer(currentData.setupUri) : '(QR unavailable)';
           const hint = currentData.locatorUri
-            ? ' Press [L] to copy your locator code for public APK password login.'
+            ? res.locatorRotated
+              ? ' Press [L] to copy your NEW locator code for password login.'
+              : ' Press [L] to copy your locator code for public APK password login.'
             : '';
-          render(`✓ Access password saved (protected by Windows DPAPI).${hint}`);
+          render(
+            res.locatorRotated
+              ? `✓ Access password updated & locator key rotated (protected by Windows DPAPI).${hint}`
+              : `✓ Access password saved (protected by Windows DPAPI).${hint}`
+          );
         } catch (err) {
           render(`✗ Password setup failed: ${(err as Error).message}`);
         } finally {

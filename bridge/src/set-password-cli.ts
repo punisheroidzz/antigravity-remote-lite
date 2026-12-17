@@ -167,11 +167,17 @@ export async function runSetPasswordCli(argv = process.argv.slice(2)): Promise<v
 
   try {
     if (flags.clear) {
-      identity.clearAccessPassword();
+      const cleared = identity.clearAccessPassword();
       storage.resetPasswordLoginLockState();
-      storage.appendAudit('auth.v3_password_cleared', 'operator-cli', 'Password cleared via CLI');
+      storage.appendAudit(
+        'auth.v3_password_cleared',
+        'operator-cli',
+        `Password cleared via CLI locatorRotated=${cleared.locatorRotated}`
+      );
       await notifyRunningBridgeReload(targetDataDir);
-      console.log('✓ Пароль доступа очищен.');
+      console.log(
+        '✓ Пароль доступа очищен, ключ локатора (kLoc) перевыпущен. Старые коды arl-loc:// и встроенные в персональный APK бандлы локатора больше не действительны; уже подключённые телефоны продолжают работать.'
+      );
       return;
     }
 
@@ -208,19 +214,24 @@ export async function runSetPasswordCli(argv = process.argv.slice(2)): Promise<v
     }
 
     console.log('Сохранение и криптографическая защита (PBKDF2 600 000 + DPAPI)...');
-    const saved = identity.setAccessPassword(chosenPassword);
+    const hadPassword = identity.hasAccessPassword();
+    const saved = identity.setAccessPassword(chosenPassword, {
+      rotateLocatorKey: hadPassword,
+    });
     storage.resetPasswordLoginLockState();
     storage.appendAudit(
       'auth.v3_password_set',
       'operator-cli',
-      `kdfIter=${saved.kdfIter}`
+      `kdfIter=${saved.kdfIter} locatorRotated=${saved.locatorRotated}`
     );
     const reloaded = await notifyRunningBridgeReload(targetDataDir);
     if (reloaded) {
       console.log('✓ Запущенный Bridge подхватил новый пароль без перезапуска.');
     }
     console.log(
-      '✓ Пароль доступа сохранён (защищён Windows DPAPI). Откройте Setup Wizard (Start-Remote-Lite.cmd) и нажмите [L], чтобы скопировать код-локатор для входа на телефоне.'
+      saved.locatorRotated
+        ? '✓ Пароль доступа обновлён, ключ локатора перевыпущен (защищено Windows DPAPI). Откройте Start-Remote-Lite.cmd и нажмите [L], чтобы скопировать новый код-локатор.'
+        : '✓ Пароль доступа сохранён (защищён Windows DPAPI). Откройте Setup Wizard (Start-Remote-Lite.cmd) и нажмите [L], чтобы скопировать код-локатор для входа на телефоне.'
     );
   } finally {
     storage.close();

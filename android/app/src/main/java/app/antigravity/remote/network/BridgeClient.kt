@@ -35,6 +35,10 @@ import app.antigravity.remote.data.LoginV3InitResponseDto
 import app.antigravity.remote.data.PairRequestDto
 import app.antigravity.remote.data.PairResponseDto
 import app.antigravity.remote.data.PermRespondFrame
+import app.antigravity.remote.data.RevertExecuteRequestDto
+import app.antigravity.remote.data.RevertExecuteResponseDto
+import app.antigravity.remote.data.RevertPreviewRequestDto
+import app.antigravity.remote.data.RevertPreviewResponseDto
 import app.antigravity.remote.data.SetupUriV2Payload
 import app.antigravity.remote.data.WindowCloseFrame
 import app.antigravity.remote.data.WindowSelectFrame
@@ -57,7 +61,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -66,6 +72,7 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonPrimitive
@@ -74,6 +81,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -104,6 +113,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.net.ssl.SSLException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -619,10 +630,17 @@ class BridgeClient(
     ): Pair<Int, String> {
         val fullUrl = "${baseUrl.trimEnd('/')}$path"
         val isLanTarget = !cfg.lanUrl.isNullOrBlank() && baseUrl.trimEnd('/') == cfg.lanUrl.trimEnd('/')
-        val client = restClientForUrl(baseUrl, cfg, readTimeoutSec = readTimeoutSec).let { base ->
-            if (isLanTarget) base.newBuilder().connectTimeout(LAN_RACE_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS).build()
-            else base
-        }
+        // RT-V1010-06: Disable OkHttp automatic transport retries on single-endpoint mutating requests
+        // (e.g., POST /revert) so a transient post-processing socket drop can never replay the mutation.
+        val client = restClientForUrl(baseUrl, cfg, readTimeoutSec = readTimeoutSec)
+            .newBuilder()
+            .retryOnConnectionFailure(false)
+            .apply {
+                if (isLanTarget) {
+                    connectTimeout(LAN_RACE_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+                }
+            }
+            .build()
 
         for (attempt in 0..1) {
             val (req, _) = buildSignedRequest(
@@ -637,10 +655,11 @@ class BridgeClient(
                 val authErr = resp.header("X-ARL-Auth-Error")?.trim()?.lowercase()
 
                 if (cfg.isV2 && resp.code == 401 && attempt == 0) {
-                    val transientSkew = authErr == null ||
+                    // RT-V1010-06: Only re-sign on pre-execution clock/epoch errors; NEVER auto-resign
+                    // on `nonce_replay` (which could indicate an earlier attempt already reached the server).
+                    val preExecutionSkew =
                         authErr == "epoch_reset" ||
-                        authErr == "timestamp_skew" ||
-                        authErr == "nonce_replay"
+                        authErr == "timestamp_skew"
                     val withinClamp = applyClampedDateSkewFrom401(resp)
                     if (!withinClamp) {
                         throw TerminalEndpointException(
@@ -650,7 +669,7 @@ class BridgeClient(
                             )
                         )
                     }
-                    if (transientSkew) {
+                    if (preExecutionSkew) {
                         return@use null
                     }
                 }
@@ -1668,6 +1687,19 @@ class BridgeClient(
     // v2 Zero-Timer Cryptographic Enrollment (Section D)
     // =========================================================================
 
+    private suspend fun Call.executeCancellable(): Response = suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { runCatching { cancel() } }
+        enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) cont.resume(response) else response.close()
+            }
+        })
+    }
+
     suspend fun enrollV2(
         setup: SetupUriV2Payload,
         deviceName: String,
@@ -1684,7 +1716,9 @@ class BridgeClient(
             val hasWifi = wifiNetwork != null
             val candidates = LinkedHashMap<String, Pair<String?, Boolean>>() // url -> (spkiPin, isRemote)
             val lanHint = setup.lanHint
-            if (lanHint != null && (hasWifi || isLoopbackBaseUrl(lanHint) || setup.remoteHint == null)) {
+            // A6: On pure cellular without remoteHint, defer RFC1918 lanHint until after bootstrap passes
+            val deferLanHint = lanHint != null && !hasWifi && !isLoopbackBaseUrl(lanHint) && setup.remoteHint == null
+            if (lanHint != null && !deferLanHint) {
                 candidates[lanHint] = (setup.lanSpkiSha256 to false)
             }
             setup.remoteHint?.let { candidates[it] = (null to true) }
@@ -1745,7 +1779,7 @@ class BridgeClient(
                     if (ptrLan != null) {
                         discoveredLanUrl = ptrLan
                         discoveredLanPin = ptr.lanSpkiSha256 ?: discoveredLanPin
-                        if (wifiNetwork != null || isLoopbackBaseUrl(ptrLan) || (ptrRemote == null && setup.remoteHint == null)) {
+                        if (wifiNetwork != null || isLoopbackBaseUrl(ptrLan)) {
                             candidates.putIfAbsent(ptrLan, (discoveredLanPin to false))
                         }
                     }
@@ -1755,18 +1789,17 @@ class BridgeClient(
                 }
             }
 
-            var triedBootstrap = false
-            if (candidates.isEmpty()) {
-                triedBootstrap = true
-                fetchBootstrapCandidates()
-            }
-
             var lastErr: Throwable? = null
+            val triedUrls = HashSet<String>()
+            val bootstrapRetryDelaysMs = longArrayOf(0L, 2_000L, 2_500L, 3_000L)
+            var bootstrapAttempt = 0
 
-            var phase = 0
-            while (phase < 2) {
-                val snapshot = candidates.entries.toList()
-                for ((baseUrl, meta) in snapshot) {
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                val untried = candidates.entries.filter { (url, _) -> url !in triedUrls }
+                for ((baseUrl, meta) in untried) {
+                    currentCoroutineContext().ensureActive()
+                    triedUrls.add(baseUrl)
                     val (lanPin, isRemote) = meta
                     onProgress(tr("Защищённый обмен ключами…", "Encrypted key exchange…"))
                     val enrollAttempt = runCatching {
@@ -1803,16 +1836,35 @@ class BridgeClient(
                     }
                 }
 
-                if (!triedBootstrap) {
-                    triedBootstrap = true
-                    val prevSize = candidates.size
-                    fetchBootstrapCandidates()
-                    if (candidates.size > prevSize) {
-                        phase++
+                if (bootstrapAttempt >= bootstrapRetryDelaysMs.size) {
+                    if (deferLanHint && lanHint != null && lanHint !in triedUrls) {
+                        candidates[lanHint] = (setup.lanSpkiSha256 to false)
                         continue
                     }
+                    break
                 }
-                break
+
+                val waitMs = bootstrapRetryDelaysMs[bootstrapAttempt]
+                if (waitMs > 0L) {
+                    onProgress(
+                        tr(
+                            "Ожидаем запуск туннеля ПК ($bootstrapAttempt/3)…",
+                            "Waiting for PC tunnel ($bootstrapAttempt/3)…"
+                        )
+                    )
+                    delay(waitMs)
+                }
+                bootstrapAttempt++
+                val beforeCount = candidates.size
+                fetchBootstrapCandidates()
+                val hasNewUntried = candidates.keys.any { it !in triedUrls }
+                if (!hasNewUntried && candidates.size == beforeCount && bootstrapAttempt >= bootstrapRetryDelaysMs.size) {
+                    if (deferLanHint && lanHint != null && lanHint !in triedUrls) {
+                        candidates[lanHint] = (setup.lanSpkiSha256 to false)
+                        continue
+                    }
+                    break
+                }
             }
 
             Result.failure(formatFriendlyEnrollError(lastErr, isRussian = isRu))
@@ -1893,7 +1945,7 @@ class BridgeClient(
                     .build()
 
                 var shouldDelayRetry = false
-                client.newCall(initReq).execute().use { resp ->
+                client.newCall(initReq).executeCancellable().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
                         winningClientNonce = clientNonce
@@ -1989,7 +2041,7 @@ class BridgeClient(
             var finishTransientRetries = 0
             while (encryptedResp == null) {
                 var shouldDelayRetry = false
-                client.newCall(finishReq).execute().use { resp ->
+                client.newCall(finishReq).executeCancellable().use { resp ->
                     val bodyStr = resp.body?.string().orEmpty()
                     if (resp.isSuccessful) {
                         encryptedResp = WireJson.decodeFromString(
@@ -2151,10 +2203,13 @@ class BridgeClient(
                                 "Неверный или истёкший код привязки (${resp.code}).",
                                 "Invalid or expired pairing code (${resp.code})."
                             )
-                            else -> tr(
-                                "Ошибка привязки HTTP ${resp.code}: ${bodyStr.take(120)}",
-                                "Pairing error HTTP ${resp.code}: ${bodyStr.take(120)}"
-                            )
+                            else -> {
+                                val parsedErr = extractServerErrorMessage(bodyStr, isRu)
+                                parsedErr ?: tr(
+                                    "Ошибка привязки HTTP ${resp.code}: ${bodyStr.take(120)}",
+                                    "Pairing error HTTP ${resp.code}: ${bodyStr.take(120)}"
+                                )
+                            }
                         }
                     )
                 }
@@ -2205,7 +2260,15 @@ class BridgeClient(
                     bodyBytes = E2eeCrypto.utf8(json),
                     bodyContentType = JSON_MEDIA_TYPE
                 )
-                if (code !in 200..299) throw IOException("Create window HTTP $code: ${bodyStr.take(120)}")
+                if (code !in 200..299) {
+                    val serverMsg = extractServerErrorMessage(bodyStr, isRu)
+                    throw IOException(
+                        serverMsg ?: tr(
+                            "Не удалось создать сессию (HTTP $code)",
+                            "Create window failed (HTTP $code)"
+                        )
+                    )
+                }
                 WireJson.decodeFromString(CreateWindowResponseDto.serializer(), bodyStr)
             }
         }
@@ -2223,10 +2286,95 @@ class BridgeClient(
                     bodyContentType = JSON_MEDIA_TYPE,
                     readTimeoutSec = 20L
                 )
-                if (code !in 200..299) throw IOException("Reload HTTP $code: ${bodyStr.take(120)}")
+                if (code !in 200..299) {
+                    val serverMsg = extractServerErrorMessage(bodyStr, isRu)
+                    throw IOException(
+                        serverMsg ?: tr(
+                            "Не удалось обновить Desktop (HTTP $code)",
+                            "Desktop reload failed (HTTP $code)"
+                        )
+                    )
+                }
                 WireJson.decodeFromString(DesktopReloadResponseDto.serializer(), bodyStr)
             }
         }
+
+    private fun requireSafeWindowId(windowId: String): String {
+        val clean = windowId.trim()
+        require(WINDOW_ID_REGEX.matches(clean) && !clean.contains("..")) {
+            tr("Некорректный идентификатор сессии", "Invalid session ID")
+        }
+        return clean
+    }
+
+    /**
+     * Fetches the read-only Prompt Revert file-change preview (`POST /api/windows/:id/revert/preview`).
+     * Read-only endpoint: safe to use standard LAN/remote failover via `executeAuthenticatedRest`.
+     */
+    suspend fun fetchRevertPreview(windowId: String, messageId: String): Result<RevertPreviewResponseDto> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val cleanWin = requireSafeWindowId(windowId)
+                val cleanMsgId = messageId.trim()
+                require(cleanMsgId.isNotEmpty() && cleanMsgId.length <= 256) {
+                    tr("Некорректный идентификатор сообщения", "Invalid message ID")
+                }
+                val (baseUrl, cfg) = requireActiveEndpoint()
+                val body = WireJson.encodeToString(
+                    RevertPreviewRequestDto.serializer(),
+                    RevertPreviewRequestDto(messageId = cleanMsgId)
+                )
+                val (code, respBody) = executeAuthenticatedRest(
+                    baseUrl = baseUrl,
+                    cfg = cfg,
+                    method = "POST",
+                    path = "/api/windows/$cleanWin/revert/preview",
+                    bodyBytes = E2eeCrypto.utf8(body),
+                    bodyContentType = JSON_MEDIA_TYPE,
+                    readTimeoutSec = 20L
+                )
+                if (code !in 200..299) {
+                    throw IOException(extractServerErrorMessage(respBody, isRu) ?: "HTTP $code")
+                }
+                WireJson.decodeFromString(RevertPreviewResponseDto.serializer(), respBody)
+            }
+        }
+
+    /**
+     * Executes Prompt Revert (`POST /api/windows/:id/revert`).
+     * Mutating POST: strictly single-endpoint (`executeAuthenticatedRestSingleEndpoint`, no dual-endpoint replay).
+     */
+    suspend fun revertToPrompt(
+        windowId: String,
+        messageId: String,
+        conversationOnly: Boolean
+    ): Result<RevertExecuteResponseDto> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanWin = requireSafeWindowId(windowId)
+            val cleanMsgId = messageId.trim()
+            require(cleanMsgId.isNotEmpty() && cleanMsgId.length <= 256) {
+                tr("Некорректный идентификатор сообщения", "Invalid message ID")
+            }
+            val (baseUrl, cfg) = requireActiveEndpoint()
+            val body = WireJson.encodeToString(
+                RevertExecuteRequestDto.serializer(),
+                RevertExecuteRequestDto(messageId = cleanMsgId, conversationOnly = conversationOnly)
+            )
+            val (code, respBody) = executeAuthenticatedRestSingleEndpoint(
+                baseUrl = baseUrl,
+                cfg = cfg,
+                method = "POST",
+                path = "/api/windows/$cleanWin/revert",
+                bodyBytes = E2eeCrypto.utf8(body),
+                bodyContentType = JSON_MEDIA_TYPE,
+                readTimeoutSec = 30L
+            )
+            if (code !in 200..299) {
+                throw IOException(extractServerErrorMessage(respBody, isRu) ?: "HTTP $code")
+            }
+            WireJson.decodeFromString(RevertExecuteResponseDto.serializer(), respBody)
+        }
+    }
 
     suspend fun uploadImageUri(context: Context, uri: Uri): Result<AttachmentUploadResponseDto> =
         withContext(Dispatchers.IO) {
@@ -2272,7 +2420,15 @@ class BridgeClient(
                     bodyBytes = exactMultipartBytes,
                     bodyContentType = multipart.contentType()
                 )
-                if (code !in 200..299) throw IOException("Upload HTTP $code: ${bodyStr.take(120)}")
+                if (code !in 200..299) {
+                    val serverMsg = extractServerErrorMessage(bodyStr, isRu)
+                    throw IOException(
+                        serverMsg ?: tr(
+                            "Ошибка загрузки изображения (HTTP $code)",
+                            "Image upload failed (HTTP $code)"
+                        )
+                    )
+                }
                 WireJson.decodeFromString(AttachmentUploadResponseDto.serializer(), bodyStr)
             }
         }
@@ -3429,6 +3585,7 @@ class BridgeClient(
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val ATTACHMENT_ID_REGEX = Regex("^[0-9a-f]{32}$")
         private val ARTIFACT_ID_REGEX = Regex("^[0-9a-f]{32}$")
+        private val WINDOW_ID_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
         private val SHA256_HEX_REGEX = Regex("^[0-9a-f]{64}$")
         private val RAW_SOCKET_ADDR_REGEX = Regex("(/\\d{1,3}(?:\\.\\d{1,3}){3}(?::\\d+)?|\\b\\d{1,3}(?:\\.\\d{1,3}){3}:\\d+\\b)")
 
@@ -3605,6 +3762,29 @@ class BridgeClient(
             } else {
                 if (isRussian) "Нет связи" else "Disconnected"
             }
+        }
+
+        /**
+         * v1.0.9: Extracts a human-readable error message (`messageRu` / `message` / `error`)
+         * from Bridge HTTP error JSON instead of surfacing raw JSON strings in mobile UI banners.
+         */
+        internal fun extractServerErrorMessage(bodyStr: String, isRussian: Boolean = true): String? {
+            val trimmed = bodyStr.trim()
+            if (trimmed.isEmpty()) return null
+            val extracted = runCatching {
+                val obj = WireJson.parseToJsonElement(trimmed).jsonObject
+                fun readStringField(key: String): String? =
+                    (obj[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.isNotEmpty() }
+
+                val localized = if (isRussian) readStringField("messageRu") else null
+                localized ?: readStringField("message") ?: readStringField("error")
+            }.getOrNull()
+            return extracted
+                ?.replace(Regex("[\\r\\n\\t]+"), " ")
+                ?.replace(Regex(" {2,}"), " ")
+                ?.trim()
+                ?.take(280)
+                ?.takeIf { it.isNotEmpty() }
         }
 
         /**

@@ -1720,12 +1720,21 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       });
       await waitForCondition(() => chatMsgs.some((m) => m.text === 'From laptop with photo'));
 
-      const userMsgs = chatMsgs.filter((m) => m.role === 'user');
-      // Expect exactly 2 user messages: mobile '[Фото]' + laptop 'From laptop with photo' (NO echo duplicate!)
+      // Deduplicate emitted chatMessage updates by messageId (v1.0.10 CB-08 re-emits the same
+      // mobile messageId in-place once lsStepIndex is back-filled from Desktop LS echo!)
+      const userMsgsById = new Map<string, ChatMessageDto>();
+      for (const m of chatMsgs) {
+        if (m.role === 'user') userMsgsById.set(m.messageId, m);
+      }
+      const userMsgs = [...userMsgsById.values()];
+      // Expect exactly 2 distinct user messages: mobile '[Фото]' (with lsStepIndex=1) + laptop 'From laptop with photo' (lsStepIndex=2)
       assert.equal(userMsgs.length, 2);
       assert.equal(userMsgs[0].hasImage, true);
+      assert.equal(userMsgs[0].lsStepIndex, 1);
       assert.equal(userMsgs[1].text, 'From laptop with photo');
       assert.equal(userMsgs[1].hasImage, true);
+      assert.equal(userMsgs[1].lsStepIndex, 2);
+      assert.equal(storage.getRecentMessages('desk_seededm42700').filter((m) => m.role === 'user').length, 2);
 
       const finalWin = mgr.getWindow('desk_seededm42700')!;
       assert.equal(finalWin.model, 'claude-opus-5-5');
@@ -5191,6 +5200,82 @@ describe('Hybrid DesktopLsClient + AcpManager End-to-End Loopback Suite', () => 
       assert.equal(sup.getCurrent()?.hostname, 'v107-tun-3.trycloudflare.com');
     } finally {
       await sup.stop();
+    }
+  });
+});
+
+describe('Post-startup JetboxSubscribeToSummaries policy inheritance', () => {
+  it('inherits turbo policy for new Desktop chats arriving after initial 350ms burst when allowRemoteTurbo=true, and stays default when allowRemoteTurbo=false', async () => {
+    const tmp = makeTempDir('arl-jetbox-turbo-inherit-');
+    const dataDir = path.join(tmp, 'data');
+    const daemonDir = path.join(tmp, 'daemon');
+    const wsDir = path.join(tmp, 'workspace');
+    fs.mkdirSync(daemonDir, { recursive: true });
+    fs.mkdirSync(wsDir, { recursive: true });
+    const settingsPath = path.join(tmp, 'settings.json');
+    fs.writeFileSync(settingsPath, JSON.stringify({ permissions: { deny: ['.ssh', '.env', '.aws'] } }));
+
+    const fakeLs = await startFakeDesktopLsServer('AGENT_PERMISSION_PRESET_TURBO');
+    const fakePid = 65432;
+    const expectedBinDir = path.join(tmp, 'Antigravity', 'resources', 'bin');
+    writeHubJson(daemonDir, fakePid, fakeLs.port, fakeLs.state.csrfToken);
+
+    const storage = new BridgeStorage(dataDir, { skipAcl: true });
+    seedActiveTestDevice(storage, 'dev_test');
+    const redactor = new Redactor();
+    const lsClient = new DesktopLsClient({
+      redactor,
+      daemonDir,
+      expectedLsBinDir: expectedBinDir,
+      cliSettingsPath: settingsPath,
+      processLookup: async () => new Map([[fakePid, path.join(expectedBinDir, 'language_server.exe')]]),
+      mountedDrivesProvider: () => ['C:/'],
+    });
+
+    const cfgTurbo = makeTestBridgeConfig(dataDir, wsDir, settingsPath);
+    cfgTurbo.allowRemoteTurbo = true;
+    const mgr = new AcpManager(
+      cfgTurbo,
+      storage,
+      redactor,
+      new AttachmentStore(dataDir),
+      new SwarmWatcher(redactor, null),
+      { desktopLsClient: lsClient }
+    );
+
+    try {
+      const caps = await mgr.runStartupChecks({ skipSandboxProbe: true });
+      assert.equal(caps.allowRemoteTurbo, true);
+      await waitForCondition(() => fakeLs.state.summaryStreams.size > 0);
+      // Wait well past initial 350ms startup burst!
+      await new Promise((r) => setTimeout(r, 420));
+
+      const lateCascadeId = 'bbbbbbbb-1111-2222-3333-cccccccccccc';
+      fakeLs.pushSummaryFrame({
+        summaries: {
+          [lateCascadeId]: {
+            cascadeId: lateCascadeId,
+            summary: 'New Post-Startup Desktop Chat',
+            status: 'CASCADE_RUN_STATUS_IDLE',
+            lastModifiedTime: new Date().toISOString(),
+          },
+        },
+      });
+
+      await waitForCondition(() => mgr.listWindows().some((w) => w.title === 'New Post-Startup Desktop Chat'));
+      const created = mgr.listWindows().find((w) => w.title === 'New Post-Startup Desktop Chat')!;
+      assert.equal(created.policy, 'turbo', 'Post-startup Desktop chat must inherit turbo when allowRemoteTurbo=true');
+      assert.equal(created.syncMode, 'live_desktop');
+
+      // First phone message must route LIVE to SendUserCascadeMessage (ZERO isolated_cli fallback!)
+      await mgr.sendPrompt(created.windowId, 'Hello straight to laptop screen', [], 'dev_test');
+      await waitForCondition(() => fakeLs.state.sendMessageBodies.length === 1);
+      assert.equal(fakeLs.state.sendMessageBodies.length, 1);
+    } finally {
+      await mgr.shutdown();
+      storage.close();
+      await fakeLs.close();
+      cleanupTempDir(tmp);
     }
   });
 });

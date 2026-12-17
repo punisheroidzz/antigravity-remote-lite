@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -533,6 +534,8 @@ object RelayDiscoveryClient {
     private const val NIP33_KIND_APP_DATA: Int = 30078
     internal const val MAX_RAW_WS_FRAME_CHARS: Int = 16_384
     internal const val MAX_RX_FRAMES_PER_SOCKET: Int = 16
+    // v1.0.9 (Opus L1): Reject relay events stamped too far in the future to mitigate slot-squatting DoS
+    internal const val MAX_FUTURE_CREATED_AT_SKEW_SEC: Long = 600L
     private const val MAX_EVENT_CONTENT_CHARS: Int = 16_384
     private const val CONTENT_PREFIX: String = "arl1:"
     private const val LOC_SLOT_DOMAIN: String = "arl-relay-v1|loc"
@@ -695,11 +698,19 @@ object RelayDiscoveryClient {
         currentRemoteUrl: String? = null,
         pinnedCustomHost: String? = null,
         stripLanHints: Boolean = false,
-        allowLoopbackHttpForTest: Boolean = false
+        allowLoopbackHttpForTest: Boolean = false,
+        nowSec: Long = System.currentTimeMillis() / 1000L
     ): DecryptedTunnelPointerDto? = runCatching {
         // RT-R1-07: Require explicit non-null integer kind == 30078
         val kindPrim = eventObj["kind"]?.jsonPrimitive
         if (kindPrim == null || kindPrim.isString || kindPrim.intOrNull != NIP33_KIND_APP_DATA) return null
+
+        // v1.0.10 (Opus L1 / QA-F3): Require explicit non-null integer created_at > 0 and within future skew bound
+        val createdAtPrim = eventObj["created_at"]?.jsonPrimitive
+        val createdAtSec = if (createdAtPrim == null || createdAtPrim.isString) null else createdAtPrim.longOrNull
+        if (createdAtSec == null || createdAtSec <= 0L || createdAtSec > nowSec + MAX_FUTURE_CREATED_AT_SKEW_SEC) {
+            return null
+        }
 
         val eventPubkey = eventObj["pubkey"]?.jsonPrimitive?.content?.trim()?.lowercase().orEmpty()
         if (eventPubkey != slot.pubKeyHex) return null
@@ -721,7 +732,8 @@ object RelayDiscoveryClient {
             RelayDiscoveryInnerPayloadDto.serializer(),
             String(plainBytes, StandardCharsets.UTF_8)
         )
-        if (inner.v != 1 || inner.seq < 0L) return null
+        if (inner.v != 1 || inner.seq < 0L || inner.ts < 0L) return null
+        if (inner.ts > 0L && inner.ts > (nowSec + MAX_FUTURE_CREATED_AT_SKEW_SEC) * 1000L) return null
 
         // Mandatory ECDSA P-256 verification against pinned serverIdPub for dev and loc slots
         val pinnedPub = slot.serverIdPubDer
@@ -799,7 +811,8 @@ object RelayDiscoveryClient {
         currentRemoteUrl: String? = null,
         pinnedCustomHost: String? = null,
         stripLanHints: Boolean = false,
-        allowLoopbackHttpForTest: Boolean = false
+        allowLoopbackHttpForTest: Boolean = false,
+        nowSec: Long = System.currentTimeMillis() / 1000L
     ): DecryptedTunnelPointerDto? = runCatching {
         if (rawFrameText.length > MAX_RAW_WS_FRAME_CHARS) return null
         val arr = WireJson.parseToJsonElement(rawFrameText) as? JsonArray ?: return null
@@ -813,7 +826,8 @@ object RelayDiscoveryClient {
             currentRemoteUrl = currentRemoteUrl,
             pinnedCustomHost = pinnedCustomHost,
             stripLanHints = stripLanHints,
-            allowLoopbackHttpForTest = allowLoopbackHttpForTest
+            allowLoopbackHttpForTest = allowLoopbackHttpForTest,
+            nowSec = nowSec
         )
     }.getOrNull()
 

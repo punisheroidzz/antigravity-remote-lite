@@ -51,6 +51,7 @@ export interface WindowSummaryDto {
   hasSwarm?: boolean;
   swarmWorkingCount?: number;
   swarmTotalCount?: number;
+  canRevertPrompt?: boolean;
 }
 
 export interface ChatMessageDto {
@@ -67,8 +68,44 @@ export interface ChatMessageDto {
   thoughtSummary?: string | null;
   thoughtStepCount?: number;
   thoughtSteps?: string[];
+  lsStepIndex?: number;
+  revertDisabledReason?: string | null;
   createdAt: number;
   updatedAt?: number;
+}
+
+export type RevertFileAction = 'modify' | 'create' | 'delete';
+
+export interface RevertFilePreviewDto {
+  basename: string;
+  relativePath: string;
+  action: RevertFileAction;
+  addedLines?: number | null;
+  removedLines?: number | null;
+  unifiedDiffPreview?: string | null;
+}
+
+export interface RevertPreviewResponseDto {
+  files: RevertFilePreviewDto[];
+  filesTruncated: boolean;
+  error?: string | null;
+  errorRu?: string | null;
+}
+
+export interface RevertExecuteResponseDto {
+  ok: boolean;
+  revertedFromMessageId: string;
+  restoredPromptText: string;
+  conversationOnly: boolean;
+  revertedFilesCount: number;
+}
+
+export interface ChatRevertedPayloadDto {
+  windowId: string;
+  revertedFromMessageId: string;
+  restoredPromptText: string;
+  conversationOnly: boolean;
+  revertedFilesCount: number;
 }
 
 export interface PermissionOptionDto {
@@ -205,6 +242,7 @@ export interface BridgeConfig {
   allowedHosts: string[];
   tunnelHostname?: string;
   tunnelToken?: string;
+  configFilePath?: string;
   discoveryRelays?: string[];
   antigravityInstallDir?: string;
   allowRemoteAuto: boolean;
@@ -216,6 +254,7 @@ export interface BridgeConfig {
   keepAwakeWhileActive: boolean;
   customRedactionPatternsFile?: string;
   brainRoots?: string[];
+  previewRoots?: string[];
   cliSettingsPath?: string;
   syncDesktopWindows?: boolean;
   syncDesktopWindowsLimit?: number;

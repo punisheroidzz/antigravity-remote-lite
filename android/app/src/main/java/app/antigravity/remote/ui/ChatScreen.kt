@@ -7,9 +7,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroid
@@ -45,6 +47,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -55,6 +59,7 @@ import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
@@ -63,7 +68,11 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -97,6 +106,8 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
@@ -105,6 +116,7 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
@@ -134,6 +146,7 @@ import app.antigravity.remote.data.DiffPayloadDto
 import app.antigravity.remote.data.InlineMarkdownLinkTokenizer
 import app.antigravity.remote.data.InlineMarkdownToken
 import app.antigravity.remote.data.PermissionRequestDto
+import app.antigravity.remote.data.RevertFilePreviewDto
 import app.antigravity.remote.data.SessionPulseStatus
 import app.antigravity.remote.data.SessionTimeFormatter
 import app.antigravity.remote.data.SlashCommandDto
@@ -145,6 +158,7 @@ import app.antigravity.remote.security.SecuritySanitizer
 import app.antigravity.remote.ui.theme.LocalEditorialPalette
 import app.antigravity.remote.viewmodel.HeldQueuedPromptUi
 import app.antigravity.remote.viewmodel.MAX_STAGED_ATTACHMENTS
+import app.antigravity.remote.viewmodel.RevertConfirmModalState
 import app.antigravity.remote.viewmodel.canSendPromptNow
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -156,6 +170,34 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 private enum class ComposerSheetKind { MODEL_AND_EFFORT, POLICY }
+
+/**
+ * Verbatim Desktop Material Symbols UndoIcon (16x16, viewBox="0 -960 960 960").
+ * Uses `addGroup(translationY = 960f)` to map SVG minY=-960 coordinates cleanly into Compose's 0..960 viewport.
+ */
+private val DesktopUndoIcon: ImageVector by lazy {
+    val pathNodes = PathParser().parsePathString(
+        "M 288.08 -220 v -60 H 575.15 q 62.62 0 107.77 -41.35 t 45.15 -102.12 " +
+            "T 682.92 -525.39 T 575.15 -566.54 H 294.31 L 405.61 -455.23 l -42.15 42.15 " +
+            "L 180 -596.54 L 363.46 -780 l 42.15 42.15 L 294.31 -626.54 H 575.15 " +
+            "q 87.77 0 150.34 58.58 t 62.58 144.5 T 725.5 -278.77 T 575.15 -220 H 288.08 Z"
+    ).toNodes()
+    ImageVector.Builder(
+        name = "DesktopUndoIcon",
+        defaultWidth = 16.dp,
+        defaultHeight = 16.dp,
+        viewportWidth = 960f,
+        viewportHeight = 960f,
+        autoMirror = true
+    ).apply {
+        addGroup(translationY = 960f)
+        addPath(
+            pathData = pathNodes,
+            fill = SolidColor(Color.Black)
+        )
+        clearGroup()
+    }.build()
+}
 
 private data class PolicyOptionMeta(
     val id: String,
@@ -320,6 +362,7 @@ fun ChatScreen(
     isSendingPrompt: Boolean,
     isCreatingWindow: Boolean = false,
     isOffline: Boolean,
+    isReverting: Boolean = false,
     lastActivityAtMs: Long,
     onSendPrompt: (text: String, onRestoreDraft: () -> Unit) -> Unit,
     onSendHeldPromptNow: (String) -> Unit = {},
@@ -332,6 +375,8 @@ fun ChatScreen(
     onLoadChatPhotoBytes: suspend (String) -> ByteArray?,
     onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)? = null,
     onOpenArtifactPreview: (artifactId: String, fallbackTitle: String) -> Unit,
+    onRequestRevert: (ChatMessageDto) -> Unit = {},
+    onShowSnackbar: (String) -> Unit = {},
     onSelectModel: (String) -> Unit,
     onSelectThoughtLevel: (String) -> Unit,
     onSelectPolicy: (String) -> Unit,
@@ -588,6 +633,8 @@ fun ChatScreen(
                                     message = msg,
                                     nowMs = nowMinuteMs,
                                     isOnline = !isOffline,
+                                    canRevertPrompt = window.canRevertPrompt,
+                                    isReverting = isReverting,
                                     photoUiCache = photoUiCache,
                                     onLoadAttachmentBytes = onLoadChatPhotoBytes,
                                     onOpenGallery = { ids, idx ->
@@ -595,7 +642,9 @@ fun ChatScreen(
                                             attachmentIds = ids,
                                             initialIndex = idx
                                         )
-                                    }
+                                    },
+                                    onRequestRevert = onRequestRevert,
+                                    onShowSnackbar = onShowSnackbar
                                 )
 
                                 "tool" -> EditorialToolExecutionRow(
@@ -1480,81 +1529,111 @@ private data class LightboxGalleryState(
     val initialIndex: Int
 )
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun EditorialUserMessageBubble(
     message: ChatMessageDto,
     nowMs: Long,
     isOnline: Boolean,
+    canRevertPrompt: Boolean,
+    isReverting: Boolean,
     photoUiCache: ChatPhotoUiCache,
     onLoadAttachmentBytes: suspend (String) -> ByteArray?,
-    onOpenGallery: (attachmentIds: List<String>, index: Int) -> Unit
+    onOpenGallery: (attachmentIds: List<String>, index: Int) -> Unit,
+    onRequestRevert: (ChatMessageDto) -> Unit,
+    onShowSnackbar: (String) -> Unit
 ) {
     val editorial = LocalEditorialPalette.current
+    val clipboard = LocalClipboardManager.current
     val isRussian = isRussianLocale()
     val timeLabel = SessionTimeFormatter.formatMessageTimestamp(message.createdAt, nowMs, isRussian = isRussian)
+    var copied by remember(message.messageId) { mutableStateOf(false) }
+    var showContextMenu by remember(message.messageId) { mutableStateOf(false) }
 
-    Row(
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(2_000L)
+            copied = false
+        }
+    }
+
+    val showUndoAction = canRevertPrompt &&
+        !message.queued &&
+        !message.messageId.startsWith("local_") &&
+        message.lsStepIndex != null
+    val undoDisabled = message.revertDisabledReason != null || !isOnline || isReverting
+    val showCopyAction = message.text.isNotBlank()
+    val bubbleShape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp)
+
+    Column(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End
+        horizontalAlignment = Alignment.End,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Surface(
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp, bottomStart = 20.dp, bottomEnd = 6.dp),
-            color = editorial.surface2,
-            border = BorderStroke(1.dp, if (message.queued) editorial.honeyBorder else editorial.border),
-            modifier = Modifier.widthIn(max = 310.dp)
-        ) {
-            Column(
-                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(7.dp)
-            ) {
-                if (message.attachmentIds.isNotEmpty()) {
-                    MultiPhotoCollage(
-                        attachmentIds = message.attachmentIds,
-                        isOnline = isOnline,
-                        photoUiCache = photoUiCache,
-                        onLoadAttachmentBytes = onLoadAttachmentBytes,
-                        onOpenGallery = onOpenGallery
+        Box {
+            Surface(
+                shape = bubbleShape,
+                color = editorial.surface2,
+                border = BorderStroke(1.dp, if (message.queued) editorial.honeyBorder else editorial.border),
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .clip(bubbleShape)
+                    .combinedClickable(
+                        onClick = {},
+                        onLongClick = { showContextMenu = true }
                     )
-                } else if (message.hasImage) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = editorial.surface3
-                    ) {
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    if (message.attachmentIds.isNotEmpty()) {
+                        MultiPhotoCollage(
+                            attachmentIds = message.attachmentIds,
+                            isOnline = isOnline,
+                            photoUiCache = photoUiCache,
+                            onLoadAttachmentBytes = onLoadAttachmentBytes,
+                            onOpenGallery = onOpenGallery
+                        )
+                    } else if (message.hasImage) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = editorial.surface3
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Image,
+                                    contentDescription = null,
+                                    tint = editorial.textMuted,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.chat_photo_delivered_pc),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = editorial.textMuted
+                                )
+                            }
+                        }
+                    }
+
+                    if (message.text.isNotBlank()) {
+                        Text(
+                            text = message.text,
+                            style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 22.sp),
+                            color = editorial.text
+                        )
+                    }
+
+                    if (message.queued) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            modifier = Modifier.align(Alignment.End),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Image,
-                                contentDescription = null,
-                                tint = editorial.textMuted,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = stringResource(R.string.chat_photo_delivered_pc),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = editorial.textMuted
-                            )
-                        }
-                    }
-                }
-
-                if (message.text.isNotBlank()) {
-                    Text(
-                        text = message.text,
-                        style = MaterialTheme.typography.bodyLarge.copy(fontSize = 15.sp, lineHeight = 22.sp),
-                        color = editorial.text
-                    )
-                }
-
-                if (timeLabel.isNotEmpty() || message.queued) {
-                    Row(
-                        modifier = Modifier.align(Alignment.End),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        if (message.queued) {
                             Surface(
                                 shape = RoundedCornerShape(999.dp),
                                 color = editorial.honeySoft,
@@ -1571,15 +1650,538 @@ private fun EditorialUserMessageBubble(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                 )
                             }
-                        } else {
+                        }
+                    }
+                }
+            }
+
+            // 1:1 Desktop long-press context menu (Copy Message / Undo to Here)
+            DropdownMenu(
+                expanded = showContextMenu,
+                onDismissRequest = { showContextMenu = false },
+                containerColor = editorial.surface2
+            ) {
+                if (showCopyAction) {
+                    DropdownMenuItem(
+                        text = {
                             Text(
-                                text = timeLabel,
+                                text = stringResource(R.string.chat_menu_copy_message),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = editorial.text
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Rounded.ContentCopy,
+                                contentDescription = null,
+                                tint = editorial.textMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        onClick = {
+                            clipboard.setText(AnnotatedString(message.text))
+                            copied = true
+                            showContextMenu = false
+                        }
+                    )
+                }
+                if (showUndoAction) {
+                    val disabledReason = message.revertDisabledReason?.takeIf { it.isNotBlank() }
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = stringResource(R.string.chat_menu_undo_to_here),
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (undoDisabled) editorial.textFaint else editorial.text
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = DesktopUndoIcon,
+                                contentDescription = null,
+                                tint = if (undoDisabled) editorial.textFaint else editorial.textMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        enabled = !undoDisabled || disabledReason != null,
+                        onClick = {
+                            showContextMenu = false
+                            if (disabledReason != null) {
+                                onShowSnackbar(disabledReason)
+                            } else if (!undoDisabled) {
+                                onRequestRevert(message)
+                            }
+                        }
+                    )
+                }
+                if (timeLabel.isNotEmpty()) {
+                    HorizontalDivider(color = editorial.border)
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = editorial.textFaint,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        // 1:1 Desktop user-message-actions strip underneath the user bubble: timestamp + Copy + Undo
+        val showStripTime = !message.queued && timeLabel.isNotEmpty()
+        if (showStripTime || showCopyAction || showUndoAction) {
+            Row(
+                modifier = Modifier.padding(end = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                if (showStripTime) {
+                    Text(
+                        text = timeLabel,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                        color = editorial.textFaint,
+                        modifier = Modifier.padding(end = 4.dp)
+                    )
+                }
+                if (showCopyAction) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(role = Role.Button) {
+                                clipboard.setText(AnnotatedString(message.text))
+                                copied = true
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                            contentDescription = stringResource(
+                                if (copied) R.string.chat_cd_copied else R.string.chat_cd_copy_message
+                            ),
+                            tint = if (copied) editorial.green else editorial.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                if (showUndoAction) {
+                    val disabledReason = message.revertDisabledReason?.takeIf { it.isNotBlank() }
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .graphicsLayer { alpha = if (undoDisabled) 0.45f else 1f }
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(
+                                enabled = !undoDisabled || disabledReason != null,
+                                role = Role.Button
+                            ) {
+                                if (disabledReason != null) {
+                                    onShowSnackbar(disabledReason)
+                                } else if (!undoDisabled) {
+                                    onRequestRevert(message)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = DesktopUndoIcon,
+                            contentDescription = stringResource(R.string.chat_undo_to_point),
+                            tint = editorial.textMuted,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 1:1 Desktop Confirm Undo dialog (TWc/RWc/SWc parity, strictly themed via LocalEditorialPalette).
+ */
+@Composable
+fun ConfirmUndoDialog(
+    state: RevertConfirmModalState,
+    conversationOnly: Boolean,
+    onSetConversationOnly: (Boolean) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val editorial = LocalEditorialPalette.current
+    var expandedFileIdx by remember(state.windowId, state.messageId) { mutableStateOf<Int?>(null) }
+
+    LaunchedEffect(conversationOnly) {
+        if (conversationOnly) {
+            expandedFileIdx = null
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = editorial.surface,
+            border = BorderStroke(1.dp, editorial.borderStrong),
+            shadowElevation = 12.dp,
+            modifier = Modifier
+                .padding(horizontal = 16.dp)
+                .widthIn(max = 360.dp)
+                .fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 18.dp, vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. Header: Title + Close X
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(R.string.revert_modal_title),
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = editorial.text,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(role = Role.Button, onClick = onDismiss),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = stringResource(R.string.action_cancel),
+                            tint = editorial.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // 2. Five mutually exclusive contextual subtitle states
+                when {
+                    state.isLoadingPreview -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = editorial.accent
+                            )
+                            Text(
+                                text = stringResource(R.string.revert_loading_preview),
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                                color = editorial.textMuted
+                            )
+                        }
+                    }
+
+                    conversationOnly -> {
+                        Text(
+                            text = stringResource(R.string.revert_sub_conv_only),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            color = editorial.textMuted
+                        )
+                    }
+
+                    state.previewError != null -> {
+                        Text(
+                            text = stringResource(R.string.revert_sub_preview_error, state.previewError),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            color = editorial.textMuted
+                        )
+                    }
+
+                    state.files.isNotEmpty() -> {
+                        Text(
+                            text = stringResource(R.string.revert_sub_with_files),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            color = editorial.textMuted
+                        )
+                    }
+
+                    else -> {
+                        Text(
+                            text = stringResource(R.string.revert_sub_no_files),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 13.sp, lineHeight = 18.sp),
+                            color = editorial.textMuted
+                        )
+                    }
+                }
+
+                // 3. Single Checkbox: Revert file changes (checked = !conversationOnly)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(role = Role.Checkbox) {
+                            val nextConvOnly = !conversationOnly
+                            if (nextConvOnly) expandedFileIdx = null
+                            onSetConversationOnly(nextConvOnly)
+                        }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Checkbox(
+                        checked = !conversationOnly,
+                        onCheckedChange = { checked ->
+                            val nextConvOnly = !checked
+                            if (nextConvOnly) expandedFileIdx = null
+                            onSetConversationOnly(nextConvOnly)
+                        },
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = editorial.accent,
+                            uncheckedColor = editorial.textMuted,
+                            checkmarkColor = editorial.accentFg
+                        ),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.revert_checkbox_files),
+                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.5.sp),
+                        color = editorial.text
+                    )
+                }
+
+                // 4. Scrollable affected-files list (Column + verticalScroll, never nested LazyColumn)
+                if (!state.isLoadingPreview && state.files.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 220.dp)
+                            .verticalScroll(rememberScrollState())
+                            .graphicsLayer { alpha = if (conversationOnly) 0.4f else 1f },
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        state.files.forEachIndexed { idx, file ->
+                            val hasDiff = !file.unifiedDiffPreview.isNullOrBlank()
+                            val isExpanded = !conversationOnly && expandedFileIdx == idx && hasDiff
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = editorial.bg,
+                                border = BorderStroke(1.dp, editorial.border),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 9.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Description,
+                                            contentDescription = null,
+                                            tint = editorial.textFaint,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = file.basename.ifBlank { file.relativePath },
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.5.sp,
+                                            color = editorial.text,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        RevertFileActionStat(file = file)
+                                        if (hasDiff) {
+                                            Text(
+                                                text = stringResource(
+                                                    if (isExpanded) R.string.revert_hide_diff else R.string.revert_view_diff
+                                                ),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = editorial.textMuted,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable(
+                                                        enabled = !conversationOnly,
+                                                        role = Role.Button
+                                                    ) {
+                                                        expandedFileIdx = if (isExpanded) null else idx
+                                                    }
+                                                    .padding(horizontal = 6.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                    }
+
+                                    if (isExpanded) {
+                                        HorizontalDivider(color = editorial.border)
+                                        RevertInlineDiffPreview(
+                                            diffText = file.unifiedDiffPreview.orEmpty()
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (state.filesTruncated) {
+                            Text(
+                                text = stringResource(R.string.revert_files_truncated),
                                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
-                                color = editorial.textFaint
+                                color = editorial.textMuted,
+                                modifier = Modifier.padding(top = 2.dp)
                             )
                         }
                     }
                 }
+
+                // 5. Right-aligned footer: Cancel + constant Confirm ↵
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text(
+                            text = stringResource(R.string.action_cancel),
+                            color = editorial.textMuted
+                        )
+                    }
+                    Button(
+                        onClick = onConfirm,
+                        enabled = !state.isLoadingPreview,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = editorial.accent,
+                            contentColor = editorial.accentFg
+                        )
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = stringResource(R.string.revert_confirm_btn),
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "↵",
+                                fontSize = 13.sp,
+                                color = editorial.accentFg.copy(alpha = 0.65f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RevertFileActionStat(file: RevertFilePreviewDto) {
+    val editorial = LocalEditorialPalette.current
+    when (file.action.lowercase()) {
+        "create" -> {
+            Text(
+                text = stringResource(R.string.revert_action_create),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = editorial.green,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        "delete" -> {
+            Text(
+                text = stringResource(R.string.revert_action_delete),
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = editorial.danger,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+
+        else -> {
+            if (file.addedLines != null || file.removedLines != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "+${file.addedLines ?: 0}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = editorial.green,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Text(
+                        text = "-${file.removedLines ?: 0}",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = editorial.danger,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+            } else {
+                Text(
+                    text = stringResource(R.string.revert_action_modified),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = editorial.honey,
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RevertInlineDiffPreview(diffText: String) {
+    val editorial = LocalEditorialPalette.current
+    val lines = remember(diffText) { diffText.lines().take(400) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(editorial.codeBg)
+            .heightIn(max = 180.dp)
+            .verticalScroll(rememberScrollState())
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 9.dp, vertical = 7.dp)
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            lines.forEach { line ->
+                val lineColor = when {
+                    line.startsWith("+") && !line.startsWith("+++") -> editorial.green
+                    line.startsWith("-") && !line.startsWith("---") -> editorial.danger
+                    line.startsWith("@@") -> editorial.accent
+                    else -> editorial.textFaint
+                }
+                Text(
+                    text = line,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.5.sp,
+                    color = lineColor,
+                    softWrap = false
+                )
             }
         }
     }
@@ -2586,10 +3188,20 @@ private fun EditorialAssistantMessage(
     onLoadArtifactImageBytes: (suspend (String) -> ByteArray?)? = null
 ) {
     val editorial = LocalEditorialPalette.current
+    val clipboard = LocalClipboardManager.current
     val isRussian = isRussianLocale()
     val sanitizedText = remember(message.text, isRussian) {
         SecuritySanitizer.sanitizeMobileMarkdown(message.text, isRussian = isRussian)
     }
+    var copiedReply by remember(message.messageId) { mutableStateOf(false) }
+
+    LaunchedEffect(copiedReply) {
+        if (copiedReply) {
+            delay(2_000L)
+            copiedReply = false
+        }
+    }
+
     val artifactLinks = remember(sanitizedText) {
         InlineMarkdownLinkTokenizer.extractArtifactLinks(sanitizedText)
             .distinctBy { it.artifactId }
@@ -2643,13 +3255,52 @@ private fun EditorialAssistantMessage(
             }
         }
 
-        // Borderless Editorial Markdown Body
+        // Borderless Editorial Markdown Body (A10: SelectionContainer strictly on completed replies only!)
         if (sanitizedText.isNotBlank()) {
-            MarkdownMessageBody(
-                text = sanitizedText,
-                onOpenArtifactPreview = onOpenArtifactPreview,
-                onLoadArtifactImageBytes = onLoadArtifactImageBytes
-            )
+            if (!message.isStreaming) {
+                SelectionContainer {
+                    MarkdownMessageBody(
+                        text = sanitizedText,
+                        onOpenArtifactPreview = onOpenArtifactPreview,
+                        onLoadArtifactImageBytes = onLoadArtifactImageBytes
+                    )
+                }
+            } else {
+                MarkdownMessageBody(
+                    text = sanitizedText,
+                    onOpenArtifactPreview = onOpenArtifactPreview,
+                    onLoadArtifactImageBytes = onLoadArtifactImageBytes
+                )
+            }
+        }
+
+        // A10: Subtle bottom-left Copy icon button OUTSIDE SelectionContainer on completed replies
+        if (!message.isStreaming && sanitizedText.isNotBlank()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button) {
+                            clipboard.setText(AnnotatedString(sanitizedText))
+                            copiedReply = true
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (copiedReply) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                        contentDescription = stringResource(
+                            if (copiedReply) R.string.chat_cd_copied else R.string.chat_cd_copy_reply
+                        ),
+                        tint = if (copiedReply) editorial.green else editorial.textMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
         }
 
         // Feature 6: Prominent Clickable Artifact Preview Cards
@@ -3885,90 +4536,92 @@ private fun MarkdownInlineArtifactImage(
         }
     }
 
-    when (val st = imgState) {
-        is InlineArtifactImgState.Ready -> {
-            Surface(
-                onClick = { onOpenArtifactPreview(artifactId, fallbackTitle) },
-                shape = RoundedCornerShape(14.dp),
-                color = editorial.surface,
-                border = BorderStroke(1.dp, editorial.borderStrong),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Image(
-                        bitmap = st.bitmap,
-                        contentDescription = fallbackTitle,
-                        contentScale = ContentScale.FillWidth,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 96.dp, max = 440.dp)
-                    )
-                    if (altText.isNotBlank()) {
-                        Text(
-                            text = altText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = editorial.textMuted,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+    DisableSelection {
+        when (val st = imgState) {
+            is InlineArtifactImgState.Ready -> {
+                Surface(
+                    onClick = { onOpenArtifactPreview(artifactId, fallbackTitle) },
+                    shape = RoundedCornerShape(14.dp),
+                    color = editorial.surface,
+                    border = BorderStroke(1.dp, editorial.borderStrong),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Image(
+                            bitmap = st.bitmap,
+                            contentDescription = fallbackTitle,
+                            contentScale = ContentScale.FillWidth,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 96.dp, max = 440.dp)
+                        )
+                        if (altText.isNotBlank()) {
+                            Text(
+                                text = altText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = editorial.textMuted,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            is InlineArtifactImgState.Loading -> {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = editorial.surface,
+                    border = BorderStroke(1.dp, editorial.border),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(148.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(
+                            color = editorial.accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(24.dp)
                         )
                     }
                 }
             }
-        }
 
-        is InlineArtifactImgState.Loading -> {
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = editorial.surface,
-                border = BorderStroke(1.dp, editorial.border),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(148.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(
-                        color = editorial.accent,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-        }
-
-        is InlineArtifactImgState.FallbackCard -> {
-            Surface(
-                onClick = { onOpenArtifactPreview(artifactId, fallbackTitle) },
-                shape = RoundedCornerShape(12.dp),
-                color = editorial.surface2,
-                border = BorderStroke(1.dp, editorial.borderStrong),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+            is InlineArtifactImgState.FallbackCard -> {
+                Surface(
+                    onClick = { onOpenArtifactPreview(artifactId, fallbackTitle) },
+                    shape = RoundedCornerShape(12.dp),
+                    color = editorial.surface2,
+                    border = BorderStroke(1.dp, editorial.borderStrong),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Image,
-                        contentDescription = null,
-                        tint = editorial.accent,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = fallbackTitle,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = editorial.text,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = stringResource(R.string.chat_photo_open),
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = editorial.accent
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = null,
+                            tint = editorial.accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = fallbackTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = editorial.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = stringResource(R.string.chat_photo_open),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = editorial.accent
+                        )
+                    }
                 }
             }
         }
@@ -3998,44 +4651,46 @@ private fun CopyableCodeBlockCard(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Text(
-                    text = lang.ifBlank { stringResource(R.string.chat_code_fallback_lang) },
-                    style = MaterialTheme.typography.labelSmall,
-                    fontFamily = FontFamily.Monospace,
-                    color = editorial.accent
-                )
-                Surface(
-                    onClick = {
-                        clipboard.setText(AnnotatedString(code))
-                        copied = true
-                    },
-                    shape = RoundedCornerShape(8.dp),
-                    color = editorial.surface2,
-                    border = BorderStroke(1.dp, editorial.border)
+            DisableSelection {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Text(
+                        text = lang.ifBlank { stringResource(R.string.chat_code_fallback_lang) },
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = editorial.accent
+                    )
+                    Surface(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(code))
+                            copied = true
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        color = editorial.surface2,
+                        border = BorderStroke(1.dp, editorial.border)
                     ) {
-                        Icon(
-                            imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = stringResource(R.string.chat_cd_copy_code),
-                            tint = if (copied) editorial.green else editorial.textMuted,
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(
-                            text = if (copied) "✓" else stringResource(R.string.chat_code_copy),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (copied) editorial.green else editorial.textMuted
-                        )
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                contentDescription = stringResource(R.string.chat_cd_copy_code),
+                                tint = if (copied) editorial.green else editorial.textMuted,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = if (copied) "✓" else stringResource(R.string.chat_code_copy),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (copied) editorial.green else editorial.textMuted
+                            )
+                        }
                     }
                 }
             }

@@ -7,7 +7,10 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { WebSocket } from 'ws';
 import { resolveAgyBinary } from '../src/config.js';
+import { DesktopLsClient } from '../src/desktop-ls-client.js';
+import { Redactor } from '../src/redactor.js';
 import { BridgeServer } from '../src/server.js';
+import { BridgeStorage } from '../src/storage.js';
 import type {
   BridgeConfig,
   PermissionRequestDto,
@@ -165,6 +168,8 @@ describe('Live End-to-End Bridge + Real agy.exe acp Integration', () => {
     const started = await server.start();
     let ws: WebSocket | null = null;
     let ws2: WebSocket | null = null;
+    let createdWindowId: string | null = null;
+    let createdAcpSessionId: string | null = null;
 
     try {
       // 1. Pair via loopback --auto-confirm-test
@@ -222,6 +227,7 @@ describe('Live End-to-End Bridge + Real agy.exe acp Integration', () => {
       });
       assert.equal(winRes.status, 200, `Create window failed: ${winRes.body}`);
       const created = (JSON.parse(winRes.body) as { window: WindowSummaryDto }).window;
+      createdWindowId = created.windowId;
       assert.ok(created.windowId.startsWith('win_'));
       assert.ok(created.availableModels.length >= 2, 'Expected server-driven models list');
       const hasClaude = created.availableModels.some((m) => /claude/i.test(m.id));
@@ -436,6 +442,26 @@ describe('Live End-to-End Bridge + Real agy.exe acp Integration', () => {
         ws2?.close();
       } catch {}
       await server.stop();
+      // v1.0.9: Clean up the live test conversation from Antigravity Desktop / CLI Project so runs leave 0 clutter
+      if (createdWindowId) {
+        try {
+          const st = new BridgeStorage(dataDir, { skipAcl: true });
+          try {
+            createdAcpSessionId = st.getWindowIncludingClosed(createdWindowId)?.acpSessionId ?? null;
+          } finally {
+            st.close();
+          }
+        } catch {}
+      }
+      if (createdAcpSessionId) {
+        try {
+          const cleanupLs = new DesktopLsClient({ redactor: new Redactor() });
+          const ep = await cleanupLs.discoverLiveEndpoint();
+          if (ep) {
+            await cleanupLs.deleteConversation(createdAcpSessionId);
+          }
+        } catch {}
+      }
       // Give Windows a short tick for terminated agy.exe handles to clear
       await new Promise((r) => setTimeout(r, 400));
       try {

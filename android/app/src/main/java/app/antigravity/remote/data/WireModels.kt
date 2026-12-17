@@ -809,7 +809,8 @@ data class WindowSummaryDto(
     val queuedCount: Int = 0,
     val hasSwarm: Boolean = false,
     val swarmWorkingCount: Int = 0,
-    val swarmTotalCount: Int = 0
+    val swarmTotalCount: Int = 0,
+    val canRevertPrompt: Boolean = false
 ) {
     val effectiveLastActivityAt: Long
         get() = if (lastActivityAt > 0L) maxOf(lastActivityAt, updatedAt) else updatedAt
@@ -859,7 +860,9 @@ data class ChatMessageDto(
     val thoughtStepCount: Int = 0,
     val thoughtSteps: List<String> = emptyList(),
     val createdAt: Long = 0L,
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    val lsStepIndex: Int? = null,
+    val revertDisabledReason: String? = null
 ) {
     val effectiveUpdatedAt: Long
         get() = if (updatedAt > 0L) maxOf(updatedAt, createdAt) else createdAt
@@ -929,7 +932,59 @@ data class PermResolvedPayloadDto(
 data class ErrorPayloadDto(
     val code: String = "error",
     val message: String = "",
+    val messageRu: String? = null,
     val windowId: String? = null
+)
+
+// =========================================================================
+// Prompt Revert (1:1 Desktop Confirm Undo) DTOs (kept by ProGuard in .data)
+// =========================================================================
+
+@Serializable
+data class RevertPreviewRequestDto(
+    val messageId: String
+)
+
+@Serializable
+data class RevertFilePreviewDto(
+    val basename: String = "",
+    val relativePath: String = "",
+    val action: String = "modify", // "modify" | "create" | "delete"
+    val addedLines: Int? = null,
+    val removedLines: Int? = null,
+    val unifiedDiffPreview: String? = null
+)
+
+@Serializable
+data class RevertPreviewResponseDto(
+    val files: List<RevertFilePreviewDto> = emptyList(),
+    val filesTruncated: Boolean = false,
+    val error: String? = null,
+    val errorRu: String? = null
+)
+
+@Serializable
+data class RevertExecuteRequestDto(
+    val messageId: String,
+    val conversationOnly: Boolean = false
+)
+
+@Serializable
+data class RevertExecuteResponseDto(
+    val ok: Boolean = false,
+    val revertedFromMessageId: String = "",
+    val restoredPromptText: String = "",
+    val conversationOnly: Boolean = false,
+    val revertedFilesCount: Int = 0
+)
+
+@Serializable
+data class ChatRevertedPayloadDto(
+    val windowId: String,
+    val revertedFromMessageId: String,
+    val restoredPromptText: String = "",
+    val conversationOnly: Boolean = false,
+    val revertedFilesCount: Int = 0
 )
 
 // =========================================================================

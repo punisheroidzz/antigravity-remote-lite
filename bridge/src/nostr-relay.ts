@@ -7,6 +7,8 @@ export { DEFAULT_DISCOVERY_RELAYS };
 
 export const RELAY_DISCOVERY_KIND = 30078;
 export const RELAY_BOOT_SALT = Buffer.from('arl-v2-relay-boot-salt', 'utf8');
+// v1.0.9 (Opus L1): Reject relay events stamped too far in the future to mitigate slot-squatting DoS
+export const MAX_RELAY_FUTURE_SKEW_SEC = 600;
 const DEFAULT_RELAY_TIMEOUT_MS = 4_500;
 const MAX_RELAY_EVENT_BYTES = 16_384;
 // RT-R1-01: Strictly bound inbound WS frames & events per relay socket to prevent CPU/event-loop starvation
@@ -489,6 +491,7 @@ export function verifyAndDecryptRelayEvent(
     serverIdPubSpkiB64?: string | null;
     pinnedCustomHost?: string | null;
     requireServerSig?: boolean;
+    nowSec?: number;
   }
 ): VerifiedRelayEndpoint | null {
   try {
@@ -496,6 +499,13 @@ export function verifyAndDecryptRelayEvent(
     if (event.kind !== RELAY_DISCOVERY_KIND) return null;
     if (typeof event.pubkey !== 'string' || event.pubkey.toLowerCase() !== slot.pubKeyHex) return null;
     if (typeof event.created_at !== 'number' || !Number.isSafeInteger(event.created_at) || event.created_at <= 0) {
+      return null;
+    }
+    const effectiveNowSec =
+      typeof options?.nowSec === 'number' && Number.isFinite(options.nowSec)
+        ? Math.floor(options.nowSec)
+        : Math.floor(Date.now() / 1000);
+    if (event.created_at > effectiveNowSec + MAX_RELAY_FUTURE_SKEW_SEC) {
       return null;
     }
     if (!Array.isArray(event.tags)) return null;
@@ -544,6 +554,7 @@ export function verifyAndDecryptRelayEvent(
     if (parsed.v !== 1) return null;
     if (typeof parsed.seq !== 'number' || !Number.isSafeInteger(parsed.seq) || parsed.seq < 0) return null;
     if (typeof parsed.ts !== 'number' || !Number.isFinite(parsed.ts) || parsed.ts < 0) return null;
+    if (parsed.ts > (effectiveNowSec + MAX_RELAY_FUTURE_SKEW_SEC) * 1000) return null;
 
     const remoteUrl =
       typeof parsed.remoteUrl === 'string' && parsed.remoteUrl.trim()

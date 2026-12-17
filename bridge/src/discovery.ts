@@ -479,6 +479,50 @@ function extractOwnerLoginFromGistJson(rawJson: string): string | null {
  * to an unlisted user-owned GitHub Gist via `gh api` so phones discover rotated `*.trycloudflare.com`
  * URLs automatically with ZERO plaintext exposure and monotonic anti-downgrade `seq`.
  */
+const ORPHAN_GIST_TEMP_REGEX = /^gist-(?:create|patch|payload)-.+\.json$/;
+const ORPHAN_GIST_TEMP_MAX_AGE_MS = 5 * 60_000;
+const SYNC_SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
+
+export function unlinkWithRetrySync(filePath: string): void {
+  const delays = [40, 80];
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      fs.unlinkSync(filePath);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') return;
+      if (attempt < delays.length && (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES')) {
+        try {
+          Atomics.wait(SYNC_SLEEP_BUF, 0, 0, delays[attempt]);
+        } catch {}
+        continue;
+      }
+      return;
+    }
+  }
+}
+
+export function sweepOrphanGistTempFiles(dataDir: string, nowMs = Date.now()): number {
+  let removed = 0;
+  try {
+    if (!fs.existsSync(dataDir)) return 0;
+    for (const name of fs.readdirSync(dataDir)) {
+      if (!ORPHAN_GIST_TEMP_REGEX.test(name)) continue;
+      const fullPath = path.join(dataDir, name);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        if (nowMs - st.mtimeMs >= ORPHAN_GIST_TEMP_MAX_AGE_MS) {
+          unlinkWithRetrySync(fullPath);
+          if (!fs.existsSync(fullPath)) removed += 1;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
 export class GistDiscoveryPublisher {
   private readonly metaPath: string;
   private readonly ghApiJsonRunner: (args: string[], inputFilePath: string) => Promise<string>;
@@ -500,6 +544,7 @@ export class GistDiscoveryPublisher {
     this.ghApiJsonRunner = options?.ghApiJsonRunner ?? runGhApiJson;
     this.cooldownMs = options?.cooldownMs ?? GH_UNAVAILABLE_COOLDOWN_MS;
     this.loadExistingMeta();
+    sweepOrphanGistTempFiles(dataDir);
     if (this.gistId) {
       this.healthState = 'ready';
     }
@@ -616,7 +661,7 @@ export class GistDiscoveryPublisher {
           'antigravity-sync.json': { content: initialContent },
         },
       };
-      fs.writeFileSync(tmpReqPath, JSON.stringify(createBody), 'utf8');
+      fs.writeFileSync(tmpReqPath, JSON.stringify(createBody), { encoding: 'utf8', mode: 0o600 });
       const out = await this.ghApiJsonRunner(['api', '--method', 'POST', '/gists'], tmpReqPath);
       const parsed = JSON.parse(out) as { id?: unknown };
       if (typeof parsed.id === 'string' && /^[0-9a-f]{16,64}$/i.test(parsed.id) && !/^0+$/.test(parsed.id)) {
@@ -634,9 +679,7 @@ export class GistDiscoveryPublisher {
       this.recordGhFailure(err);
       return null;
     } finally {
-      try {
-        if (fs.existsSync(tmpReqPath)) fs.unlinkSync(tmpReqPath);
-      } catch {}
+      unlinkWithRetrySync(tmpReqPath);
     }
   }
 
@@ -693,7 +736,7 @@ export class GistDiscoveryPublisher {
               'antigravity-sync.json': { content: JSON.stringify(doc) },
             },
           };
-          fs.writeFileSync(tmpReqPath, JSON.stringify(patchBody), 'utf8');
+          fs.writeFileSync(tmpReqPath, JSON.stringify(patchBody), { encoding: 'utf8', mode: 0o600 });
           const out = await this.ghApiJsonRunner(
             ['api', '--method', 'PATCH', `/gists/${targetGistId}`],
             tmpReqPath
@@ -712,9 +755,7 @@ export class GistDiscoveryPublisher {
           // so CI-pinned v0.3.0 APKs never lose discovery; retry same gistId on next sync tick.
           return null;
         } finally {
-          try {
-            if (fs.existsSync(tmpReqPath)) fs.unlinkSync(tmpReqPath);
-          } catch {}
+          unlinkWithRetrySync(tmpReqPath);
         }
       } finally {
         masterKeyCopy.fill(0);
@@ -748,7 +789,7 @@ export class GistDiscoveryPublisher {
               'antigravity-sync.json': { content: contentStr },
             },
           };
-          fs.writeFileSync(tmpReqPath, JSON.stringify(patchBody), 'utf8');
+          fs.writeFileSync(tmpReqPath, JSON.stringify(patchBody), { encoding: 'utf8', mode: 0o600 });
           try {
             await this.ghApiJsonRunner(['api', '--method', 'PATCH', `/gists/${this.gistId}`], tmpReqPath);
             return this.getDiscoveryUrl();
@@ -763,9 +804,7 @@ export class GistDiscoveryPublisher {
       } catch {
         return null;
       } finally {
-        try {
-          if (fs.existsSync(tmpReqPath)) fs.unlinkSync(tmpReqPath);
-        } catch {}
+        unlinkWithRetrySync(tmpReqPath);
       }
     });
   }

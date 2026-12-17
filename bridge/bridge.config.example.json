@@ -10,9 +10,10 @@
     }
   ],
   "watchAllowlist": [],
+  "previewRoots": [],
   "allowedHosts": [],
-  "allowRemoteAuto": false,
-  "allowRemoteTurbo": false,
+  "allowRemoteAuto": true,
+  "allowRemoteTurbo": true,
   "turboTtlMs": 900000,
   "maxActiveWorkers": 6,
   "workerIdleEvictMs": 900000,

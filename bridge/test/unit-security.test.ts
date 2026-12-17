@@ -2050,7 +2050,10 @@ describe('Feature 6: ArtifactPreviewStore Jail, O(N) Link Rewriter & Stable HMAC
       const deniedPaths = [
         writeFile(path.join(brainRoot, 'conv1', '.system_generated', 'logs', 'a.md')),
         writeFile(path.join(brainRoot, 'conv1', 'logs', 'a.md')),
-        writeFile(path.join(brainRoot, 'conv1', 'browser_sandbox', 'a.html')),
+        // v1.0.10 CB-10b: browser_sandbox/uploads & downloads stay strictly denied (while screenshots/references work)
+        writeFile(path.join(brainRoot, 'conv1', 'browser_sandbox', 'uploads', 'a.html')),
+        writeFile(path.join(brainRoot, 'conv1', 'browser_sandbox', 'downloads', 'a.html')),
+        writeFile(path.join(brainRoot, 'conv1', '.user_uploaded', 'a.md')),
         writeFile(path.join(brainRoot, 'conv1', 'swarm', 'a.md')),
         writeFile(path.join(wsRoot, '.ssh', 'a.md')),
         writeFile(path.join(wsRoot, '.gnupg', 'a.md')),
@@ -2108,10 +2111,20 @@ describe('Feature 6: ArtifactPreviewStore Jail, O(N) Link Rewriter & Stable HMAC
       const bigPngPath = writeFile(path.join(wsRoot, 'big.png'), Buffer.alloc(MAX_IMAGE_ARTIFACT_BYTES + 16, 0));
       assert.equal(store.registerFilePath(bigPngPath), null);
 
+      // RT-V1010-07: Polyglot HTML/SVG disguised as .png is rejected directly at registration (no dead chip),
+      // AND a TOCTOU overwrite of a previously valid PNG is STILL caught with HTTP 415 on readArtifactById!
       const fakePngPath = writeFile(path.join(wsRoot, 'fake.png'), '<svg><script>alert(1)</script></svg>');
-      const fakePngReg = store.registerFilePath(fakePngPath)!;
+      assert.equal(store.registerFilePath(fakePngPath), null, 'Polyglot .png must be rejected at registration');
+
+      const toctouPngPath = writeFile(
+        path.join(wsRoot, 'toctou.png'),
+        Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aK3cAAAAASUVORK5CYII=', 'base64')
+      );
+      const toctouPngReg = store.registerFilePath(toctouPngPath)!;
+      assert.ok(toctouPngReg, 'Valid 1x1 PNG must register cleanly');
+      fs.writeFileSync(toctouPngPath, '<svg><script>alert(1)</script></svg>', 'utf8');
       assert.throws(
-        () => store.readArtifactById(fakePngReg.artifactId),
+        () => store.readArtifactById(toctouPngReg.artifactId),
         (err: unknown) => err instanceof ArtifactPreviewError && err.statusCode === 415
       );
 
@@ -2327,7 +2340,7 @@ describe('Feature 7: SQLite messages.updated_at Migration & Timestamp Parsing', 
           created_at INTEGER NOT NULL
         );
       `);
-      const t0 = Date.parse('2026-11-27T08:00:00Z');
+      const t0 = Date.now() - 10 * 60_000;
       legacyDb
         .prepare(
           `INSERT INTO windows VALUES ('win_leg', 'sess_leg', 'Legacy', 'C:/ws', 'ws', 'default', 'gemini-4-neon', '[]', 'high', '[]', 0, ?, ?, 0)`
@@ -2345,9 +2358,11 @@ describe('Feature 7: SQLite messages.updated_at Migration & Timestamp Parsing', 
     // Re-open with BridgeStorage -> migration adds updated_at & backfills created_at
     const storage = new BridgeStorage(dbDir, { skipAcl: true });
     try {
-      const t0 = Date.parse('2026-11-27T08:00:00Z');
-      const t1 = Date.parse('2026-11-27T08:02:00Z');
-      const tOlder = Date.parse('2026-11-27T08:01:00Z');
+      const initialBefore = storage.getRecentMessages('win_leg', 10);
+      assert.equal(initialBefore.length, 1);
+      const t0 = initialBefore[0].createdAt;
+      const t1 = t0 + 120_000;
+      const tOlder = t0 + 60_000;
 
       const initial = storage.getRecentMessages('win_leg', 10);
       assert.equal(initial.length, 1);
@@ -2791,7 +2806,7 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       isTty: false,
       qrRenderer: async () => '██ MOCK QR ██',
     });
-    assert.ok(onceOutput.includes('v1.0.8'));
+    assert.ok(onceOutput.includes('v1.0.10'));
     assert.ok(onceOutput.includes('DemoPC'));
     assert.ok(onceOutput.includes('██ MOCK QR ██'));
     assert.equal(onceOutput.includes(sampleSetupUri), false, 'Never print plaintext ag2:// URI to stdout');
@@ -3157,14 +3172,15 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
     assert.equal(revokeAllCalls, 1);
     assert.equal(revokeSecretHeader, secret);
     assert.ok(ttyOutput.includes('Unpaired 3 devices (disconnected 1 active session)'));
-    assert.ok(ttyOutput.includes('Paired devices  : 0 / 3'));
-    assert.ok(ttyOutput.includes('[C] Copy pairing link'));
+    assert.ok(ttyOutput.includes('Paired: 0/3'));
+    assert.ok(ttyOutput.includes('[C] Copy link'));
     assert.ok(ttyOutput.includes('[R] Refresh QR'));
-    assert.ok(ttyOutput.includes('[D] Unpair devices'));
-    assert.ok(ttyOutput.includes('[P] Set password'));
-    assert.ok(ttyOutput.includes('[L] Copy locator code'));
-    assert.ok(ttyOutput.includes('[U] Check updates'));
-    assert.ok(ttyOutput.includes('[Q] Close window'));
+    assert.ok(ttyOutput.includes('[F] Wi-Fi Firewall'));
+    assert.ok(ttyOutput.includes('[D] Unpair all'));
+    assert.ok(ttyOutput.includes('[P] Password'));
+    assert.ok(ttyOutput.includes('[L] Locator'));
+    assert.ok(ttyOutput.includes('[U] Update'));
+    assert.ok(ttyOutput.includes('[Q] Quit'));
     assert.equal(/\bvpn\b/i.test(ttyOutput), false, 'Never render word VPN in setup CLI');
   });
 
@@ -3563,15 +3579,18 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
   });
 
   it('v1.0.7 Start-Remote-Lite.cmd 30s startup wait & install-autostart.ps1 bridge.pid duplicate-spawn guard', () => {
-    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
-    const launcherPath = path.join(repoRoot, 'Start-Remote-Lite.cmd');
-    const autostartPath = path.join(repoRoot, 'bridge', 'scripts', 'install-autostart.ps1');
+    const bridgeRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    const repoRoot = path.resolve(bridgeRoot, '..');
+    const launcherPath = fs.existsSync(path.join(repoRoot, 'Start-Remote-Lite.cmd'))
+      ? path.join(repoRoot, 'Start-Remote-Lite.cmd')
+      : path.join(repoRoot, 'staged-root', 'Start-Remote-Lite.cmd');
+    const autostartPath = path.join(bridgeRoot, 'scripts', 'install-autostart.ps1');
 
     const launcher = fs.readFileSync(launcherPath, 'utf8');
     const autostart = fs.readFileSync(autostartPath, 'utf8');
 
-    // 1. Start-Remote-Lite.cmd invariants: v1.0.8, full 30s wait (60 x 500ms), 6s (WAIT_COUNT==12) fallback gated by :is_bridge_booting
-    assert.ok(launcher.includes('v1.0.8'), 'Start-Remote-Lite.cmd must carry v1.0.8');
+    // 1. Start-Remote-Lite.cmd invariants: v1.0.10, full 30s wait (60 x 500ms), 6s (WAIT_COUNT==12) fallback gated by :is_bridge_booting
+    assert.ok(launcher.includes('v1.0.10'), 'Start-Remote-Lite.cmd must carry v1.0.10');
     assert.ok(launcher.includes('if %WAIT_COUNT% GEQ 60 goto :wait_timeout'), 'Must wait full 60 x 500ms = 30s');
     assert.ok(launcher.includes('within 30 seconds'), 'Timeout error message must report 30 seconds');
     assert.equal(launcher.includes('within 15 seconds'), false, 'No 15-second startup timeout may remain');
@@ -3588,8 +3607,8 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
       ':is_bridge_booting must verify live Bridge node.exe (dist/src/index.js) across both admin.json and bridge.pid'
     );
 
-    // 2. install-autostart.ps1 invariants: v1.0.8, RT-V107-05 Win32_Process CommandLine check, RT-V107-06 -LiteralPath
-    assert.ok(autostart.includes('(v1.0.8)'), 'install-autostart.ps1 must carry (v1.0.8)');
+    // 2. install-autostart.ps1 invariants: v1.0.10, RT-V107-05 Win32_Process CommandLine check, RT-V107-06 -LiteralPath
+    assert.ok(autostart.includes('(v1.0.10)'), 'install-autostart.ps1 must carry (v1.0.10)');
     assert.ok(autostart.includes("Join-Path $DataDir 'bridge.pid'"), 'install-autostart.ps1 must define $BridgePidJson');
     assert.ok(
       autostart.includes('foreach (`$markerPath in @(`$adminPath, `$pidPath))') &&
@@ -3623,9 +3642,9 @@ describe('v1.0.0 Locator URI, Redaction, Per-Session Swarm Isolation & Setup CLI
         }
       );
 
-      // Extract the exact PowerShell guard snippet from Start-Remote-Lite.cmd :is_bridge_booting and verify all 6 cases!
+      // Extract the exact PowerShell guard snippet from Start-Remote-Lite.cmd :is_bridge_booting label and verify all 6 cases!
       const cmdMatch = launcher.match(
-        /:is_bridge_booting[\s\S]*?powershell\.exe[^\r\n]*-Command\s+"([^"]+)"/i
+        /(?:^|\r?\n):is_bridge_booting\r?\n[\s\S]*?powershell\.exe[^\r\n]*-Command\s+"([^"]+)"/i
       );
       assert.ok(cmdMatch, 'Expected PowerShell guard command in :is_bridge_booting');
       const guardCmd = cmdMatch![1];

@@ -2,12 +2,17 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  dpapiProtectBytes,
+  dpapiUnprotectBytes,
+  writeFileAtomicWithRetrySync,
+} from './e2ee.js';
 import { expandLocalEnvVars, resolveWindowsDocumentsDir } from './path-jail.js';
 import type { BridgeConfig } from './types.js';
 
 export { resolveWindowsDocumentsDir };
 
-export const BRIDGE_VERSION = '1.0.8';
+export const BRIDGE_VERSION = '1.0.10';
 
 export function getDefaultScratchDir(): string {
   const userProfile = process.env.USERPROFILE || os.homedir();
@@ -174,7 +179,103 @@ export function buildAllowedHostSet(config: BridgeConfig, extraHosts: string[] =
   return set;
 }
 
-export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
+/**
+ * Persists a shallow JSON patch into a local bridge config file atomically (pure UTF-8 without BOM).
+ * Refuses to mutate `bridge.config.example.json`.
+ */
+export function persistBridgeConfigPatch(
+  configPath: string,
+  patch: Record<string, unknown>
+): boolean {
+  if (!configPath) return false;
+  const resolved = path.resolve(configPath);
+  if (path.basename(resolved).toLowerCase() === 'bridge.config.example.json') {
+    return false;
+  }
+  let base: Record<string, unknown> = {};
+  if (fs.existsSync(resolved)) {
+    try {
+      const text = fs.readFileSync(resolved, 'utf8').replace(/^\uFEFF/, '').trim();
+      if (text) {
+        const parsed = JSON.parse(text);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          base = parsed as Record<string, unknown>;
+        }
+      }
+    } catch {
+      return false;
+    }
+  }
+  const merged = { ...base, ...patch };
+  writeFileAtomicWithRetrySync(resolved, JSON.stringify(merged, null, 2) + '\n', {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+  return true;
+}
+
+/**
+ * Resolves `tunnelToken` with automatic Windows DPAPI protection (v1.0.9 / Opus L2):
+ * - Prefers `ARL_TUNNEL_TOKEN` env var if set (never written to disk).
+ * - Transparently decrypts `dpapi:<base64>` values on Windows.
+ * - On Windows, automatically seals plaintext `tunnelToken` inside `bridge.config.local.json`
+ *   in-place using CurrentUser DPAPI so the token never remains plaintext on disk.
+ */
+function resolveAndProtectTunnelToken(
+  rawToken: unknown,
+  loadedConfigPath: string | null,
+  protectOnDisk: boolean
+): string | undefined {
+  const envToken = (process.env.ARL_TUNNEL_TOKEN || '').trim();
+  if (envToken) {
+    return envToken;
+  }
+  if (typeof rawToken !== 'string') return undefined;
+  const trimmed = rawToken.trim();
+  if (!trimmed) return undefined;
+
+  if (trimmed.startsWith('dpapi:')) {
+    if (process.platform !== 'win32') {
+      console.warn('[config] Ignoring dpapi:-protected tunnelToken on non-Windows platform.');
+      return undefined;
+    }
+    try {
+      const plain = dpapiUnprotectBytes(trimmed.slice('dpapi:'.length)).toString('utf8').trim();
+      return plain || undefined;
+    } catch (err) {
+      console.warn(
+        `[config] Failed to decrypt DPAPI-protected tunnelToken (${(err as Error).message}); named tunnel disabled until reconfigured.`
+      );
+      return undefined;
+    }
+  }
+
+  // Plaintext token in local config -> automatically seal with Windows DPAPI on disk
+  if (
+    protectOnDisk &&
+    process.platform === 'win32' &&
+    loadedConfigPath &&
+    path.basename(loadedConfigPath).toLowerCase() !== 'bridge.config.example.json'
+  ) {
+    try {
+      const sealed = `dpapi:${dpapiProtectBytes(Buffer.from(trimmed, 'utf8'))}`;
+      persistBridgeConfigPatch(loadedConfigPath, { tunnelToken: sealed });
+      console.log(
+        `[config] Protected tunnelToken with Windows DPAPI in ${path.basename(loadedConfigPath)}.`
+      );
+    } catch (err) {
+      console.warn(
+        `[config] Could not auto-seal tunnelToken with Windows DPAPI (${(err as Error).message}); continuing in memory.`
+      );
+    }
+  }
+  return trimmed;
+}
+
+export function loadBridgeConfig(
+  customConfigPath?: string,
+  options?: { protectTunnelTokenOnDisk?: boolean }
+): BridgeConfig {
   const cwd = process.cwd();
   const candidates = [
     customConfigPath,
@@ -185,10 +286,12 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
   ].filter((p): p is string => Boolean(p));
 
   let raw: Partial<BridgeConfig> = {};
+  let loadedConfigPath: string | null = null;
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
       try {
-        const text = fs.readFileSync(candidate, 'utf8').trim();
+        // v1.0.9: Strip UTF-8 BOM (\uFEFF) so PowerShell 5.1 Set-Content -Encoding UTF8 never breaks JSON.parse
+        const text = fs.readFileSync(candidate, 'utf8').replace(/^\uFEFF/, '').trim();
         if (!text) {
           throw new Error('Empty configuration file');
         }
@@ -197,6 +300,7 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
           throw new Error('Configuration root must be a JSON object');
         }
         raw = parsed as Partial<BridgeConfig>;
+        loadedConfigPath = path.resolve(candidate);
         break;
       } catch (err) {
         // FRT-11: Quarantine corrupt/truncated config so Bridge never enters an infinite boot crash loop
@@ -210,6 +314,19 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
       }
     }
   }
+
+  const effectiveWritableConfigPath = loadedConfigPath
+    ? path.basename(loadedConfigPath).toLowerCase() === 'bridge.config.example.json'
+      ? path.join(path.dirname(loadedConfigPath), 'bridge.config.local.json')
+      : loadedConfigPath
+    : customConfigPath
+      ? path.resolve(customConfigPath)
+      : path.join(cwd, 'bridge.config.local.json');
+  const resolvedTunnelToken = resolveAndProtectTunnelToken(
+    raw.tunnelToken,
+    loadedConfigPath,
+    options?.protectTunnelTokenOnDisk !== false
+  );
 
   const defaultRoots = [
     {
@@ -264,10 +381,8 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
     watchAllowlist: Array.isArray(raw.watchAllowlist) ? raw.watchAllowlist : [],
     allowedHosts: Array.isArray(raw.allowedHosts) ? raw.allowedHosts : [],
     tunnelHostname: raw.tunnelHostname,
-    tunnelToken:
-      typeof raw.tunnelToken === 'string' && raw.tunnelToken.trim()
-        ? raw.tunnelToken.trim()
-        : undefined,
+    tunnelToken: resolvedTunnelToken,
+    configFilePath: effectiveWritableConfigPath,
     discoveryRelays: Array.isArray(raw.discoveryRelays)
       ? raw.discoveryRelays.filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
       : undefined,
@@ -297,6 +412,11 @@ export function loadBridgeConfig(customConfigPath?: string): BridgeConfig {
       : undefined,
     brainRoots: Array.isArray(raw.brainRoots)
       ? raw.brainRoots.map((r) => expandLocalEnvVars(r))
+      : undefined,
+    previewRoots: Array.isArray(raw.previewRoots)
+      ? raw.previewRoots
+          .filter((r): r is string => typeof r === 'string' && r.trim().length > 0)
+          .map((r) => expandLocalEnvVars(r.trim()))
       : undefined,
     cliSettingsPath: raw.cliSettingsPath ? expandLocalEnvVars(raw.cliSettingsPath) : undefined,
     syncDesktopWindows,

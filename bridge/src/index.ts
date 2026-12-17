@@ -13,6 +13,7 @@ import {
   writeBridgeStartupPidMarker,
 } from './pc-auto-updater.js';
 import { BridgeServer } from './server.js';
+import { ensureCliDenyBaseline, isAutomatedTestEnvironment } from './security.js';
 import { BridgeStorage } from './storage.js';
 import {
   ManagedQuickTunnelSupervisor,
@@ -112,6 +113,21 @@ function parseCliArgs(argv: string[]): CliFlags {
 async function main(): Promise<void> {
   const flags = parseCliArgs(process.argv.slice(2));
   const config = loadBridgeConfig(flags.configPath);
+
+  // v1.0.9: On clean PCs without agy.exe, auto-create baseline ~/.gemini/antigravity-cli/settings.json
+  // (.ssh, .env, .aws deny rules, pure UTF-8 without BOM) if missing so Desktop Turbo/Auto works out of the box.
+  if (!isAutomatedTestEnvironment()) {
+    try {
+      const baseline = ensureCliDenyBaseline(config.cliSettingsPath);
+      if (baseline.created) {
+        console.log('[bridge] Created baseline CLI deny rules (~/.gemini/antigravity-cli/settings.json).');
+      }
+    } catch (err) {
+      console.warn(
+        `[bridge] Could not initialize baseline settings.json (${(err as Error).message}); remote Auto/Turbo will remain locked until configured.`
+      );
+    }
+  }
 
   if (flags.host) config.host = flags.host;
   if (typeof flags.port === 'number' && Number.isInteger(flags.port) && flags.port >= 0) {

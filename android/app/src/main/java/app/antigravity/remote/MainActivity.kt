@@ -43,6 +43,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -120,6 +121,7 @@ import app.antigravity.remote.security.SecuritySanitizer
 import app.antigravity.remote.service.RemoteBridgeService
 import app.antigravity.remote.ui.ArtifactPreviewModal
 import app.antigravity.remote.ui.ChatScreen
+import app.antigravity.remote.ui.ConfirmUndoDialog
 import app.antigravity.remote.ui.LivingHiveScreen
 import app.antigravity.remote.ui.PairingScreen
 import app.antigravity.remote.ui.formatModelDisplayName
@@ -718,6 +720,7 @@ private fun AntigravityRemoteApp(
                                     isSendingPrompt = uiState.isSendingPrompt,
                                     isCreatingWindow = uiState.isCreatingWindow,
                                     isOffline = uiState.connection.phase != ConnectionPhase.ONLINE,
+                                    isReverting = uiState.activeWindow?.windowId?.let { it in uiState.revertingWindowIds } == true,
                                     lastActivityAtMs = activeLastActivityMs,
                                     onSendPrompt = { text, restoreDraft -> viewModel.sendPrompt(text, restoreDraft) },
                                     onSendHeldPromptNow = { viewModel.sendHeldPromptNow(it) },
@@ -730,6 +733,12 @@ private fun AntigravityRemoteApp(
                                     onLoadChatPhotoBytes = { viewModel.loadChatPhotoBytes(it) },
                                     onLoadArtifactImageBytes = { viewModel.loadArtifactImageBytes(it) },
                                     onOpenArtifactPreview = { id, title -> viewModel.openArtifactPreview(id, title) },
+                                    onRequestRevert = { msg ->
+                                        uiState.activeWindow?.windowId?.let { winId ->
+                                            viewModel.openRevertConfirm(winId, msg)
+                                        }
+                                    },
+                                    onShowSnackbar = { msg -> viewModel.showSnackbarMessage(msg) },
                                     onSelectModel = { viewModel.selectModel(it) },
                                     onSelectThoughtLevel = { viewModel.selectThoughtLevel(it) },
                                     onSelectPolicy = { viewModel.requestPolicyChange(it) },
@@ -777,7 +786,7 @@ private fun AntigravityRemoteApp(
 
         ModalNavigationDrawer(
             drawerState = drawerState,
-            gesturesEnabled = uiState.artifactPreview is ArtifactPreviewSheetState.Closed,
+            gesturesEnabled = uiState.artifactPreview is ArtifactPreviewSheetState.Closed && uiState.revertConfirmModal == null,
             scrimColor = editorial.scrim,
             drawerContent = {
                 ModalDrawerSheet(
@@ -913,6 +922,18 @@ private fun AntigravityRemoteApp(
             onOpenNestedArtifact = { id, title -> viewModel.openArtifactPreview(id, title) },
             onLoadArtifactImageBytes = { viewModel.loadArtifactImageBytes(it) },
             onDismiss = { viewModel.closeArtifactPreview() }
+        )
+    }
+
+    // Root-Level 1:1 Desktop Confirm Undo Modal (WS3 Prompt Revert)
+    val activeRevertModal = uiState.revertConfirmModal
+    if (activeRevertModal != null && !uiState.isAppLocked) {
+        ConfirmUndoDialog(
+            state = activeRevertModal,
+            conversationOnly = uiState.revertModalConversationOnly,
+            onSetConversationOnly = { viewModel.setRevertModalConversationOnly(it) },
+            onConfirm = { viewModel.confirmRevert() },
+            onDismiss = { viewModel.dismissRevertConfirm() }
         )
     }
 }
@@ -1481,6 +1502,35 @@ private fun EditorialSlideOutDrawerContent(
 
                     // Full-height virtualized session list (handles hundreds of Antigravity chats smoothly)
                     val displayedWindows = uiState.filteredDrawerWindows
+                    val drawerListState = rememberLazyListState()
+                    val topWindowId = displayedWindows.firstOrNull()?.windowId
+                    var prevTopWindowId by remember(uiState.selectedProjectFilter) { mutableStateOf<String?>(null) }
+
+                    LaunchedEffect(isDrawerOpen, uiState.selectedProjectFilter) {
+                        if (isDrawerOpen && displayedWindows.isNotEmpty()) {
+                            drawerListState.scrollToItem(0)
+                        }
+                        prevTopWindowId = displayedWindows.firstOrNull()?.windowId
+                    }
+
+                    LaunchedEffect(topWindowId) {
+                        val priorTop = prevTopWindowId
+                        if (
+                            isDrawerOpen &&
+                            topWindowId != null &&
+                            priorTop != null &&
+                            topWindowId != priorTop &&
+                            !drawerListState.isScrollInProgress &&
+                            drawerListState.firstVisibleItemScrollOffset <= 12
+                        ) {
+                            val anchoredId = displayedWindows.getOrNull(drawerListState.firstVisibleItemIndex)?.windowId
+                            if (drawerListState.firstVisibleItemIndex == 0 || anchoredId == priorTop) {
+                                drawerListState.scrollToItem(0)
+                            }
+                        }
+                        prevTopWindowId = topWindowId
+                    }
+
                     if (displayedWindows.isEmpty()) {
                         Box(
                             modifier = Modifier
@@ -1498,6 +1548,7 @@ private fun EditorialSlideOutDrawerContent(
                         val workingWord = stringResource(R.string.session_working)
                         val defaultChatTitle = stringResource(R.string.default_chat_title)
                         LazyColumn(
+                            state = drawerListState,
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),

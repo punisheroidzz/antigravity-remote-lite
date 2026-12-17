@@ -38,6 +38,7 @@ class SecureVault(private val context: Context) {
     private val holdQueuedMessagesKey = booleanPreferencesKey("hold_queued_messages_v1")
     private val agentReplyNotifsKey = booleanPreferencesKey("agent_reply_notifs_v1")
     private val notifTextPreviewKey = booleanPreferencesKey("notif_text_preview_v1")
+    private val revertModalConversationOnlyKey = booleanPreferencesKey("revert_modal_conversation_only_v1")
     private val aead: Aead by lazy { initAead() }
 
     private fun initAead(): Aead {
@@ -190,6 +191,16 @@ class SecureVault(private val context: Context) {
     suspend fun saveNotificationTextPreviewEnabled(enabled: Boolean) {
         appContext.vaultDataStore.edit { prefs ->
             prefs[notifTextPreviewKey] = enabled
+        }
+    }
+
+    val revertModalConversationOnlyFlow: Flow<Boolean> = appContext.vaultDataStore.data.map { prefs ->
+        prefs[revertModalConversationOnlyKey] ?: false
+    }
+
+    suspend fun saveRevertModalConversationOnly(value: Boolean) {
+        appContext.vaultDataStore.edit { prefs ->
+            prefs[revertModalConversationOnlyKey] = value
         }
     }
 

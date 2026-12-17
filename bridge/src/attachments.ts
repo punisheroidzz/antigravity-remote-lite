@@ -234,6 +234,8 @@ export async function readMultipartFileUpload(
 export class AttachmentStore {
   private readonly dir: string;
   private readonly records = new Map<string, AttachmentRecord>();
+  private readonly insertOrder = new Map<string, number>();
+  private nextInsertSeq = 1;
   private readonly deviceUploadTimestamps = new Map<string, number[]>();
   private readonly maxTotalBytes: number;
 
@@ -269,6 +271,7 @@ export class AttachmentStore {
       deviceId,
     };
     this.records.set(attachmentId, rec);
+    this.insertOrder.set(attachmentId, this.nextInsertSeq++);
     return rec;
   }
 
@@ -374,6 +377,7 @@ export class AttachmentStore {
     const rec = this.records.get(attachmentId);
     if (rec) {
       this.records.delete(attachmentId);
+      this.insertOrder.delete(attachmentId);
       try {
         if (fs.existsSync(rec.filePath)) fs.unlinkSync(rec.filePath);
       } catch {}
@@ -395,7 +399,13 @@ export class AttachmentStore {
   private evictIfNeeded(incomingBytes: number): void {
     this.purgeExpiredOnDisk();
     // Enforce quota across ALL files on disk (including leftovers from previous Bridge runs, RT-CODE-8)
-    const diskEntries: Array<{ filePath: string; id: string | null; size: number; mtimeMs: number }> = [];
+    const diskEntries: Array<{
+      filePath: string;
+      id: string | null;
+      size: number;
+      mtimeMs: number;
+      order: number;
+    }> = [];
     let total = 0;
     try {
       for (const name of fs.readdirSync(this.dir)) {
@@ -403,17 +413,20 @@ export class AttachmentStore {
         const st = fs.statSync(fp);
         if (!st.isFile()) continue;
         const baseId = name.split('.')[0];
+        const knownId = this.records.has(baseId) ? baseId : null;
         diskEntries.push({
           filePath: fp,
-          id: this.records.has(baseId) ? baseId : null,
+          id: knownId,
           size: st.size,
           mtimeMs: st.mtimeMs,
+          order: knownId ? (this.insertOrder.get(knownId) ?? Number.MAX_SAFE_INTEGER) : 0,
         });
         total += st.size;
       }
     } catch {}
 
-    diskEntries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    // Tie-break equal NTFS mtimeMs (15.6ms granularity on Windows) deterministically by insertion order
+    diskEntries.sort((a, b) => (a.mtimeMs !== b.mtimeMs ? a.mtimeMs - b.mtimeMs : a.order - b.order));
     while (total + incomingBytes > this.maxTotalBytes && diskEntries.length > 0) {
       const oldest = diskEntries.shift()!;
       total -= oldest.size;

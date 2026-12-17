@@ -7,7 +7,12 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { MAX_PROMPT_ATTACHMENTS, type AttachmentStore } from './attachments.js';
 import { parseFileUriToLocalPath, type ArtifactPreviewStore } from './artifact-preview.js';
-import { BRIDGE_VERSION, isAgyBinaryAvailable, resolveAgyBinary } from './config.js';
+import {
+  BRIDGE_VERSION,
+  isAgyBinaryAvailable,
+  persistBridgeConfigPatch,
+  resolveAgyBinary,
+} from './config.js';
 import {
   buildInteractionResponsePayload,
   canExecuteOnDesktopLs,
@@ -15,6 +20,7 @@ import {
   DesktopLsClient,
   isDefaultConversationTitle,
   isRawModelPlaceholder,
+  isUnstartedBlankDesktopSummary,
   parseTimestampMs,
   pathToFileUri,
   resolveHumanModelFromPlaceholder,
@@ -22,15 +28,21 @@ import {
   type DesktopAgentStateSnapshot,
   type DesktopConversationSummary,
   type DesktopProjectEntry,
+  type DesktopRawRevertFilePreview,
   type DesktopRequestedInteraction,
 } from './desktop-ls-client.js';
 import {
   expandLocalEnvVars,
   hasSensitivePathSegment,
+  isRevertTargetPathAllowed,
   validateTargetFileInsideWindowCwd,
 } from './path-jail.js';
 import { normalizeWindowsToolPath, type Redactor } from './redactor.js';
-import { inspectCliDenyBaseline, type BaselineSettingsAudit } from './security.js';
+import {
+  ensureCliDenyBaseline,
+  inspectCliDenyBaseline,
+  type BaselineSettingsAudit,
+} from './security.js';
 import {
   BUILTIN_SLASH_COMMANDS,
   discoverSlashCommands,
@@ -43,22 +55,73 @@ import type {
   BridgeCapabilitiesDto,
   BridgeConfig,
   ChatMessageDto,
+  ChatRevertedPayloadDto,
   DiffDto,
   NamedOptionDto,
   PermissionOptionDto,
   PermissionRequestDto,
   PolicyPreset,
   ProjectSummaryDto,
+  RevertExecuteResponseDto,
+  RevertFilePreviewDto,
+  RevertPreviewResponseDto,
   SwarmStateWireDto,
   WindowSummaryDto,
 } from './types.js';
 
 export { BUILTIN_SLASH_COMMANDS, discoverSlashCommands };
 
+export class RemotePolicyLockedError extends Error {
+  readonly code = 'REMOTE_POLICY_LOCKED';
+  readonly messageRu: string;
+  readonly desktopPreset: string;
+
+  constructor(desktopPreset: string | null | undefined) {
+    const presetStr = String(desktopPreset || '').trim();
+    const modeLabel =
+      presetStr === 'AGENT_PERMISSION_PRESET_TURBO'
+        ? 'Turbo'
+        : presetStr === 'AGENT_PERMISSION_PRESET_AUTO' || presetStr === 'AGENT_PERMISSION_PRESET_VETTED'
+          ? 'Auto'
+          : 'Auto/Turbo';
+    const messageEn =
+      `Antigravity Desktop is running in ${modeLabel} mode, while Remote Auto/Turbo is locked on this PC. ` +
+      'Press [T] in Start-Remote-Lite.cmd to allow Remote Auto/Turbo (or switch Desktop mode to Default/Review).';
+    super(messageEn);
+    this.name = 'RemotePolicyLockedError';
+    this.desktopPreset = presetStr || 'UNKNOWN';
+    this.messageRu =
+      `В Antigravity Desktop на ПК включён режим ${modeLabel}, а удалённый Auto/Turbo выключен в мосте. ` +
+      'Нажмите [T] в окне Start-Remote-Lite.cmd, чтобы разрешить удалённый Auto/Turbo (или переключите режим в Antigravity на Default / Request Review).';
+  }
+}
+
+export class PromptRevertError extends Error {
+  constructor(
+    public readonly statusCode: number,
+    public readonly code: string,
+    message: string,
+    public readonly messageRu?: string
+  ) {
+    super(message);
+    this.name = 'PromptRevertError';
+  }
+}
+
 const PERMISSION_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes safety cap
 const WORKER_UUID_PREFIX_REGEX = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}):(.*)$/i;
 const DESKTOP_LIST_SYNC_INTERVAL_MS = 15_000;
 const DESKTOP_TRANSCRIPT_TAIL_INTERVAL_MS = 1_500;
+export const AUTHORITATIVE_RECONCILE_INTERVAL_MS = 5 * 60_000;
+const STARTUP_VERIFIED_RECONCILE_DELAY_MS = 15_000;
+const MAX_TOMBSTONE_TRACK_ENTRIES = 500;
+const TOMBSTONE_RETRY_BACKOFFS_MS = [30_000, 120_000, 600_000];
+const MAX_WIN_VERIFY_PER_PASS = 20;
+const MAX_REVERT_PREVIEW_FILES = 50;
+const REVERT_CANCEL_WAIT_MS = 5_000;
+const MOBILE_ECHO_TTL_MS = 30_000;
+const MAX_RECENT_MOBILE_PROMPTS = 8;
+const STEP_CLEARED_REASON_EN = 'Cannot revert to a message that was cleared to save space';
 export const NEW_MOBILE_WINDOW_PRUNE_GRACE_MS = 15_000;
 export const MAX_QUEUED_FOLLOWUPS_PER_WINDOW = 10;
 const MAX_THOUGHT_BULLETS = 12;
@@ -403,6 +466,7 @@ interface ActiveWindowRuntime {
   lsStepCreatedAt: Map<number, number>;
   lsStepFinalizedAgent: Set<number>;
   lsActiveThoughtGroupId: string | null;
+  lsActiveThoughtFirstStepIdx: number | null;
   lsActiveThoughtCreatedAt: number;
   lsActiveThoughtUpdatedAt: number;
   lsThoughtSteps: Map<number, { bullet: string; rawText: string }>;
@@ -411,9 +475,14 @@ interface ActiveWindowRuntime {
   lsLastPersistedThoughtSig: string;
   lsSeenRunning: boolean;
   lsFallbackNoticeShownForPreset: string | null;
-  lastSentUserText: string | null;
-  lastSentEffectiveText: string | null;
-  lastSentUserAtMs: number;
+  recentMobileSentPrompts: Array<{
+    messageId: string;
+    redactedText: string;
+    effectiveText: string;
+    sentAtMs: number;
+    matchedStepIndex?: number;
+  }>;
+  revertingPromise: Promise<RevertExecuteResponseDto> | null;
   pendingFollowUps: QueuedFollowUpEntry[];
   steerInterruptPending?: boolean;
 }
@@ -424,6 +493,7 @@ export interface AcpManagerEvents {
   chatMessage: [windowId: string, message: ChatMessageDto];
   chatDelta: [windowId: string, messageId: string, role: 'agent' | 'thought', delta: string];
   chatTurnEnd: [windowId: string, stopReason: string, error: string | null];
+  chatReverted: [payload: ChatRevertedPayloadDto];
   permRequest: [permission: PermissionRequestDto];
   permResolved: [permId: string, optionId: string];
   error: [code: string, message: string, windowId: string | null];
@@ -702,6 +772,16 @@ export interface CreateWindowOptions {
 export interface AcpManagerInterface extends EventEmitter {
   runStartupChecks(options?: { skipSandboxProbe?: boolean; probeCwd?: string; runLiveSandboxCommandProbe?: boolean }): Promise<BridgeCapabilitiesDto>;
   getCapabilities(): BridgeCapabilitiesDto;
+  setRemotePolicyFlags?(
+    allowAuto: boolean,
+    allowTurbo: boolean,
+    options?: { persist?: boolean }
+  ): Promise<{
+    allowRemoteAuto: boolean;
+    allowRemoteTurbo: boolean;
+    persisted: boolean;
+    baselineCreated: boolean;
+  }>;
   getAntigravityStatus?(): AntigravityStatusDto;
   listWindows(): WindowSummaryDto[];
   listProjects?(): ProjectSummaryDto[];
@@ -728,6 +808,13 @@ export interface AcpManagerInterface extends EventEmitter {
   setPolicy(windowId: string, policy: PolicyPreset): Promise<WindowSummaryDto>;
   respondPermission(permId: string, optionId: string, actor: string): Promise<boolean>;
   activateWindow?(windowId: string): void;
+  getRevertPreview?(windowId: string, messageId: string): Promise<RevertPreviewResponseDto>;
+  revertPrompt?(
+    windowId: string,
+    messageId: string,
+    conversationOnly: boolean,
+    actor?: string
+  ): Promise<RevertExecuteResponseDto>;
   closeWindow(windowId: string): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -766,6 +853,14 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   ) => AcpRpcProcess;
   private lsSummaryStream: ActiveStreamHandle | null = null;
   private readonly jetboxActiveSummaries = new Map<string, DesktopConversationSummary>();
+  private readonly pendingTombstoneChecks = new Map<
+    string,
+    { inFlight: boolean; attempts: number; nextRetryAt: number }
+  >();
+  private readonly missingAuthoritativeMissCounts = new Map<string, number>();
+  private lastAuthoritativeReconcileAt = 0;
+  private initialReconcileTimer: NodeJS.Timeout | null = null;
+  private winVerifyCursor = 0;
   private jetboxSummaryWaitListeners = new Set<() => void>();
   private jetboxIngestDefaults: {
     initial?: boolean;
@@ -945,6 +1040,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         lsStepCreatedAt: new Map(),
         lsStepFinalizedAgent: new Set(),
         lsActiveThoughtGroupId: null,
+        lsActiveThoughtFirstStepIdx: null,
         lsActiveThoughtCreatedAt: 0,
         lsActiveThoughtUpdatedAt: 0,
         lsThoughtSteps: new Map(),
@@ -953,9 +1049,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         lsLastPersistedThoughtSig: '',
         lsSeenRunning: false,
         lsFallbackNoticeShownForPreset: null,
-        lastSentUserText: null,
-        lastSentEffectiveText: null,
-        lastSentUserAtMs: 0,
+        recentMobileSentPrompts: [],
+        revertingPromise: null,
         pendingFollowUps: [],
       });
       this.acpSessionToWindowId.set(row.acpSessionId, row.windowId);
@@ -1030,6 +1125,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       hasSwarm: sw.hasSwarm,
       swarmWorkingCount: sw.workingCount,
       swarmTotalCount: sw.totalCount,
+      canRevertPrompt: rt.syncMode === 'live_desktop' && Boolean(this.desktopLs?.isConnected()),
     };
   }
 
@@ -1073,8 +1169,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     this.baselineAudit = inspectCliDenyBaseline(this.config.cliSettingsPath);
     this.sandboxHealthy = false;
 
+    const agyAvailable =
+      Boolean(this.createSandboxProbeProcess) ||
+      isAgyBinaryAvailable(this.config.agyBinaryPath).available;
     const shouldRunLiveSandboxProbe =
       !options?.skipSandboxProbe &&
+      agyAvailable &&
       (Boolean(options?.runLiveSandboxCommandProbe) ||
         (this.config.allowRemoteAuto && this.baselineAudit.hasBaselineDenyRules));
 
@@ -1099,7 +1199,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     this.storage.appendAudit(
       'bridge.startup_checks',
       'system',
-      `settingsExists=${this.baselineAudit.exists} denyBaseline=${this.baselineAudit.hasBaselineDenyRules} sandboxHealthy=${this.capabilities.sandboxHealthy} allowAuto=${this.capabilities.allowRemoteAuto} allowTurbo=${this.capabilities.allowRemoteTurbo}`
+      `settingsExists=${this.baselineAudit.exists} denyBaseline=${this.baselineAudit.hasBaselineDenyRules} agyAvailable=${agyAvailable} sandboxHealthy=${this.capabilities.sandboxHealthy} allowAuto=${this.capabilities.allowRemoteAuto} allowTurbo=${this.capabilities.allowRemoteTurbo}`
     );
 
     if (this.config.syncDesktopWindows) {
@@ -1111,6 +1211,148 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
 
     return this.getCapabilities();
+  }
+
+  /**
+   * Runtime toggle for Remote Auto/Turbo (`[T]` in Setup Wizard / `POST /admin/remote-policy`).
+   * Auto-creates baseline ~/.gemini/antigravity-cli/settings.json only if missing (never overwrites),
+   * enforces RT-BASE-01 fail-closed verification, persists to bridge.config.local.json, and updates live windows.
+   */
+  async setRemotePolicyFlags(
+    allowAuto: boolean,
+    allowTurbo: boolean,
+    options?: { persist?: boolean }
+  ): Promise<{
+    allowRemoteAuto: boolean;
+    allowRemoteTurbo: boolean;
+    persisted: boolean;
+    baselineCreated: boolean;
+  }> {
+    let baselineCreated = false;
+    if (allowAuto || allowTurbo) {
+      const ensured = ensureCliDenyBaseline(this.config.cliSettingsPath);
+      baselineCreated = ensured.created;
+      this.baselineAudit = ensured.audit;
+      if (!this.baselineAudit.hasBaselineDenyRules) {
+        const missing = this.baselineAudit.missingRecommendedPatterns.join(', ');
+        throw new Error(
+          `Existing settings.json is missing required baseline deny rules (${missing}). Add them before enabling Remote Auto/Turbo.`
+        );
+      }
+    } else {
+      this.baselineAudit = inspectCliDenyBaseline(this.config.cliSettingsPath);
+    }
+
+    this.config.allowRemoteAuto = Boolean(allowAuto);
+    this.config.allowRemoteTurbo = Boolean(allowTurbo);
+
+    const allowRemoteAutoEffective =
+      this.config.allowRemoteAuto && this.baselineAudit.hasBaselineDenyRules;
+    const allowRemoteTurboEffective =
+      this.config.allowRemoteTurbo && this.baselineAudit.hasBaselineDenyRules;
+
+    this.capabilities = {
+      ...this.capabilities,
+      allowRemoteAuto: allowRemoteAutoEffective,
+      allowRemoteTurbo: allowRemoteTurboEffective,
+    };
+
+    let persisted = false;
+    if (options?.persist !== false && this.config.configFilePath) {
+      try {
+        persisted = persistBridgeConfigPatch(this.config.configFilePath, {
+          allowRemoteAuto: this.config.allowRemoteAuto,
+          allowRemoteTurbo: this.config.allowRemoteTurbo,
+        });
+      } catch {
+        persisted = false;
+      }
+    }
+
+    // Re-evaluate open windows against the new remote policy ceiling & live Desktop preset
+    let liveDesktopPreset: string | null | undefined = this.jetboxIngestDefaults?.desktopPreset;
+    if (this.desktopLs?.isConnected()) {
+      const perm = await this.desktopLs.getPermissionSettings(true).catch(() => null);
+      if (perm?.globalPreset) {
+        liveDesktopPreset = perm.globalPreset;
+      }
+      if (this.jetboxIngestDefaults) {
+        this.jetboxIngestDefaults = {
+          ...this.jetboxIngestDefaults,
+          defaultPolicy: deriveInitialWindowPolicy(liveDesktopPreset, this.capabilities),
+          desktopPreset: liveDesktopPreset,
+        };
+      }
+    }
+
+    const derivedPolicy = deriveInitialWindowPolicy(liveDesktopPreset, this.capabilities);
+    for (const rt of this.windows.values()) {
+      let changed = false;
+      if (rt.row.policy === 'turbo' && !this.capabilities.allowRemoteTurbo) {
+        rt.row.policy = 'default';
+        rt.pool = 'standard';
+        changed = true;
+      } else if (rt.row.policy === 'auto' && !this.capabilities.allowRemoteAuto) {
+        rt.row.policy = 'default';
+        rt.pool = 'standard';
+        changed = true;
+      } else if (
+        rt.isDesktopSynced &&
+        !rt.attachedWorker &&
+        rt.row.policy === 'default' &&
+        (derivedPolicy === 'turbo' || derivedPolicy === 'auto')
+      ) {
+        rt.row.policy = derivedPolicy;
+        rt.pool = this.computeTargetPoolForPolicy(derivedPolicy);
+        changed = true;
+      }
+
+      if (this.desktopLs?.isConnected() && !rt.attachedWorker) {
+        const gate = canExecuteOnDesktopLs(liveDesktopPreset, rt.row.policy, this.capabilities);
+        const nextSyncMode: 'live_desktop' | 'isolated_cli' = gate.allowed
+          ? 'live_desktop'
+          : 'isolated_cli';
+        if (rt.syncMode !== nextSyncMode) {
+          rt.syncMode = nextSyncMode;
+          if (gate.allowed) {
+            rt.needsDesktopReload = false;
+            rt.lsFallbackNoticeShownForPreset = null;
+          }
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        this.storage.upsertWindow(rt.row);
+        this.emit('windowUpdated', this.buildWindowSummary(rt));
+      }
+    }
+
+    this.storage.appendAudit(
+      'bridge.remote_policy_updated',
+      'operator',
+      `allowAuto=${this.capabilities.allowRemoteAuto} allowTurbo=${this.capabilities.allowRemoteTurbo} persisted=${persisted} baselineCreated=${baselineCreated}`
+    );
+
+    return {
+      allowRemoteAuto: this.capabilities.allowRemoteAuto,
+      allowRemoteTurbo: this.capabilities.allowRemoteTurbo,
+      persisted,
+      baselineCreated,
+    };
+  }
+
+  private pickDefaultModelFromCatalog(uiModels?: NamedOptionDto[]): string {
+    const live =
+      uiModels && uiModels.length > 0
+        ? uiModels
+        : this.jetboxIngestDefaults?.uiModels && this.jetboxIngestDefaults.uiModels.length > 0
+          ? this.jetboxIngestDefaults.uiModels
+          : [];
+    if (live.length > 0) {
+      return live[0].id;
+    }
+    return 'gemini-4-neon';
   }
 
   /**
@@ -1613,9 +1855,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         if (gate.allowed) {
           try {
             const uiModels = await this.desktopLs.refreshAvailableModels(false);
-            const defaultModel = uiModels.some((m) => m.id === 'gemini-4-neon')
-              ? 'gemini-4-neon'
-              : uiModels[0]?.id || 'gemini-4-neon';
+            const defaultModel = this.pickDefaultModelFromCatalog(uiModels);
             const modelEnum = this.desktopLs.resolveModelEnum(defaultModel, 'high');
 
             let cascadeId: string;
@@ -1699,6 +1939,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           } catch {
             // Fall through cleanly to isolated agy.exe acp worker if Desktop LS disconnected mid-call
             this.desktopLs.markDisconnected();
+          }
+        } else {
+          // v1.0.9: Desktop IS connected, but Remote Auto/Turbo is locked (!gate.allowed).
+          // If agy.exe is not installed (standard Desktop-only PC), surface a clear actionable error
+          // instead of falling through to ensureWorker() -> ENOENT "Antigravity Desktop is not running".
+          const canFallbackToCli =
+            Boolean(this.createWorkerProcess) ||
+            isAgyBinaryAvailable(this.config.agyBinaryPath).available;
+          if (!canFallbackToCli) {
+            throw new RemotePolicyLockedError(perm?.globalPreset);
           }
         }
       }
@@ -1836,6 +2086,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       lsStepCreatedAt: new Map(),
       lsStepFinalizedAgent: new Set(),
       lsActiveThoughtGroupId: null,
+      lsActiveThoughtFirstStepIdx: null,
       lsActiveThoughtCreatedAt: 0,
       lsActiveThoughtUpdatedAt: 0,
       lsThoughtSteps: new Map(),
@@ -1844,9 +2095,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       lsLastPersistedThoughtSig: '',
       lsSeenRunning: false,
       lsFallbackNoticeShownForPreset: null,
-      lastSentUserText: null,
-      lastSentEffectiveText: null,
-      lastSentUserAtMs: 0,
+      recentMobileSentPrompts: [],
+      revertingPromise: null,
       pendingFollowUps: [],
     };
   }
@@ -2066,6 +2316,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       (err as Error & { code?: string }).code = 'DEVICE_REVOKED';
       throw err;
     }
+    // Opus W-A: Block concurrent mobile prompts while a revert is in flight so a new LS turn
+    // cannot race between PathJail pre-flight and RevertToCascadeStep.
+    if (rt.revertingPromise) {
+      throw new PromptRevertError(
+        409,
+        'REVERT_IN_PROGRESS',
+        'A revert is currently in progress for this chat; please retry in a moment.',
+        'Сейчас выполняется откат этого диалога — повторите отправку через пару секунд.'
+      );
+    }
 
     const cleanText = text.trim();
     const safeAttachmentIds = [
@@ -2131,9 +2391,13 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           createdAt: nowTs,
           updatedAt: nowTs,
         };
-        rt.lastSentUserText = redactedUserText.trim();
-        rt.lastSentEffectiveText = this.redactor.redactString(effectiveText).trim();
-        rt.lastSentUserAtMs = nowTs;
+        this.recordMobileSentPrompt(
+          rt,
+          messageId,
+          redactedUserText,
+          this.redactor.redactString(effectiveText),
+          nowTs
+        );
         rt.lastActivityAt = nowTs;
         rt.row.updatedAt = nowTs;
         this.storage.saveMessage(windowId, immediateMsg);
@@ -2340,10 +2604,14 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       text: entry.effectiveText,
     });
 
-    // Stamp echo-suppression timestamp at actual dispatch time (works even after long queued waits)
-    rt.lastSentUserText = entry.redactedUserText.trim();
-    rt.lastSentEffectiveText = this.redactor.redactString(entry.effectiveText).trim();
-    rt.lastSentUserAtMs = Date.now();
+    // Stamp echo-suppression FIFO entry at actual dispatch time (works across normal, sendImmediate & queued turns)
+    this.recordMobileSentPrompt(
+      rt,
+      entry.messageId,
+      entry.redactedUserText,
+      this.redactor.redactString(entry.effectiveText),
+      Date.now()
+    );
 
     // Hybrid Live Desktop LS Gate (#15 §2 / RT-SYNC-01):
     // Check live Desktop LS availability + fresh GetPermissionSettings() ceiling!
@@ -2444,6 +2712,15 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     }
     rt.syncMode = 'isolated_cli';
 
+    if (lsRoute.desktopConnected && lsRoute.blockedReason) {
+      const canFallbackToCli =
+        Boolean(this.createWorkerProcess) ||
+        isAgyBinaryAvailable(this.config.agyBinaryPath).available;
+      if (!canFallbackToCli) {
+        throw new RemotePolicyLockedError(lsRoute.desktopPreset);
+      }
+    }
+
     const worker = await this.ensureWindowAttached(rt);
     const postAttachAbort = this.isTurnLaunchAborted(rt, turnGen, entry.deviceId);
     if (postAttachAbort.aborted) {
@@ -2540,9 +2817,34 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       rt.pendingFollowUps.length = 0;
       return;
     }
+    if (rt.pendingFollowUps.length === 0) {
+      rt.steerInterruptPending = false;
+      return;
+    }
+    // Opus W-A: Defer queued follow-up dispatch while a revert is in flight.
+    // MUST use `.then(resume, resume)` (never `.finally()`), because `.finally()` creates
+    // a derived rejecting promise on revert failure that causes Node 24 unhandledRejection crashes!
+    const activeRevert = rt.revertingPromise;
+    if (activeRevert) {
+      const resume = () => {
+        queueMicrotask(() => {
+          if (
+            !this.shuttingDown &&
+            !rt.row.closed &&
+            this.windows.get(rt.row.windowId) === rt &&
+            !rt.revertingPromise &&
+            rt.runState === 'idle' &&
+            rt.pendingFollowUps.length > 0
+          ) {
+            this.drainNextPendingFollowUp(rt, stopReason, error);
+          }
+        });
+      };
+      void activeRevert.then(resume, resume);
+      return;
+    }
     const wasSteerInterrupt = Boolean(rt.steerInterruptPending);
     rt.steerInterruptPending = false;
-    if (rt.pendingFollowUps.length === 0) return;
     if ((stopReason === 'cancelled' && !wasSteerInterrupt) || error !== null) {
       this.clearPendingFollowUps(rt, !this.shuttingDown);
       return;
@@ -2726,6 +3028,475 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     const worker = this.workers.get(rt.pool);
     if (worker && worker.isAlive()) {
       worker.notify('session/cancel', { sessionId: rt.row.acpSessionId });
+    }
+  }
+
+  private getRevertPathJailRoots(): { desktopBrainRoots: string[]; scratchRoots: string[] } {
+    const brainSet = new Set<string>([
+      this.desktopBrainRoot,
+      path.join(this.userProfile, '.gemini', 'antigravity', 'brain'),
+      path.join(this.userProfile, '.gemini', 'antigravity-cli', 'brain'),
+      ...(this.config.brainRoots ?? []),
+    ]);
+    const scratchSet = new Set<string>([
+      path.join(this.userProfile, '.gemini', 'antigravity', 'scratch'),
+      path.join(this.userProfile, '.gemini', 'antigravity-cli', 'scratch'),
+    ]);
+    return {
+      desktopBrainRoots: [...brainSet].filter(Boolean),
+      scratchRoots: [...scratchSet].filter(Boolean),
+    };
+  }
+
+  private mapDesktopRevertError(err: unknown): PromptRevertError {
+    if (err instanceof PromptRevertError || err instanceof RemotePolicyLockedError) {
+      return err as PromptRevertError;
+    }
+    const raw = err instanceof Error ? err.message : String(err ?? '');
+    const redacted = this.redactor.redactString(raw).slice(0, 240);
+    if (/cleared to save space/i.test(raw)) {
+      return new PromptRevertError(
+        409,
+        'REVERT_STEP_CLEARED',
+        STEP_CLEARED_REASON_EN,
+        'Нельзя откатить сообщение, очищенное для экономии места.'
+      );
+    }
+    if (/exceeded the storage limit|storage limit/i.test(raw)) {
+      return new PromptRevertError(
+        409,
+        'REVERT_STORAGE_LIMIT',
+        'Revert diff exceeded Antigravity storage limit.',
+        'Размер изменений для отката превышает лимит хранилища Antigravity.'
+      );
+    }
+    if (/failed to revert file/i.test(raw)) {
+      return new PromptRevertError(
+        409,
+        'REVERT_FILE_FAILED',
+        'Desktop failed to revert one or more files on disk.',
+        'Не удалось откатить один или несколько файлов на диске.'
+      );
+    }
+    return new PromptRevertError(
+      409,
+      'REVERT_FAILED',
+      redacted || 'Failed to revert conversation.',
+      `Не удалось откатить диалог: ${redacted || 'ошибка Desktop LS'}`
+    );
+  }
+
+  private resolveRevertAnchor(
+    windowId: string,
+    messageId: string
+  ): { rt: ActiveWindowRuntime; anchor: ChatMessageDto; lsStepIndex: number; wireStepIndex: number } {
+    const rt = this.windows.get(windowId);
+    if (!rt || rt.row.closed) {
+      throw new PromptRevertError(404, 'WINDOW_NOT_FOUND', 'Window not found.', 'Чат не найден.');
+    }
+    if (rt.syncMode !== 'live_desktop' || !this.desktopLs?.isConnected()) {
+      throw new PromptRevertError(
+        409,
+        'REVERT_UNSUPPORTED_MODE',
+        'Prompt revert is only available in live Antigravity Desktop sessions.',
+        'Откат сообщений доступен только в сессиях с подключённым Antigravity Desktop.'
+      );
+    }
+    if (typeof messageId !== 'string' || !messageId.trim() || messageId.length > 160) {
+      throw new PromptRevertError(400, 'INVALID_REQUEST', 'Valid messageId is required.', 'Некорректный ID сообщения.');
+    }
+    const anchor = this.storage.getMessageById(windowId, messageId.trim());
+    if (!anchor) {
+      throw new PromptRevertError(404, 'MESSAGE_NOT_FOUND', 'Message not found.', 'Сообщение не найдено.');
+    }
+    if (anchor.role !== 'user') {
+      throw new PromptRevertError(
+        400,
+        'INVALID_REQUEST',
+        'Only user prompt messages can be reverted.',
+        'Откатывать можно только сообщения пользователя.'
+      );
+    }
+    if (anchor.revertDisabledReason) {
+      throw new PromptRevertError(
+        409,
+        'REVERT_STEP_CLEARED',
+        this.redactor.redactString(anchor.revertDisabledReason),
+        'Нельзя откатить это сообщение (шаг очищен в Desktop).'
+      );
+    }
+    if (typeof anchor.lsStepIndex !== 'number' || !Number.isSafeInteger(anchor.lsStepIndex) || anchor.lsStepIndex < 0) {
+      throw new PromptRevertError(
+        409,
+        'REVERT_STEP_UNAVAILABLE',
+        'Message step index is not yet synced with Desktop.',
+        'Индекс шага сообщения ещё не синхронизирован с Desktop.'
+      );
+    }
+    // 1:1 Desktop Qac contract: stepIndex = userStepIndex - 1 (including -1 for Prompt #1 where userStepIndex === 0!)
+    return {
+      rt,
+      anchor,
+      lsStepIndex: anchor.lsStepIndex,
+      wireStepIndex: anchor.lsStepIndex - 1,
+    };
+  }
+
+  private buildSafeRevertPreviewItem(
+    rt: ActiveWindowRuntime,
+    raw: DesktopRawRevertFilePreview
+  ): RevertFilePreviewDto {
+    const localPath = parseFileUriToLocalPath(raw.fileUri);
+    const rawBase = localPath
+      ? path.basename(localPath)
+      : path.basename(raw.fileUri.replace(/^file:\/\//i, '').split(/[?#]/)[0] || 'file');
+    const basename = this.redactor.redactString(rawBase).replace(/[\r\n]/g, ' ').trim().slice(0, 120) || 'file';
+
+    let relativePath = basename;
+    if (localPath) {
+      const normLocal = path.resolve(localPath);
+      const normLocalCmp = process.platform === 'win32' ? normLocal.toLowerCase() : normLocal;
+      const tryRelUnder = (baseDir: string, prefix = ''): string | null => {
+        if (!baseDir) return null;
+        const normBase = path.resolve(baseDir);
+        const normBaseCmp = process.platform === 'win32' ? normBase.toLowerCase() : normBase;
+        if (normLocalCmp.startsWith(`${normBaseCmp}${path.sep}`)) {
+          const rel = path.relative(normBase, normLocal).replace(/\\/g, '/');
+          if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+            return prefix ? `${prefix}/${rel}` : rel;
+          }
+        }
+        return null;
+      };
+      const { desktopBrainRoots, scratchRoots } = this.getRevertPathJailRoots();
+      let foundRel: string | null = tryRelUnder(rt.row.cwd);
+      if (!foundRel) {
+        for (const r of this.resolvedRoots) {
+          foundRel = tryRelUnder(r.realPath, r.label);
+          if (foundRel) break;
+        }
+      }
+      if (!foundRel) {
+        for (const br of desktopBrainRoots) {
+          foundRel = tryRelUnder(path.join(br, rt.row.acpSessionId), 'artifacts');
+          if (foundRel) break;
+        }
+      }
+      if (!foundRel) {
+        for (const sr of scratchRoots) {
+          foundRel = tryRelUnder(sr, 'scratch');
+          if (foundRel) break;
+        }
+      }
+      if (foundRel) {
+        relativePath = this.redactor.redactString(foundRel).replace(/[\r\n]/g, ' ').trim().slice(0, 240) || basename;
+      }
+    }
+
+    const unifiedDiffPreview =
+      typeof raw.unifiedDiffPreview === 'string' && raw.unifiedDiffPreview.length > 0
+        ? this.redactor.redactString(raw.unifiedDiffPreview)
+        : null;
+
+    return {
+      basename,
+      relativePath,
+      action: raw.action,
+      addedLines: raw.addedLines,
+      removedLines: raw.removedLines,
+      unifiedDiffPreview,
+    };
+  }
+
+  private checkRevertTargetPathAllowed(
+    rt: ActiveWindowRuntime,
+    fileUri: string
+  ): { allowed: boolean; reason: string | null } {
+    const localPath = parseFileUriToLocalPath(fileUri);
+    if (!localPath) {
+      return { allowed: false, reason: 'INVALID_FILE_URI' };
+    }
+    const { desktopBrainRoots, scratchRoots } = this.getRevertPathJailRoots();
+    return isRevertTargetPathAllowed(localPath, {
+      cascadeId: rt.row.acpSessionId,
+      desktopBrainRoots,
+      scratchRoots,
+      dataDir: this.config.dataDir,
+      windowCwd: rt.row.cwd,
+      allowedWorkspaceRoots: this.resolvedRoots.map((r) => r.realPath),
+      extraDeniedSegments: this.config.extraDeniedSegments,
+    });
+  }
+
+  private assertAllRevertTargetsAllowed(
+    rt: ActiveWindowRuntime,
+    previews: DesktopRawRevertFilePreview[]
+  ): void {
+    for (const item of previews) {
+      const verdict = this.checkRevertTargetPathAllowed(rt, item.fileUri);
+      if (!verdict.allowed) {
+        if (verdict.reason === 'INVALID_FILE_URI') {
+          throw new PromptRevertError(
+            403,
+            'PATH_DENIED',
+            'Revert blocked: target file URI is invalid or outside allowed local paths.',
+            'Откат заблокирован: недопустимый путь файла.'
+          );
+        }
+        throw new PromptRevertError(
+          403,
+          'PATH_DENIED',
+          'Revert blocked: one or more target files reside in a protected path (use conversation-only revert instead).',
+          'Откат файлов заблокирован: один из файлов находится в защищённой папке (отключите «Откатить изменения файлов», чтобы откатить только диалог).'
+        );
+      }
+    }
+  }
+
+  /**
+   * 1:1 Desktop `GetRevertPreview` wrapper (v1.0.10 WS3 / CB-07 / RT-V1010-01 / RT-V1010-04):
+   * Never trusts client `stepIndex` or `cascadeId`; enforces `PathJail` on EVERY target so
+   * protected/out-of-workspace files NEVER leak paths, line counts, or `unifiedDiffPreview`,
+   * redacts allowed diffs, and caps at 50 files.
+   */
+  async getRevertPreview(windowId: string, messageId: string): Promise<RevertPreviewResponseDto> {
+    const { rt, wireStepIndex } = this.resolveRevertAnchor(windowId, messageId);
+    const ls = this.desktopLs!;
+    const overrideConfig = ls.buildCascadeConfigForTurn(
+      rt.row.policy,
+      rt.row.model,
+      rt.row.thoughtLevel
+    );
+    try {
+      const rawPreviews = await ls.getRevertPreview({
+        cascadeId: rt.row.acpSessionId,
+        stepIndex: wireStepIndex,
+        overrideConfig,
+      });
+      const filesTruncated = rawPreviews.length > MAX_REVERT_PREVIEW_FILES;
+      let blockedCount = 0;
+      const files: RevertFilePreviewDto[] = [];
+      for (let i = 0; i < rawPreviews.length; i++) {
+        const p = rawPreviews[i];
+        const verdict = this.checkRevertTargetPathAllowed(rt, p.fileUri);
+        if (!verdict.allowed) {
+          blockedCount += 1;
+          if (i < MAX_REVERT_PREVIEW_FILES) {
+            files.push({
+              basename: '[protected file]',
+              relativePath: '[protected file]',
+              action: p.action,
+              addedLines: null,
+              removedLines: null,
+              unifiedDiffPreview: null,
+            });
+          }
+          continue;
+        }
+        if (i < MAX_REVERT_PREVIEW_FILES) {
+          files.push(this.buildSafeRevertPreviewItem(rt, p));
+        }
+      }
+      const error =
+        blockedCount > 0
+          ? 'One or more files reside in protected paths and cannot be reverted from mobile; uncheck "Revert file changes" to rewind conversation only.'
+          : null;
+      const errorRu =
+        blockedCount > 0
+          ? 'Один или несколько файлов находятся в защищённых папках и не могут быть откатаны с телефона; снимите галочку «Откатить изменения файлов», чтобы откатить только диалог.'
+          : null;
+      return { files, filesTruncated, error, errorRu };
+    } catch (err) {
+      throw this.mapDesktopRevertError(err);
+    }
+  }
+
+  /**
+   * 1:1 Desktop `RevertToCascadeStep` execution (v1.0.10 WS3 / CB-07, CB-08, CB-09):
+   * - Serialized per window (`409 REVERT_IN_PROGRESS`).
+   * - Re-verifies `GetPermissionSettings(true)` + `canExecuteOnDesktopLs()` (`RT-SYNC-01`).
+   * - Verifies ALL `GetRevertPreview` targets through `PathJail` (`CB-09` carve-out) when `conversationOnly === false`.
+   * - Awaits `CancelCascadeInvocation` up to 5s if active turn is running (`409 TURN_STILL_RUNNING` on timeout).
+   * - Truncates SQLite safely via hybrid `deleteMessagesFromRevertAnchor`, resets `lsStep*` runtime maps,
+   *   re-attaches `StreamAgentStateUpdates`, and emits `chatReverted` + audit entry.
+   */
+  async revertPrompt(
+    windowId: string,
+    messageId: string,
+    conversationOnly: boolean,
+    actor = 'mobile'
+  ): Promise<RevertExecuteResponseDto> {
+    const { rt, anchor, lsStepIndex, wireStepIndex } = this.resolveRevertAnchor(windowId, messageId);
+    if (rt.revertingPromise) {
+      throw new PromptRevertError(
+        409,
+        'REVERT_IN_PROGRESS',
+        'A revert is already in progress for this chat.',
+        'Откат этого диалога уже выполняется.'
+      );
+    }
+
+    const ls = this.desktopLs!;
+    const runPromise = (async (): Promise<RevertExecuteResponseDto> => {
+      // 1. RT-SYNC-01: Re-verify Desktop permission ceiling against Bridge remote policy
+      const perm = await ls.getPermissionSettings(true).catch(() => null);
+      const gate = canExecuteOnDesktopLs(perm?.globalPreset, rt.row.policy, this.capabilities);
+      if (!gate.allowed) {
+        throw new RemotePolicyLockedError(perm?.globalPreset);
+      }
+
+      const overrideConfig = ls.buildCascadeConfigForTurn(
+        rt.row.policy,
+        rt.row.model,
+        rt.row.thoughtLevel
+      );
+
+      // 2. Pre-flight PathJail check on ALL previewed file edits when reverting files (CB-09)
+      let revertedFilesCount = 0;
+      if (!conversationOnly) {
+        let initialPreviews: DesktopRawRevertFilePreview[];
+        try {
+          initialPreviews = await ls.getRevertPreview({
+            cascadeId: rt.row.acpSessionId,
+            stepIndex: wireStepIndex,
+            overrideConfig,
+          });
+        } catch (err) {
+          throw this.mapDesktopRevertError(err);
+        }
+        this.assertAllRevertTargetsAllowed(rt, initialPreviews);
+        revertedFilesCount = initialPreviews.length;
+      }
+
+      // 3. Clear queued follow-ups & auto-deny any pending window permissions
+      rt.steerInterruptPending = false;
+      rt.cancelGeneration += 1;
+      this.clearPendingFollowUps(rt, true);
+      for (const [permId, entry] of [...this.pendingPermissions.entries()]) {
+        if (entry.dto.windowId === windowId) {
+          await this.respondPermission(permId, 'deny', 'revert').catch(() => {});
+        }
+      }
+
+      // 4. If a turn is currently running, cancel and wait up to 5s for idle
+      if (rt.runState === 'running') {
+        await ls.cancelCascadeInvocation(rt.row.acpSessionId).catch(() => {});
+        const cancelDeadline = Date.now() + REVERT_CANCEL_WAIT_MS;
+        while (rt.runState === 'running' && Date.now() < cancelDeadline && !this.shuttingDown) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (rt.runState === 'running') {
+          throw new PromptRevertError(
+            409,
+            'TURN_STILL_RUNNING',
+            'Active turn did not stop within 5 seconds; please retry revert.',
+            'Текущий ответ не остановился за 5 секунд; повторите откат.'
+          );
+        }
+        // Re-check PathJail after stopping an active turn so late writes cannot slip through
+        if (!conversationOnly) {
+          let postCancelPreviews: DesktopRawRevertFilePreview[];
+          try {
+            postCancelPreviews = await ls.getRevertPreview({
+              cascadeId: rt.row.acpSessionId,
+              stepIndex: wireStepIndex,
+              overrideConfig,
+            });
+          } catch (err) {
+            throw this.mapDesktopRevertError(err);
+          }
+          this.assertAllRevertTargetsAllowed(rt, postCancelPreviews);
+          revertedFilesCount = postCancelPreviews.length;
+        }
+      }
+
+      // 5. Invoke RevertToCascadeStep (1:1 Desktop contract: omits suppressErrorStep)
+      try {
+        await ls.revertToCascadeStep({
+          cascadeId: rt.row.acpSessionId,
+          stepIndex: wireStepIndex,
+          conversationOnly: Boolean(conversationOnly),
+          overrideConfig,
+        });
+      } catch (err) {
+        throw this.mapDesktopRevertError(err);
+      }
+
+      // 6. Atomically reset Bridge runtime caches & SQLite message history from anchor (CB-08)
+      rt.lsStepCreatedAt.clear();
+      rt.lsStepFinalizedAgent.clear();
+      rt.lsStepEmittedText.clear();
+      rt.lsStepEmittedThought.clear();
+      rt.lsStepLastToolSig.clear();
+      rt.lsThoughtSteps.clear();
+      rt.lsFinalizedThoughtStepIndices.clear();
+      rt.lsActiveThoughtGroupId = null;
+      rt.lsActiveThoughtFirstStepIdx = null;
+      rt.lsActiveThoughtCreatedAt = 0;
+      rt.lsActiveThoughtUpdatedAt = 0;
+      rt.lsLastThoughtEmitSig = '';
+      rt.lsLastPersistedThoughtSig = '';
+      rt.activeAgentMsgId = null;
+      rt.activeAgentText = '';
+      rt.emittedAgentText = '';
+      rt.activeAgentCreatedAt = 0;
+      rt.activeAgentUpdatedAt = 0;
+      rt.lsSeenRunning = false;
+      rt.recentMobileSentPrompts = [];
+      rt.runState = 'idle';
+      this.fastForwardTranscriptOffset(rt);
+
+      this.storage.deleteMessagesFromRevertAnchor(windowId, anchor.messageId, lsStepIndex);
+
+      if (rt.lsReattachTimer) {
+        clearTimeout(rt.lsReattachTimer);
+        rt.lsReattachTimer = null;
+      }
+      if (rt.lsStateStream) {
+        rt.lsStateStream.close();
+        rt.lsStateStream = null;
+        rt.lsSubscribedCascadeId = null;
+      }
+      if (!this.shuttingDown && !rt.row.closed && this.desktopLs?.isConnected()) {
+        this.ensureLsStateStream(rt);
+      }
+
+      rt.lastActivityAt = Date.now();
+      rt.row.updatedAt = rt.lastActivityAt;
+      this.storage.upsertWindow(rt.row);
+      this.storage.appendAudit(
+        'chat.prompt_reverted',
+        actor,
+        `windowId=${windowId} stepIndex=${lsStepIndex} wireStepIndex=${wireStepIndex} conversationOnly=${Boolean(conversationOnly)} files=${revertedFilesCount}`
+      );
+
+      const payload: ChatRevertedPayloadDto = {
+        windowId,
+        revertedFromMessageId: anchor.messageId,
+        restoredPromptText: anchor.text,
+        conversationOnly: Boolean(conversationOnly),
+        revertedFilesCount,
+      };
+      this.emit('chatReverted', payload);
+      this.emit('windowUpdated', this.buildWindowSummary(rt));
+      this.emit('activityChanged', this.hasRunningTurns());
+
+      return {
+        ok: true,
+        revertedFromMessageId: anchor.messageId,
+        restoredPromptText: anchor.text,
+        conversationOnly: Boolean(conversationOnly),
+        revertedFilesCount,
+      };
+    })();
+
+    rt.revertingPromise = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (rt.revertingPromise === runPromise) {
+        rt.revertingPromise = null;
+      }
     }
   }
 
@@ -3054,6 +3825,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
     // RT-SYNC-01: Mandatory fresh GetPermissionSettings() ceiling check before EVERY mutating RPC!
     const perm = await this.desktopLs.getPermissionSettings(true);
+    this.jetboxIngestDefaults = {
+      initial: false,
+      uiModels: this.jetboxIngestDefaults?.uiModels,
+      defaultPolicy: deriveInitialWindowPolicy(perm?.globalPreset, this.capabilities),
+      desktopPreset: perm?.globalPreset,
+    };
     const gate = canExecuteOnDesktopLs(perm?.globalPreset, rt.row.policy, this.capabilities);
     return {
       useLiveDesktop: gate.allowed,
@@ -3095,6 +3872,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           rt.row.availableModels = uiModels;
           healedChanged = true;
         }
+        // v1.0.9: If cached window model is absent from the user's live account catalog
+        // (e.g. legacy default `gemini-4-neon` on a public account), heal to the first available live model.
+        if (!uiModels.some((m) => m.id === rt.row.model)) {
+          rt.row.model = uiModels[0].id;
+          healedChanged = true;
+        }
       }
       if (!rt.attachedWorker) {
         const gate = canExecuteOnDesktopLs(permSettings?.globalPreset, rt.row.policy, this.capabilities);
@@ -3115,32 +3898,49 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
     // Refresh Antigravity Projects first (<30ms) so JetboxSubscribeToSummaries maps project chats immediately
     const defaultPolicy = deriveInitialWindowPolicy(permSettings?.globalPreset, this.capabilities);
+    this.jetboxIngestDefaults = {
+      initial: Boolean(options?.initial),
+      uiModels: uiModels.length > 0 ? uiModels : this.jetboxIngestDefaults?.uiModels,
+      defaultPolicy,
+      desktopPreset: permSettings?.globalPreset,
+    };
     await this.refreshDesktopProjects().catch(() => []);
 
     if (options?.initial) {
       // On initial startup, JetboxSubscribeToSummaries streams all 500+ summaries in ~20ms on Antigravity 2.36+
-      this.jetboxIngestDefaults = {
-        initial: true,
-        uiModels,
-        defaultPolicy,
-        desktopPreset: permSettings?.globalPreset,
-      };
       try {
         this.startDesktopLsSummaryStream();
         await this.waitForInitialJetboxBurst(350);
       } finally {
-        this.jetboxIngestDefaults = null;
+        if (this.jetboxIngestDefaults) {
+          this.jetboxIngestDefaults.initial = false;
+        }
       }
     }
 
     if (options?.initial && this.jetboxActiveSummaries.size > 0) {
-      // BRG-07: Do NOT run authoritative project/general pruning off an initial partial Jetbox burst
-      // (a multi-frame initial snapshot can arrive over >50ms on large histories). The periodic
-      // fetchAuthoritativeDesktopSummaries() reconcile will safely prune archived/deleted windows.
+      // W1 (v1.0.10): Never blind-prune at 8s off an initial partial Jetbox burst.
+      // Schedule ONE non-blocking verified authoritative reconcile after startup settles (15s).
+      if (this.initialReconcileTimer) {
+        clearTimeout(this.initialReconcileTimer);
+        this.initialReconcileTimer = null;
+      }
+      this.initialReconcileTimer = setTimeout(() => {
+        this.initialReconcileTimer = null;
+        if (this.shuttingDown || !this.desktopLs?.isConnected()) return;
+        if (this.hasRunningTurns()) return;
+        void this.reconcileDesktopSync({ fromBackgroundTimer: false }).catch(() => {});
+      }, STARTUP_VERIFIED_RECONCILE_DELAY_MS);
+      this.initialReconcileTimer.unref();
     } else {
       // Fallback when JetboxSubscribeToSummaries does not push an initial snapshot (or on reconnect): query ListConversations
-      const { generalList, projectSummaries, combined, generalSucceeded, succeededProjectKeys } =
-        await this.fetchAuthoritativeDesktopSummaries();
+      const {
+        generalList,
+        projectSummaries,
+        combined,
+        generalComplete,
+        completeProjectKeys,
+      } = await this.fetchAuthoritativeDesktopSummaries();
       if (combined.length > 0) {
         this.ingestDesktopLsSummaries(combined, {
           initial: options?.initial,
@@ -3150,8 +3950,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         });
         await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
           emitClose: !options?.initial,
-          generalAuthoritative: generalSucceeded,
-          authoritativeProjectKeys: succeededProjectKeys,
+          generalComplete,
+          completeProjectKeys,
         });
       }
       this.startDesktopLsSummaryStream();
@@ -3214,7 +4014,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
               !item.projectId ||
               item.projectId === GENERAL_CHAT_PROJECT_ID ||
               this.knownDesktopProjects.has(item.projectId);
-            if (item.archived || item.parentConversationId || !isAllowedProj) {
+            if (item.archived || item.parentConversationId || !isAllowedProj || item.isHollowTombstone) {
               this.jetboxActiveSummaries.delete(item.cascadeId);
             } else {
               if (this.jetboxActiveSummaries.has(item.cascadeId)) {
@@ -3240,6 +4040,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         () => {
           this.lsSummaryStream = null;
           this.jetboxActiveSummaries.clear();
+        this.jetboxIngestDefaults = null;
           void this.handleDesktopLsDisconnect();
         }
       );
@@ -3277,7 +4078,9 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
     projectSummaries: DesktopConversationSummary[];
     combined: DesktopConversationSummary[];
     generalSucceeded: boolean;
+    generalComplete: boolean;
     succeededProjectKeys: Set<string>;
+    completeProjectKeys: Set<string>;
   }> {
     if (!this.desktopLs || !this.desktopLs.isConnected() || this.shuttingDown) {
       return {
@@ -3285,16 +4088,20 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         projectSummaries: [],
         combined: [],
         generalSucceeded: false,
+        generalComplete: false,
         succeededProjectKeys: new Set(),
+        completeProjectKeys: new Set(),
       };
     }
     const projects = await this.refreshDesktopProjects().catch(() => []);
     let generalSucceeded = false;
+    let generalComplete = false;
     const generalRaw = await this.desktopLs
-      .listConversations(GENERAL_LIST_FETCH_LIMIT, { projectId: GENERAL_CHAT_PROJECT_ID })
-      .then((list) => {
+      .listConversationsWithStatus(GENERAL_LIST_FETCH_LIMIT, { projectId: GENERAL_CHAT_PROJECT_ID })
+      .then((res) => {
         generalSucceeded = true;
-        return list;
+        generalComplete = res.complete;
+        return res.items;
       })
       .catch(() => [] as DesktopConversationSummary[]);
     const generalList = generalRaw.map((s) => ({
@@ -3304,6 +4111,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
     const projectSummaries: DesktopConversationSummary[] = [];
     const succeededProjectKeys = new Set<string>();
+    const completeProjectKeys = new Set<string>();
     if (projects.length > 0) {
       const batchSize = 2;
       for (let i = 0; i < projects.length; i += batchSize) {
@@ -3312,10 +4120,13 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         const perProjLists = await Promise.all(
           slice.map((proj) =>
             this.desktopLs!
-              .listConversations(PER_PROJECT_LIST_FETCH_LIMIT, { projectId: proj.projectId })
-              .then((list) => {
+              .listConversationsWithStatus(PER_PROJECT_LIST_FETCH_LIMIT, { projectId: proj.projectId })
+              .then((res) => {
                 succeededProjectKeys.add(proj.projectKey);
-                return list.map((s) => ({
+                if (res.complete) {
+                  completeProjectKeys.add(proj.projectKey);
+                }
+                return res.items.map((s) => ({
                   ...s,
                   projectId: s.projectId || proj.projectId,
                   workspaceUris:
@@ -3336,8 +4147,71 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       projectSummaries,
       combined: [...generalList, ...projectSummaries],
       generalSucceeded,
+      generalComplete,
       succeededProjectKeys,
+      completeProjectKeys,
     };
+  }
+
+  /**
+   * Bounded self-healing verification for pre-existing ghost rows when Jetbox emits a
+   * hollow CLI tombstone (Target 2B + Opus W5: bounded Map <=500, cleanup on completion,
+   * exponential retry backoff on transient LS errors).
+   */
+  private async verifyAndPruneHollowCandidate(
+    windowId: string,
+    cascadeId: string,
+    emitClose: boolean
+  ): Promise<void> {
+    if (this.shuttingDown || !this.desktopLs?.isConnected()) return;
+    const now = Date.now();
+    const prev = this.pendingTombstoneChecks.get(cascadeId);
+    if (prev) {
+      if (prev.inFlight) return;
+      if (prev.attempts >= TOMBSTONE_RETRY_BACKOFFS_MS.length || now < prev.nextRetryAt) return;
+    } else if (this.pendingTombstoneChecks.size >= MAX_TOMBSTONE_TRACK_ENTRIES) {
+      const oldestKey = this.pendingTombstoneChecks.keys().next().value;
+      if (oldestKey !== undefined) this.pendingTombstoneChecks.delete(oldestKey);
+    }
+
+    const state = {
+      inFlight: true,
+      attempts: prev ? prev.attempts : 0,
+      nextRetryAt: 0,
+    };
+    this.pendingTombstoneChecks.set(cascadeId, state);
+    try {
+      const meta = await this.desktopLs.getConversation(cascadeId).catch(() => null);
+      if (this.shuttingDown) {
+        this.pendingTombstoneChecks.delete(cascadeId);
+        return;
+      }
+      if (meta === null) {
+        const delay =
+          TOMBSTONE_RETRY_BACKOFFS_MS[Math.min(state.attempts, TOMBSTONE_RETRY_BACKOFFS_MS.length - 1)];
+        this.pendingTombstoneChecks.set(cascadeId, {
+          inFlight: false,
+          attempts: state.attempts + 1,
+          nextRetryAt: Date.now() + delay,
+        });
+        return;
+      }
+      this.pendingTombstoneChecks.delete(cascadeId);
+      if (!meta.exists || meta.archived) {
+        const rt = this.windows.get(windowId);
+        if (rt && rt.isDesktopSynced && rt.runState !== 'running') {
+          this.pruneWindowLocally(windowId, emitClose);
+        }
+      }
+    } catch {
+      const delay =
+        TOMBSTONE_RETRY_BACKOFFS_MS[Math.min(state.attempts, TOMBSTONE_RETRY_BACKOFFS_MS.length - 1)];
+      this.pendingTombstoneChecks.set(cascadeId, {
+        inFlight: false,
+        attempts: state.attempts + 1,
+        nextRetryAt: Date.now() + delay,
+      });
+    }
   }
 
   private ingestDesktopLsSummaries(
@@ -3368,13 +4242,17 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
   ): void {
 
     // Immediately prune any open window that Desktop explicitly marked as archived
-    // or moved into an unknown unregistered internal CLI stub project
+    // or moved into an unknown unregistered internal CLI stub project; self-heal hollow tombstones (Target 2B)
     for (const s of summaries) {
       if (!s.cascadeId) continue;
       const mappedId = this.acpSessionToWindowId.get(s.cascadeId);
       if (!mappedId) continue;
       const existingRt = this.windows.get(mappedId);
       if (!existingRt || existingRt.runState === 'running') continue;
+      if (s.isHollowTombstone && existingRt.isDesktopSynced) {
+        void this.verifyAndPruneHollowCandidate(mappedId, s.cascadeId, !options?.initial);
+        continue;
+      }
       const isAllowedProject =
         !s.projectId ||
         s.projectId === GENERAL_CHAT_PROJECT_ID ||
@@ -3393,15 +4271,24 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       Math.max(this.config.syncDesktopWindowsLimit ?? 500, dynamicCap)
     );
     const sorted = [...summaries]
-      .filter(
-        (s) =>
-          s.cascadeId &&
-          !s.archived &&
-          !s.parentConversationId &&
-          (!s.projectId ||
-            s.projectId === GENERAL_CHAT_PROJECT_ID ||
-            this.knownDesktopProjects.has(s.projectId))
-      )
+      .filter((s) => {
+        if (!s.cascadeId || s.archived || s.parentConversationId) return false;
+        if (s.isHollowTombstone) return false;
+        // W3: Check running BEFORE dropping updatedAtMs <= 0 so live running frames without timestamps never stall!
+        if (s.runState !== 'running' && s.updatedAtMs <= 0) return false;
+        const isAllowedProject =
+          !s.projectId ||
+          s.projectId === GENERAL_CHAT_PROJECT_ID ||
+          this.knownDesktopProjects.has(s.projectId);
+        if (!isAllowedProject) return false;
+        // Preserve already-tracked mobile win_* windows even while newly created / untitled
+        const mappedId = this.acpSessionToWindowId.get(s.cascadeId);
+        const mappedRt = mappedId ? this.windows.get(mappedId) : undefined;
+        if (mappedRt && !mappedRt.isDesktopSynced) return true;
+        // Filter unstarted 0-step untitled blank Desktop tabs until user actually starts them
+        if (isUnstartedBlankDesktopSummary(s)) return false;
+        return true;
+      })
       .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
       .slice(0, limit);
 
@@ -3446,7 +4333,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             existingRt.row.title = incomingTitle;
             changed = true;
           }
-          if (item.updatedAtMs > existingRt.row.updatedAt) {
+          if (item.updatedAtMs > 0 && item.updatedAtMs > existingRt.row.updatedAt) {
             existingRt.row.updatedAt = item.updatedAtMs;
             changed = true;
           }
@@ -3508,8 +4395,24 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
       const windowId = computeDesktopWindowId(cascadeId);
       const priorStored = this.storage.getWindowIncludingClosed(windowId);
-      if (priorStored && priorStored.closed && item.updatedAtMs <= priorStored.updatedAt + 2_000) {
-        continue;
+      if (priorStored && priorStored.closed) {
+        // CB-05 + Opus W2: Resurrect blank-pruned Desktop tabs as soon as they gain a title/step/running,
+        // while strictly honoring explicit user closure of custom-titled real chats!
+        const wasBlankPlaceholder = isDefaultConversationTitle(priorStored.title);
+        const newlyActivatedFromBlank =
+          wasBlankPlaceholder &&
+          (item.hasRealTitleOrSummary === true ||
+            (typeof item.stepCount === 'number' && item.stepCount > 0) ||
+            item.runState === 'running');
+        const activelyRunningNow = item.runState === 'running';
+        const hasNewerTimestamp =
+          item.updatedAtMs > 0 && item.updatedAtMs > priorStored.updatedAt + 2_000;
+        if (
+          isUnstartedBlankDesktopSummary(item) ||
+          (!newlyActivatedFromBlank && !activelyRunningNow && !hasNewerTimestamp)
+        ) {
+          continue;
+        }
       }
 
       const matchedWs = matchWorkspaceRootFromUris(item.workspaceUris, this.resolvedRoots);
@@ -3546,6 +4449,19 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             : 'isolated_cli'
           : 'live_desktop';
 
+      const liveUiModels =
+        options?.uiModels && options.uiModels.length > 0
+          ? options.uiModels
+          : this.jetboxIngestDefaults?.uiModels && this.jetboxIngestDefaults.uiModels.length > 0
+            ? this.jetboxIngestDefaults.uiModels
+            : [];
+      const priorModelAllowed =
+        Boolean(priorHealed?.model) &&
+        (liveUiModels.length === 0 || liveUiModels.some((m) => m.id === priorHealed!.model));
+      const resolvedModel = priorModelAllowed
+        ? priorHealed!.model
+        : this.pickDefaultModelFromCatalog(liveUiModels);
+
       const row: StoredWindowRow = {
         windowId,
         acpSessionId: cascadeId,
@@ -3555,10 +4471,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         projectKey: matchedProj?.projectKey ?? priorStored?.projectKey ?? null,
         projectName: matchedProj?.name ?? priorStored?.projectName ?? null,
         policy: effectivePolicy,
-        model: priorHealed?.model || 'gemini-4-neon',
+        model: resolvedModel,
         availableModels:
-          options?.uiModels && options.uiModels.length > 0
-            ? options.uiModels
+          liveUiModels.length > 0
+            ? liveUiModels
             : priorStored && priorStored.availableModels.length > 0
               ? this.sanitizeAvailableModels(priorStored.availableModels)
               : DEFAULT_ACP_MODELS,
@@ -3568,8 +4484,16 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             ? priorStored.availableThoughtLevels
             : DEFAULT_THOUGHT_LEVELS,
         unreadCount: 0,
-        createdAt: priorStored?.createdAt || item.createdAtMs,
-        updatedAt: item.updatedAtMs,
+        createdAt:
+          priorStored?.createdAt ||
+          item.createdAtMs ||
+          (item.runState === 'running' ? Date.now() : item.updatedAtMs),
+        updatedAt:
+          item.updatedAtMs > 0
+            ? item.updatedAtMs
+            : item.createdAtMs > 0
+              ? item.createdAtMs
+              : priorStored?.updatedAt || Date.now(),
         closed: false,
       };
 
@@ -3690,11 +4614,35 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       }
     }
     rt.lsActiveThoughtGroupId = null;
+    rt.lsActiveThoughtFirstStepIdx = null;
     rt.lsActiveThoughtCreatedAt = 0;
     rt.lsActiveThoughtUpdatedAt = 0;
     rt.lsThoughtSteps.clear();
     rt.lsLastThoughtEmitSig = '';
     rt.lsLastPersistedThoughtSig = '';
+  }
+
+  private recordMobileSentPrompt(
+    rt: ActiveWindowRuntime,
+    messageId: string,
+    redactedText: string,
+    effectiveText: string,
+    sentAtMs: number
+  ): void {
+    const cutoff = sentAtMs - MOBILE_ECHO_TTL_MS;
+    rt.recentMobileSentPrompts = rt.recentMobileSentPrompts.filter((e) => e.sentAtMs >= cutoff);
+    rt.recentMobileSentPrompts.push({
+      messageId,
+      redactedText: redactedText.trim(),
+      effectiveText: effectiveText.trim(),
+      sentAtMs,
+    });
+    if (rt.recentMobileSentPrompts.length > MAX_RECENT_MOBILE_PROMPTS) {
+      rt.recentMobileSentPrompts.splice(
+        0,
+        rt.recentMobileSentPrompts.length - MAX_RECENT_MOBILE_PROMPTS
+      );
+    }
   }
 
   private flushLsActiveThoughtGroup(rt: ActiveWindowRuntime, resetAfterFlush: boolean): void {
@@ -3709,7 +4657,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       .map(([, v]) => v);
     const thCreatedAt = rt.lsActiveThoughtCreatedAt || Date.now();
     const thUpdatedAt = rt.lsActiveThoughtUpdatedAt || thCreatedAt;
-    const thMsg = buildCoalescedThoughtMessage(
+    const baseThMsg = buildCoalescedThoughtMessage(
       rt.lsActiveThoughtGroupId,
       ordered,
       thCreatedAt,
@@ -3717,6 +4665,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
       this.redactor,
       thUpdatedAt
     );
+    const thMsg: ChatMessageDto =
+      rt.lsActiveThoughtFirstStepIdx !== null
+        ? { ...baseThMsg, lsStepIndex: rt.lsActiveThoughtFirstStepIdx }
+        : baseThMsg;
     const sig = `final|${thMsg.text}|${thMsg.thoughtStepCount}|${thMsg.thoughtSummary ?? ''}|${(thMsg.thoughtSteps ?? []).join('\u001f')}`;
     if (rt.lsLastPersistedThoughtSig !== sig || !this.storage.hasMessage(thMsg.messageId)) {
       this.storage.saveMessage(rt.row.windowId, thMsg);
@@ -3808,29 +4760,73 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         void this.handleLsRequestedInteraction(rt, step.requestedInteraction);
       }
 
-      // 3. User input steps (Laptop -> Phone real-time sync, suppressing echo of mobile prompt just sent)
+      // 3. User input steps (Laptop -> Phone real-time sync + v1.0.10 CB-08 lsStepIndex & isMobileEcho backfill)
       if (step.userText || step.hasMedia) {
         this.flushLsActiveThoughtGroup(rt, true);
         const cleanUser = this.redactor.redactString(step.userText || '[Фото]').slice(0, 32_000);
         const trimmedClean = cleanUser.trim();
-        const isMobileEcho =
-          Date.now() - rt.lastSentUserAtMs < 15_000 &&
-          ((rt.lastSentUserText !== null && trimmedClean === rt.lastSentUserText) ||
-            (rt.lastSentEffectiveText !== null && trimmedClean === rt.lastSentEffectiveText));
-        const msgId = `msg_${windowId}_u_${stepIdx}`;
-        if (!isMobileEcho && !this.storage.hasMessage(msgId)) {
-          const userMsg: ChatMessageDto = {
-            messageId: msgId,
-            role: 'user',
-            text: cleanUser,
-            isStreaming: false,
-            hasImage: Boolean(step.hasMedia),
-            createdAt: stepCreatedAt,
-            updatedAt: stepCreatedAt,
-          };
-          this.storage.saveMessage(windowId, userMsg);
-          this.emit('chatMessage', windowId, userMsg);
-          markActivity(stepCreatedAt);
+        const revertDisabledReason =
+          step.status === 'CORTEX_STEP_STATUS_CLEARED' ? STEP_CLEARED_REASON_EN : null;
+        const nowEchoMs = Date.now();
+        rt.recentMobileSentPrompts = rt.recentMobileSentPrompts.filter(
+          (e) => nowEchoMs - e.sentAtMs < MOBILE_ECHO_TTL_MS
+        );
+        const echoEntry =
+          rt.recentMobileSentPrompts.find((e) => e.matchedStepIndex === stepIdx) ??
+          rt.recentMobileSentPrompts.find(
+            (e) =>
+              e.matchedStepIndex === undefined &&
+              (trimmedClean === e.redactedText || trimmedClean === e.effectiveText)
+          );
+
+        if (echoEntry) {
+          const storedEcho = this.storage.getMessageById(windowId, echoEntry.messageId);
+          const metaChanged =
+            echoEntry.matchedStepIndex !== stepIdx ||
+            !storedEcho ||
+            storedEcho.lsStepIndex !== stepIdx ||
+            (storedEcho.revertDisabledReason ?? null) !== revertDisabledReason;
+          echoEntry.matchedStepIndex = stepIdx;
+          if (metaChanged) {
+            this.storage.updateMessageRevertMeta(
+              windowId,
+              echoEntry.messageId,
+              stepIdx,
+              revertDisabledReason
+            );
+            const refreshed = this.storage.getMessageById(windowId, echoEntry.messageId);
+            if (refreshed) {
+              this.emit('chatMessage', windowId, refreshed);
+            }
+          }
+        } else {
+          const msgId = `msg_${windowId}_u_${stepIdx}`;
+          const existingMsg = this.storage.getMessageById(windowId, msgId);
+          if (!existingMsg) {
+            const userMsg: ChatMessageDto = {
+              messageId: msgId,
+              role: 'user',
+              text: cleanUser,
+              isStreaming: false,
+              hasImage: Boolean(step.hasMedia),
+              lsStepIndex: stepIdx,
+              ...(revertDisabledReason ? { revertDisabledReason } : {}),
+              createdAt: stepCreatedAt,
+              updatedAt: stepCreatedAt,
+            };
+            this.storage.saveMessage(windowId, userMsg);
+            this.emit('chatMessage', windowId, userMsg);
+            markActivity(stepCreatedAt);
+          } else if (
+            existingMsg.lsStepIndex !== stepIdx ||
+            (existingMsg.revertDisabledReason ?? null) !== revertDisabledReason
+          ) {
+            this.storage.updateMessageRevertMeta(windowId, msgId, stepIdx, revertDisabledReason);
+            const refreshed = this.storage.getMessageById(windowId, msgId);
+            if (refreshed) {
+              this.emit('chatMessage', windowId, refreshed);
+            }
+          }
         }
       }
 
@@ -3844,6 +4840,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         const bullet = extractThoughtStepBullet(safeThought, safeFocus);
         if (!rt.lsActiveThoughtGroupId) {
           rt.lsActiveThoughtGroupId = `msg_${windowId}_thg_${stepIdx}`;
+          rt.lsActiveThoughtFirstStepIdx = stepIdx;
           rt.lsActiveThoughtCreatedAt = Math.max(1, stepCreatedAt - 1);
           rt.lsActiveThoughtUpdatedAt = Math.max(rt.lsActiveThoughtCreatedAt, stepUpdatedAt);
         }
@@ -3859,7 +4856,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           rt.lsActiveThoughtUpdatedAt || rt.lsActiveThoughtCreatedAt,
           stepUpdatedAt
         );
-        const thMsg = buildCoalescedThoughtMessage(
+        const baseThMsg = buildCoalescedThoughtMessage(
           rt.lsActiveThoughtGroupId,
           ordered,
           rt.lsActiveThoughtCreatedAt,
@@ -3867,6 +4864,10 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           this.redactor,
           candidateUpdatedAt
         );
+        const thMsg: ChatMessageDto =
+          rt.lsActiveThoughtFirstStepIdx !== null
+            ? { ...baseThMsg, lsStepIndex: rt.lsActiveThoughtFirstStepIdx }
+            : baseThMsg;
         const sig = `${groupIsStreaming ? 'stream' : 'final'}|${thMsg.text}|${thMsg.thoughtStepCount}|${thMsg.thoughtSummary ?? ''}|${(thMsg.thoughtSteps ?? []).join('\u001f')}`;
         const needsPersist =
           !groupIsStreaming &&
@@ -3931,6 +4932,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
               role: 'agent',
               text: safeAgent,
               isStreaming: !isFinalStep,
+              lsStepIndex: stepIdx,
               createdAt: stepCreatedAt,
               updatedAt: agUpdatedAt,
             };
@@ -3960,6 +4962,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             toolName: step.toolName,
             toolStatus,
             diff: step.diff ?? null,
+            lsStepIndex: stepIdx,
             createdAt: stepCreatedAt,
             updatedAt: toolUpdatedAt,
           };
@@ -4219,6 +5222,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           this.lsSummaryStream = null;
         }
         this.jetboxActiveSummaries.clear();
+        this.jetboxIngestDefaults = null;
         for (const rt of this.windows.values()) {
           if (rt.lsStateStream) {
             rt.lsStateStream.close();
@@ -4244,8 +5248,15 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           return;
         }
 
-        // Desktop Antigravity truly closed: finalize any orphaned live-desktop turns and switch to isolated_cli
-        for (const [permId, entry] of [...this.pendingPermissions.entries()]) {
+      // Desktop Antigravity truly closed: cancel any pending startup reconcile timer and finalize orphaned turns
+      if (this.initialReconcileTimer) {
+        clearTimeout(this.initialReconcileTimer);
+        this.initialReconcileTimer = null;
+      }
+      this.pendingTombstoneChecks.clear();
+      this.missingAuthoritativeMissCounts.clear();
+
+      for (const [permId, entry] of [...this.pendingPermissions.entries()]) {
           if (entry.source === 'desktop_ls') {
             clearTimeout(entry.timer);
             this.pendingPermissions.delete(permId);
@@ -4328,11 +5339,17 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         if (!this.lsSummaryStream) {
           this.startDesktopLsSummaryStream();
         }
-        // When JetboxSubscribeToSummaries is actively streaming live updates, avoid hammering
-        // LanguageServerService/ListConversations on background timer ticks; only refresh lightweight projects list.
+        // Layer 3 + Opus W5 (v1.0.10): Even while JetboxSubscribeToSummaries is alive, run periodic
+        // verified authoritative reconciliation every 5 minutes (skipping while Desktop is actively
+        // streaming a turn so ListConversations never times out under heavy Swarm load).
         if (options?.fromBackgroundTimer && this.lsSummaryStream && this.jetboxActiveSummaries.size > 0) {
           await this.refreshDesktopProjects().catch(() => []);
-          return;
+          const dueForAuthoritative =
+            !this.hasRunningTurns() &&
+            Date.now() - this.lastAuthoritativeReconcileAt >= AUTHORITATIVE_RECONCILE_INTERVAL_MS;
+          if (!dueForAuthoritative) {
+            return;
+          }
         }
         if (this.syncingDesktop) return;
         this.syncingDesktop = true;
@@ -4342,9 +5359,14 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             projectSummaries,
             combined,
             generalSucceeded,
+            generalComplete,
             succeededProjectKeys,
+            completeProjectKeys,
           } = await this.fetchAuthoritativeDesktopSummaries();
           if (this.shuttingDown) return;
+          if (generalSucceeded || succeededProjectKeys.size > 0) {
+            this.lastAuthoritativeReconcileAt = Date.now();
+          }
           if (combined.length > 0) {
             const [uiModels, permSettings] = await Promise.all([
               this.desktopLs.refreshAvailableModels(false).catch(() => []),
@@ -4354,6 +5376,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
               permSettings?.globalPreset,
               this.capabilities
             );
+            this.jetboxIngestDefaults = {
+              initial: false,
+              uiModels: uiModels.length > 0 ? uiModels : this.jetboxIngestDefaults?.uiModels,
+              defaultPolicy,
+              desktopPreset: permSettings?.globalPreset,
+            };
             this.ingestDesktopLsSummaries(combined, {
               initial: false,
               uiModels: uiModels.length > 0 ? uiModels : undefined,
@@ -4362,8 +5390,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             });
             await this.pruneNonGeneralOrArchivedWindows(generalList, projectSummaries, {
               emitClose: true,
-              generalAuthoritative: generalSucceeded,
-              authoritativeProjectKeys: succeededProjectKeys,
+              generalComplete,
+              completeProjectKeys,
             });
           }
         } finally {
@@ -4380,46 +5408,78 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
   /**
    * Prunes open `desk_*` (and archived/stub `win_*`) windows in Bridge memory/SQLite
-   * that were archived/deleted on Desktop or belong to unregistered CLI 0-step stubs.
-   * Only runs when at least one authoritative summary was returned so transient empty responses never wipe open windows.
+   * that were archived/deleted on Desktop or are unstarted blank Desktop tabs.
+   *
+   * Safety invariants (v1.0.10 CB-04 + Opus W1 + W5):
+   * - NEVER filters by SQLite `messages` count (`storage.ts:318` 7-day retention).
+   * - Requires `complete === true` pagination before considering absence-pruning.
+   * - Enforces mass-prune circuit breaker (`> Math.max(5, Math.floor(openDeskCount * 0.10))`).
+   * - Confirms every absent `desk_*` candidate via `GetConversation -> !exists || archived`
+   *   (or 2 consecutive complete misses if GetConversation transiently fails).
+   * - Caps `win_*` `GetConversation` verification loop to <=20 rotating per pass.
    */
   private async pruneNonGeneralOrArchivedWindows(
     generalList: DesktopConversationSummary[],
     projectSummaries: DesktopConversationSummary[] = [],
     options?: {
       emitClose?: boolean;
-      generalAuthoritative?: boolean;
-      authoritativeProjectKeys?: Set<string>;
+      generalComplete?: boolean;
+      completeProjectKeys?: Set<string>;
     }
   ): Promise<void> {
     if (this.shuttingDown || (generalList.length === 0 && projectSummaries.length === 0)) return;
     const emitClose = options?.emitClose !== false;
-    const generalAuthoritative = options?.generalAuthoritative !== false;
-    const authoritativeProjectKeys = options?.authoritativeProjectKeys;
+    const generalComplete = options?.generalComplete === true;
+    const completeProjectKeys = options?.completeProjectKeys ?? new Set<string>();
     const now = Date.now();
     const liveAuthoritativeIds = new Set<string>();
-    for (const s of generalList) liveAuthoritativeIds.add(s.cascadeId);
-    for (const s of projectSummaries) liveAuthoritativeIds.add(s.cascadeId);
+    const blankAuthoritativeIds = new Set<string>();
+    const classifyList = (list: DesktopConversationSummary[]) => {
+      for (const s of list) {
+        if (!s.cascadeId) continue;
+        const mappedId = this.acpSessionToWindowId.get(s.cascadeId);
+        const mappedRt = mappedId ? this.windows.get(mappedId) : undefined;
+        const isMobileWindow = Boolean(mappedRt && !mappedRt.isDesktopSynced);
+        if (s.archived || s.isHollowTombstone) continue;
+        if (!isMobileWindow && isUnstartedBlankDesktopSummary(s)) {
+          blankAuthoritativeIds.add(s.cascadeId);
+          continue;
+        }
+        liveAuthoritativeIds.add(s.cascadeId);
+        this.missingAuthoritativeMissCounts.delete(s.cascadeId);
+      }
+    };
+    classifyList(generalList);
+    classifyList(projectSummaries);
 
     const oldestGeneralUpdatedAt =
-      generalList.length > 0 ? Math.min(...generalList.map((s) => s.updatedAtMs)) : Infinity;
-    const fetchedCompleteGeneralSet =
-      generalAuthoritative && generalList.length > 0 && generalList.length < GENERAL_LIST_FETCH_LIMIT;
+      generalList.length > 0
+        ? Math.min(...generalList.map((s) => (s.updatedAtMs > 0 ? s.updatedAtMs : Infinity)))
+        : Infinity;
+
+    let openDeskCount = 0;
+    const deskCandidates: Array<{ windowId: string; rt: ActiveWindowRuntime; isBlankTab: boolean }> = [];
+    const winVerifyCandidates: Array<{ windowId: string; rt: ActiveWindowRuntime }> = [];
 
     for (const [windowId, rt] of [...this.windows.entries()]) {
+      if (rt.isDesktopSynced) openDeskCount += 1;
       if (liveAuthoritativeIds.has(rt.row.acpSessionId)) continue;
       if (rt.runState === 'running') continue;
 
       if (rt.isDesktopSynced) {
         if (now - rt.row.createdAt < 5_000) continue;
-        // Never prune windows from a project whose ListConversations call failed transiently
-        if (rt.row.projectKey && authoritativeProjectKeys && !authoritativeProjectKeys.has(rt.row.projectKey)) {
-          continue;
+        const isBlankTab =
+          blankAuthoritativeIds.has(rt.row.acpSessionId) &&
+          isDefaultConversationTitle(rt.row.title);
+        if (!isBlankTab) {
+          // CB-04: Never absence-prune when ListConversations pagination was incomplete or failed!
+          if (rt.row.projectKey) {
+            if (!completeProjectKeys.has(rt.row.projectKey)) continue;
+          } else {
+            if (!generalComplete) continue;
+          }
         }
-        if (!rt.row.projectKey && !generalAuthoritative) {
-          continue;
-        }
-        this.pruneWindowLocally(windowId, emitClose);
+        deskCandidates.push({ windowId, rt, isBlankTab });
         continue;
       }
 
@@ -4433,21 +5493,82 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         (!rt.workspaceMatched || isGeneralUnmatchedCwdDisplay(rt.row.cwdDisplay));
       if (
         isGeneralOrLegacyQuickChat &&
+        generalComplete &&
         generalList.length > 0 &&
-        (fetchedCompleteGeneralSet || rt.row.updatedAt >= oldestGeneralUpdatedAt)
+        (generalList.length < GENERAL_LIST_FETCH_LIMIT || rt.row.updatedAt >= oldestGeneralUpdatedAt)
       ) {
-        this.pruneWindowLocally(windowId, emitClose);
+        winVerifyCandidates.push({ windowId, rt });
         continue;
       }
 
-      // For explicit-workspace win_* windows (or older general win_* beyond page 30),
-      // verify directly via read-only GetConversation before pruning (works on startup too before streams attach).
-      if (this.desktopLs?.isConnected()) {
-        const meta = await this.desktopLs.getConversation(rt.row.acpSessionId).catch(() => null);
-        if (meta && (!meta.exists || meta.archived)) {
-          this.pruneWindowLocally(windowId, emitClose);
+      winVerifyCandidates.push({ windowId, rt });
+    }
+
+    // W1 Mass-Prune Circuit Breaker for desk_* rows
+    const maxSafeDeskPrune = Math.max(5, Math.floor(openDeskCount * 0.1));
+    if (deskCandidates.length > maxSafeDeskPrune) {
+      console.warn(
+        `[acp-manager] Mass-prune circuit breaker tripped: skipping ${deskCandidates.length} desk_* prune candidates (open=${openDeskCount}, limit=${maxSafeDeskPrune}).`
+      );
+    } else {
+      for (const cand of deskCandidates) {
+        if (this.shuttingDown) break;
+        const currentRt = this.windows.get(cand.windowId);
+        if (!currentRt || currentRt.runState === 'running') continue;
+
+        if (cand.isBlankTab) {
+          this.missingAuthoritativeMissCounts.delete(currentRt.row.acpSessionId);
+          this.pruneWindowLocally(cand.windowId, emitClose);
+          continue;
+        }
+
+        // W1 Verification: confirm via GetConversation -> !exists || archived (or 2 consecutive misses)
+        if (this.desktopLs?.isConnected()) {
+          const meta = await this.desktopLs
+            .getConversation(currentRt.row.acpSessionId)
+            .catch(() => null);
+          if (this.shuttingDown) break;
+          if (meta) {
+            if (!meta.exists || meta.archived) {
+              this.missingAuthoritativeMissCounts.delete(currentRt.row.acpSessionId);
+              this.pruneWindowLocally(cand.windowId, emitClose);
+            } else {
+              // Still live on Desktop LS — do not prune!
+              this.missingAuthoritativeMissCounts.delete(currentRt.row.acpSessionId);
+            }
+            continue;
+          }
+        }
+        const misses = (this.missingAuthoritativeMissCounts.get(currentRt.row.acpSessionId) ?? 0) + 1;
+        if (misses >= 2) {
+          this.missingAuthoritativeMissCounts.delete(currentRt.row.acpSessionId);
+          this.pruneWindowLocally(cand.windowId, emitClose);
+        } else {
+          this.missingAuthoritativeMissCounts.set(currentRt.row.acpSessionId, misses);
         }
       }
+    }
+
+    // W5: Cap sequential win_* GetConversation verification loop to <=20 rotating per pass
+    if (this.desktopLs?.isConnected() && winVerifyCandidates.length > 0) {
+      const total = winVerifyCandidates.length;
+      const start = this.winVerifyCursor % total;
+      const count = Math.min(total, MAX_WIN_VERIFY_PER_PASS);
+      for (let i = 0; i < count; i++) {
+        if (this.shuttingDown || !this.desktopLs?.isConnected()) break;
+        const cand = winVerifyCandidates[(start + i) % total];
+        const currentRt = this.windows.get(cand.windowId);
+        if (!currentRt || currentRt.runState === 'running' || currentRt.attachedWorker !== null) {
+          continue;
+        }
+        const meta = await this.desktopLs
+          .getConversation(currentRt.row.acpSessionId)
+          .catch(() => null);
+        if (meta && (!meta.exists || meta.archived)) {
+          this.pruneWindowLocally(cand.windowId, emitClose);
+        }
+      }
+      this.winVerifyCursor = (start + count) % Math.max(1, total);
     }
   }
 
@@ -4570,7 +5691,8 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         }
 
         const windowId = computeDesktopWindowId(sessionId);
-        const remoteUpdatedAt = parseIsoOrEpochMs(item.updatedAt, Date.now());
+        // CB-06 (v1.0.10): Never fabricate Date.now() when CLI fallback updatedAt is missing
+        const remoteUpdatedAt = parseIsoOrEpochMs(item.updatedAt, 0);
         const safeTitle =
           this.redactor.redactString((item.title || 'Диалог на ноутбуке').trim()).slice(0, 64) ||
           'Диалог на ноутбуке';
@@ -4578,11 +5700,11 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
         const activeRt = this.windows.get(windowId);
         if (activeRt) {
           let changed = false;
-          if (safeTitle && safeTitle !== activeRt.row.title) {
+          if (safeTitle && safeTitle !== activeRt.row.title && !isDefaultConversationTitle(safeTitle)) {
             activeRt.row.title = safeTitle;
             changed = true;
           }
-          if (remoteUpdatedAt > activeRt.row.updatedAt + 500) {
+          if (remoteUpdatedAt > 0 && remoteUpdatedAt > activeRt.row.updatedAt + 500) {
             activeRt.row.updatedAt = remoteUpdatedAt;
             changed = true;
           }
@@ -4595,9 +5717,17 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           continue;
         }
 
+        if (remoteUpdatedAt <= 0) {
+          continue;
+        }
+
         // Respect explicit user close on mobile unless new Desktop activity occurred after closing
         const priorStored = this.storage.getWindowIncludingClosed(windowId);
-        if (priorStored && priorStored.closed && remoteUpdatedAt <= priorStored.updatedAt + 2_000) {
+        if (
+          priorStored &&
+          priorStored.closed &&
+          remoteUpdatedAt <= priorStored.updatedAt + 2_000
+        ) {
           continue;
         }
 
@@ -4615,7 +5745,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
             (priorStored.policy !== 'turbo' || this.config.allowRemoteTurbo)
               ? priorStored.policy
               : 'default',
-          model: priorHealed?.model || 'gemini-4-neon',
+          model: priorHealed?.model || this.pickDefaultModelFromCatalog(),
           availableModels:
             priorStored && priorStored.availableModels.length > 0
               ? this.sanitizeAvailableModels(priorStored.availableModels)
@@ -4776,6 +5906,7 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
           text: this.redactor.redactString(cleanUserText || '[Скриншот]').slice(0, 32_000),
           isStreaming: false,
           hasImage,
+          lsStepIndex: stepIndex,
           createdAt,
           updatedAt,
         };
@@ -4921,6 +6052,12 @@ export class AcpManager extends EventEmitter implements AcpManagerInterface {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.initialReconcileTimer) {
+      clearTimeout(this.initialReconcileTimer);
+      this.initialReconcileTimer = null;
+    }
+    this.pendingTombstoneChecks.clear();
+    this.missingAuthoritativeMissCounts.clear();
     if (this.lsRetryTimer) {
       clearTimeout(this.lsRetryTimer);
       this.lsRetryTimer = null;
@@ -5403,7 +6540,7 @@ export function parseAcpConfigOptions(
   thoughtLevel: string;
   availableThoughtLevels: NamedOptionDto[];
 } {
-  let model = fallback?.model ?? 'gemini-4-neon';
+  let model = fallback?.model ?? '';
   let availableModels = fallback?.availableModels ?? [];
   let thoughtLevel = fallback?.thoughtLevel ?? 'high';
   let availableThoughtLevels = fallback?.availableThoughtLevels ?? [];
@@ -5426,6 +6563,9 @@ export function parseAcpConfigOptions(
           name: String(m.name || m.modelId || m.id),
         }));
     }
+  }
+  if (!model) {
+    model = availableModels[0]?.id || 'gemini-4-neon';
   }
 
   const thoughtOpt = opts.find(

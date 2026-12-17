@@ -291,4 +291,28 @@
     <string name="artifact_webview_unavailable_title">System WebView is unavailable</string>
     <string name="artifact_webview_unavailable_body">Android System WebView is updating or disabled on this device. Try reopening the preview in a moment.</string>
     <string name="chat_photo_tap_retry">Photo on PC · tap to retry</string>
+
+    <!-- v1.0.10 Prompt Revert (1:1 Desktop Confirm Undo) & Copy Controls -->
+    <string name="chat_cd_copy_message">Copy message</string>
+    <string name="chat_cd_copied">Copied</string>
+    <string name="chat_cd_copy_reply">Copy response</string>
+    <string name="chat_undo_to_point">Undo to this point</string>
+    <string name="chat_menu_copy_message">Copy Message</string>
+    <string name="chat_menu_undo_to_here">Undo to Here</string>
+    <string name="revert_modal_title">Confirm Undo</string>
+    <string name="revert_loading_preview">Checking file changes…</string>
+    <string name="revert_sub_conv_only">Only the conversation will be rewound; your files will be left as-is.</string>
+    <string name="revert_sub_preview_error">There was an error determining the code changes that this undo action will make: %1$s</string>
+    <string name="revert_sub_with_files">Confirming this undo action will make the following changes:</string>
+    <string name="revert_sub_no_files">This undo action will not make any code changes.</string>
+    <string name="revert_checkbox_files">Revert file changes</string>
+    <string name="revert_action_modified">Modified</string>
+    <string name="revert_action_create">Create</string>
+    <string name="revert_action_delete">Delete</string>
+    <string name="revert_view_diff">View Diff</string>
+    <string name="revert_hide_diff">Hide Diff</string>
+    <string name="revert_files_truncated">Some additional file changes were omitted.</string>
+    <string name="revert_confirm_btn">Confirm</string>
+    <string name="revert_failed_title">Failed to revert conversation</string>
+    <string name="revert_failed_with_reason">Failed to revert conversation: %1$s</string>
 </resources>

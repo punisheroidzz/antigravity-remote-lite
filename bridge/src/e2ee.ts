@@ -674,12 +674,15 @@ export function validateEcP256SpkiPublicKey(spkiB64: string): crypto.KeyObject {
 }
 
 export function verifyArl2Signature(
-  devicePubKeySpkiB64: string,
+  devicePubKey: string | crypto.KeyObject,
   canonical: string,
   sigDer: Buffer
 ): boolean {
   try {
-    const pub = validateEcP256SpkiPublicKey(devicePubKeySpkiB64);
+    const pub =
+      typeof devicePubKey === 'string'
+        ? validateEcP256SpkiPublicKey(devicePubKey)
+        : devicePubKey;
     return crypto.verify('sha256', Buffer.from(canonical, 'utf8'), pub, sigDer);
   } catch {
     return false;
@@ -1316,6 +1319,7 @@ interface PersistedIdentityBlob {
   v: 2 | 3;
   mkB64Url: string;
   kLocB64Url: string;
+  artifactSecretB64Url?: string;
   serverIdPrivPkcs8B64: string;
   serverIdPubSpkiB64: string;
   passwordAuth?: PersistedPasswordAuth | null;
@@ -1329,6 +1333,7 @@ export class BridgeIdentityStore {
   private readonly useDpapi: boolean;
   private mk: Buffer;
   private kLoc: Buffer;
+  private artifactSecret: Buffer;
   private keyId: string;
   private kAuth: Buffer;
   private serverIdPriv: crypto.KeyObject;
@@ -1347,6 +1352,10 @@ export class BridgeIdentityStore {
     const loaded = this.loadOrCreateIdentity();
     this.mk = Buffer.from(loaded.mkB64Url, 'base64url');
     this.kLoc = Buffer.from(loaded.kLocB64Url, 'base64url');
+    this.artifactSecret = Buffer.from(
+      loaded.artifactSecretB64Url || loaded.kLocB64Url,
+      'base64url'
+    );
     this.keyId = deriveMasterKeyId(this.mk);
     this.kAuth = deriveEnrollAuthKey(this.mk, this.keyId);
     this.serverIdPriv = crypto.createPrivateKey({
@@ -1405,10 +1414,18 @@ export class BridgeIdentityStore {
             }
           : null;
 
+      let artifactSecretB64Url =
+        typeof parsed.artifactSecretB64Url === 'string' ? parsed.artifactSecretB64Url.trim() : '';
+      if (!artifactSecretB64Url || Buffer.from(artifactSecretB64Url, 'base64url').length !== 32) {
+        // Preserve exact pre-v1.0.9 deriveArtifactIdKey() outputs by seeding artifactSecret from initial kLoc
+        artifactSecretB64Url = kLocB64Url;
+      }
+
       const upgraded: PersistedIdentityBlob = {
         v: 3,
         mkB64Url: parsed.mkB64Url,
         kLocB64Url,
+        artifactSecretB64Url,
         serverIdPrivPkcs8B64: parsed.serverIdPrivPkcs8B64,
         serverIdPubSpkiB64: parsed.serverIdPubSpkiB64,
         passwordAuth,
@@ -1488,12 +1505,14 @@ export class BridgeIdentityStore {
 
     const mk = crypto.randomBytes(32);
     const kLoc = crypto.randomBytes(32);
+    const artifactSecret = crypto.randomBytes(32);
     const { privateKey, publicKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const now = Date.now();
     const blob: PersistedIdentityBlob = {
       v: 3,
       mkB64Url: mk.toString('base64url'),
       kLocB64Url: kLoc.toString('base64url'),
+      artifactSecretB64Url: artifactSecret.toString('base64url'),
       serverIdPrivPkcs8B64: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
       serverIdPubSpkiB64: publicKey.export({ type: 'spki', format: 'der' }).toString('base64'),
       passwordAuth: null,
@@ -1509,6 +1528,7 @@ export class BridgeIdentityStore {
       v: 3,
       mkB64Url: this.mk.toString('base64url'),
       kLocB64Url: this.kLoc.toString('base64url'),
+      artifactSecretB64Url: this.artifactSecret.toString('base64url'),
       serverIdPrivPkcs8B64: this.serverIdPriv
         .export({ type: 'pkcs8', format: 'der' })
         .toString('base64'),
@@ -1545,6 +1565,10 @@ export class BridgeIdentityStore {
     }
     const nextMk = Buffer.from(reloaded.mkB64Url, 'base64url');
     const nextKLoc = Buffer.from(reloaded.kLocB64Url, 'base64url');
+    const nextArtifactSecret = Buffer.from(
+      reloaded.artifactSecretB64Url || reloaded.kLocB64Url,
+      'base64url'
+    );
     const nextKeyId = deriveMasterKeyId(nextMk);
     const nextKAuth = deriveEnrollAuthKey(nextMk, nextKeyId);
     const nextServerPriv = crypto.createPrivateKey({
@@ -1555,9 +1579,11 @@ export class BridgeIdentityStore {
 
     this.mk.fill(0);
     this.kLoc.fill(0);
+    this.artifactSecret.fill(0);
     this.kAuth.fill(0);
     this.mk = nextMk;
     this.kLoc = nextKLoc;
+    this.artifactSecret = nextArtifactSecret;
     this.keyId = nextKeyId;
     this.kAuth = nextKAuth;
     this.serverIdPriv = nextServerPriv;
@@ -1582,13 +1608,13 @@ export class BridgeIdentityStore {
 
   /**
    * Derives a dedicated 256-bit HMAC key for deterministic 32-hex artifact preview IDs
-   * from the immutable DPAPI-protected `kLoc` secret (never rotated by setup-key/password updates).
+   * from the immutable DPAPI-protected `artifactSecret` (never rotated by setup-key, password, or kLoc updates).
    */
   deriveArtifactIdKey(): Buffer {
     return Buffer.from(
       crypto.hkdfSync(
         'sha256',
-        this.kLoc,
+        this.artifactSecret,
         Buffer.from('arl-v1-artifact-preview', 'utf8'),
         Buffer.from('artifact-id-hmac', 'utf8'),
         32
@@ -1628,15 +1654,17 @@ export class BridgeIdentityStore {
   }
 
   /**
-   * Sets or changes the owner's personal access password (RT-V3-02 + RT-V3-05):
+   * Sets or changes the owner's personal access password (RT-V3-02 + RT-V3-05 + v1.0.9 L1):
    * - Validates password strength strictly
    * - Generates a fresh 128-bit salt + PBKDF2-HMAC-SHA256 (600,000 iterations)
-   * - NEVER rotates `serverIdPriv`/`serverIdPub`, `kLoc`, or `MK`!
+   * - NEVER rotates `serverIdPriv`/`serverIdPub`, `artifactSecret`, or `MK`
+   * - Optionally rotates `kLoc` (`rotateLocatorKey: true`, used on password change via `[P]` / L1)
+   *   so any previously shared `arl-loc://` locator slot is permanently invalidated.
    */
   setAccessPassword(
     password: string,
-    options?: { kdfIter?: number }
-  ): { kdfIter: number; updatedAt: number } {
+    options?: { kdfIter?: number; rotateLocatorKey?: boolean }
+  ): { kdfIter: number; updatedAt: number; locatorRotated: boolean } {
     const check = validateAccessPasswordStrength(password);
     if (!check.ok) {
       const err = new Error(check.messageEn) as Error & { code?: string; messageRu?: string };
@@ -1648,6 +1676,7 @@ export class BridgeIdentityStore {
     const kdfSaltB64Url = crypto.randomBytes(16).toString('base64url');
     const pwdKey = derivePasswordKeyV3(password, kdfSaltB64Url, kdfIter);
     const updatedAt = Date.now();
+    const shouldRotateLocator = Boolean(options?.rotateLocatorKey);
     try {
       this.passwordAuth = {
         kdfSaltB64Url,
@@ -1655,16 +1684,41 @@ export class BridgeIdentityStore {
         pwdKeyB64Url: pwdKey.toString('base64url'),
         updatedAt,
       };
+      if (shouldRotateLocator) {
+        const nextKLoc = crypto.randomBytes(32);
+        this.kLoc.fill(0);
+        this.kLoc = nextKLoc;
+      }
       this.persistIdentityBlob(this.buildCurrentBlob());
-      return { kdfIter, updatedAt };
+      return { kdfIter, updatedAt, locatorRotated: shouldRotateLocator };
     } finally {
       pwdKey.fill(0);
     }
   }
 
-  clearAccessPassword(): void {
-    this.passwordAuth = null;
+  /**
+   * Rotates ONLY the 256-bit locator key (`kLoc`, v1.0.9 L1) while preserving `serverIdPriv`/`Pub`,
+   * `MK`, `artifactSecret`, and paired devices' per-device discovery keys.
+   */
+  rotateLocatorKey(): { kLocB64Url: string } {
+    const nextKLoc = crypto.randomBytes(32);
+    this.kLoc.fill(0);
+    this.kLoc = nextKLoc;
     this.persistIdentityBlob(this.buildCurrentBlob());
+    return { kLocB64Url: this.getLocatorKeyB64Url() };
+  }
+
+  /**
+   * Clears the access password AND rotates `kLoc` (RT-05, v1.0.10) so prior `arl-loc://`
+   * locators are invalidated immediately while paired devices' per-device discovery keys keep working.
+   */
+  clearAccessPassword(): { locatorRotated: boolean } {
+    this.passwordAuth = null;
+    const nextKLoc = crypto.randomBytes(32);
+    this.kLoc.fill(0);
+    this.kLoc = nextKLoc;
+    this.persistIdentityBlob(this.buildCurrentBlob());
+    return { locatorRotated: true };
   }
 
   /**
